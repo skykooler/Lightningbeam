@@ -1124,6 +1124,24 @@ impl AnyLayer {
         }
     }
 
+    /// Child layers, for container layer types. Returns an empty slice for leaves, so callers can
+    /// recurse into `children()` unconditionally without matching on the variant.
+    pub fn children(&self) -> &[AnyLayer] {
+        match self {
+            AnyLayer::Group(g) => &g.children,
+            _ => &[],
+        }
+    }
+
+    /// Mutable child layers. `None` for non-container layers — a leaf can't hand back a
+    /// `&mut Vec`, and callers that mutate the child list need to know whether it's a container.
+    pub fn children_mut(&mut self) -> Option<&mut Vec<AnyLayer>> {
+        match self {
+            AnyLayer::Group(g) => Some(&mut g.children),
+            _ => None,
+        }
+    }
+
     /// Get the layer ID
     pub fn id(&self) -> Uuid {
         self.layer().id

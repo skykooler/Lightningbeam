@@ -48,32 +48,12 @@ impl GraphicsObject {
 
     /// Get a child layer by ID (searches direct children and recurses into groups)
     pub fn get_child(&self, id: &Uuid) -> Option<&AnyLayer> {
-        for layer in &self.children {
-            if &layer.id() == id {
-                return Some(layer);
-            }
-            if let AnyLayer::Group(group) = layer {
-                if let Some(found) = Self::find_in_group(&group.children, id) {
-                    return Some(found);
-                }
-            }
-        }
-        None
+        Self::find_in_group(&self.children, id)
     }
 
     /// Get a mutable child layer by ID (searches direct children and recurses into groups)
     pub fn get_child_mut(&mut self, id: &Uuid) -> Option<&mut AnyLayer> {
-        for layer in &mut self.children {
-            if &layer.id() == id {
-                return Some(layer);
-            }
-            if let AnyLayer::Group(group) = layer {
-                if let Some(found) = Self::find_in_group_mut(&mut group.children, id) {
-                    return Some(found);
-                }
-            }
-        }
-        None
+        Self::find_in_group_mut(&mut self.children, id)
     }
 
     fn find_in_group<'a>(children: &'a [AnyLayer], id: &Uuid) -> Option<&'a AnyLayer> {
@@ -81,10 +61,8 @@ impl GraphicsObject {
             if &child.id() == id {
                 return Some(child);
             }
-            if let AnyLayer::Group(group) = child {
-                if let Some(found) = Self::find_in_group(&group.children, id) {
-                    return Some(found);
-                }
+            if let Some(found) = Self::find_in_group(child.children(), id) {
+                return Some(found);
             }
         }
         None
@@ -95,10 +73,8 @@ impl GraphicsObject {
             if &child.id() == id {
                 return Some(child);
             }
-            if let AnyLayer::Group(group) = child {
-                if let Some(found) = Self::find_in_group_mut(&mut group.children, id) {
-                    return Some(found);
-                }
+            if let Some(found) = child.children_mut().and_then(|c| Self::find_in_group_mut(c, id)) {
+                return Some(found);
             }
         }
         None
@@ -687,9 +663,7 @@ impl Document {
         fn collect_layers<'a>(list: &'a [AnyLayer], out: &mut Vec<&'a AnyLayer>) {
             for layer in list {
                 out.push(layer);
-                if let AnyLayer::Group(g) = layer {
-                    collect_layers(&g.children, out);
-                }
+                collect_layers(layer.children(), out);
             }
         }
         collect_layers(&self.root.children, &mut layers);
@@ -708,10 +682,11 @@ impl Document {
         let mut stack: Vec<&mut [AnyLayer]> = vec![&mut self.root.children];
         while let Some(list) = stack.pop() {
             for layer in list {
+                // Descend into containers (not collected — they hold no keyframes); collect leaves.
+                // A `match` (rather than `children_mut()`) keeps the borrow checker happy about
+                // returning `&mut` refs across loop iterations.
                 match layer {
-                    AnyLayer::Group(g) => {
-                        stack.push(&mut g.children);
-                    }
+                    AnyLayer::Group(g) => stack.push(&mut g.children),
                     other => layers.push(other),
                 }
             }

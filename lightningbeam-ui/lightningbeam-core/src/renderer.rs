@@ -1088,41 +1088,20 @@ fn render_clip_instance(
         transform.skew_y,
     );
 
-    // Build transform matrix (similar to shape instances)
-    // For clip instances, we don't have a path to calculate center from,
-    // so we use the clip's center point (width/2, height/2)
-    let center_x = vector_clip.width / 2.0;
-    let center_y = vector_clip.height / 2.0;
-
-    // Build skew transforms (applied around clip center)
-    let skew_transform = if skew_x != 0.0 || skew_y != 0.0 {
-        let skew_x_affine = if skew_x != 0.0 {
-            let tan_skew = skew_x.to_radians().tan();
-            Affine::new([1.0, 0.0, tan_skew, 1.0, 0.0, 0.0])
-        } else {
-            Affine::IDENTITY
-        };
-
-        let skew_y_affine = if skew_y != 0.0 {
-            let tan_skew = skew_y.to_radians().tan();
-            Affine::new([1.0, tan_skew, 0.0, 1.0, 0.0, 0.0])
-        } else {
-            Affine::IDENTITY
-        };
-
-        // Skew around center: translate to origin, skew, translate back
-        Affine::translate((center_x, center_y))
-            * skew_x_affine
-            * skew_y_affine
-            * Affine::translate((-center_x, -center_y))
-    } else {
-        Affine::IDENTITY
+    // Rebuild a Transform from the *animated* values, then let Transform build the affine.
+    // A clip instance has no path to take a bounding box from, so it pivots about the clip's
+    // centre (width/2, height/2).
+    let animated = crate::object::Transform {
+        x,
+        y,
+        rotation,
+        scale_x,
+        scale_y,
+        skew_x,
+        skew_y,
     };
-
-    let clip_transform = Affine::translate((x, y))
-        * Affine::rotate(rotation.to_radians())
-        * Affine::scale_non_uniform(scale_x, scale_y)
-        * skew_transform;
+    let clip_transform = animated
+        .to_affine_about_center(vector_clip.width / 2.0, vector_clip.height / 2.0);
     let instance_transform = base_transform * clip_transform;
 
     // Evaluate animated opacity
@@ -1247,38 +1226,18 @@ fn render_video_layer(
             transform.skew_y,
         );
 
-        // Build skew transform (applied around center)
-        let center_x = video_clip.width / 2.0;
-        let center_y = video_clip.height / 2.0;
-
-        let skew_transform = if skew_x != 0.0 || skew_y != 0.0 {
-            let skew_x_affine = if skew_x != 0.0 {
-                let tan_skew = skew_x.to_radians().tan();
-                Affine::new([1.0, 0.0, tan_skew, 1.0, 0.0, 0.0])
-            } else {
-                Affine::IDENTITY
-            };
-
-            let skew_y_affine = if skew_y != 0.0 {
-                let tan_skew = skew_y.to_radians().tan();
-                Affine::new([1.0, tan_skew, 0.0, 1.0, 0.0, 0.0])
-            } else {
-                Affine::IDENTITY
-            };
-
-            // Skew around center
-            Affine::translate((center_x, center_y))
-                * skew_x_affine
-                * skew_y_affine
-                * Affine::translate((-center_x, -center_y))
-        } else {
-            Affine::IDENTITY
+        // Rebuild a Transform from the *animated* values; pivot about the video clip's centre.
+        let animated = crate::object::Transform {
+            x,
+            y,
+            rotation,
+            scale_x,
+            scale_y,
+            skew_x,
+            skew_y,
         };
-
-        let clip_transform = Affine::translate((x, y))
-            * Affine::rotate(rotation.to_radians())
-            * Affine::scale_non_uniform(scale_x, scale_y)
-            * skew_transform;
+        let clip_transform =
+            animated.to_affine_about_center(video_clip.width / 2.0, video_clip.height / 2.0);
         let instance_transform = base_transform * clip_transform;
 
         // Evaluate animated opacity
@@ -1931,15 +1890,9 @@ fn render_clip_instance_cpu(
     let skew_y = animation_data.eval(&crate::animation::AnimationTarget::Object { id: clip_instance.id, property: TransformProperty::SkewY }, time, transform.skew_y);
     let opacity = animation_data.eval(&crate::animation::AnimationTarget::Object { id: clip_instance.id, property: TransformProperty::Opacity }, time, clip_instance.opacity);
 
-    let center_x = vector_clip.width / 2.0;
-    let center_y = vector_clip.height / 2.0;
-    let skew_transform = if skew_x != 0.0 || skew_y != 0.0 {
-        let sx = if skew_x != 0.0 { Affine::new([1.0, 0.0, skew_x.to_radians().tan(), 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
-        let sy = if skew_y != 0.0 { Affine::new([1.0, skew_y.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
-        Affine::translate((center_x, center_y)) * sx * sy * Affine::translate((-center_x, -center_y))
-    } else { Affine::IDENTITY };
-
-    let clip_transform = Affine::translate((x, y)) * Affine::rotate(rotation.to_radians()) * Affine::scale_non_uniform(scale_x, scale_y) * skew_transform;
+    let animated = crate::object::Transform { x, y, rotation, scale_x, scale_y, skew_x, skew_y };
+    let clip_transform =
+        animated.to_affine_about_center(vector_clip.width / 2.0, vector_clip.height / 2.0);
     let instance_transform = base_transform * clip_transform;
     let clip_opacity = parent_opacity * opacity;
 
