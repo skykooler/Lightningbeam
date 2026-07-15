@@ -549,6 +549,25 @@ impl AnimationData {
             .unwrap_or(default)
     }
 
+    /// Evaluate the 7 transform properties for an object (clip instance or layer) at `time`,
+    /// keyed by `id` and falling back to `base` per-property when no curve exists.
+    pub fn eval_object_transform(
+        &self,
+        id: uuid::Uuid,
+        time: f64,
+        base: &crate::object::Transform,
+    ) -> crate::object::Transform {
+        let mut t = base.clone();
+        t.x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::X }, time, base.x);
+        t.y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::Y }, time, base.y);
+        t.rotation = self.eval(&AnimationTarget::Object { id, property: TransformProperty::Rotation }, time, base.rotation);
+        t.scale_x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::ScaleX }, time, base.scale_x);
+        t.scale_y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::ScaleY }, time, base.scale_y);
+        t.skew_x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::SkewX }, time, base.skew_x);
+        t.skew_y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::SkewY }, time, base.skew_y);
+        t
+    }
+
     /// Evaluate the effective transform for a clip instance at a given time.
     /// Uses animation curves if they exist, falling back to the clip instance's base transform.
     pub fn eval_clip_instance_transform(
@@ -558,16 +577,31 @@ impl AnimationData {
         base: &crate::object::Transform,
         base_opacity: f64,
     ) -> (crate::object::Transform, f64) {
-        let mut t = base.clone();
-        t.x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::X }, time, base.x);
-        t.y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Y }, time, base.y);
-        t.rotation = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Rotation }, time, base.rotation);
-        t.scale_x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::ScaleX }, time, base.scale_x);
-        t.scale_y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::ScaleY }, time, base.scale_y);
-        t.skew_x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::SkewX }, time, base.skew_x);
-        t.skew_y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::SkewY }, time, base.skew_y);
+        let t = self.eval_object_transform(instance_id, time, base);
         let opacity = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Opacity }, time, base_opacity);
         (t, opacity)
+    }
+
+    /// Evaluate a layer's own animated transform at `time`. The layer's `animation_data` keys its
+    /// own-transform curves by the layer's id (unique, so it never collides with the layer's
+    /// clip-instance curves). Layer opacity is a static property in phase 1b, so it isn't
+    /// evaluated here.
+    pub fn eval_layer_transform(
+        &self,
+        layer_id: uuid::Uuid,
+        time: f64,
+        base: &crate::object::Transform,
+    ) -> crate::object::Transform {
+        self.eval_object_transform(layer_id, time, base)
+    }
+
+    /// Whether this data holds any transform curve for `id` (any of the 7 transform properties).
+    /// Lets the per-frame bake skip layers/objects that aren't animated.
+    pub fn has_object_transform(&self, id: uuid::Uuid) -> bool {
+        use TransformProperty::*;
+        [X, Y, Rotation, ScaleX, ScaleY, SkewX, SkewY]
+            .iter()
+            .any(|&property| self.curves.contains_key(&AnimationTarget::Object { id, property }))
     }
 }
 

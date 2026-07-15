@@ -3317,6 +3317,8 @@ pub struct StagePane {
     raster_last_point: Option<lightningbeam_core::raster_layer::StrokePoint>,
     /// GPU dabs computed during this frame's drag event — consumed by prepare().
     pending_raster_dabs: Option<PendingRasterDabs>,
+    /// In-progress whole-layer transform drag (Transform tool on a layer with no selection).
+    layer_transform_drag: Option<LayerTransformDrag>,
     /// Undo snapshot info captured at mouse-down; claimed when readback completes.
     /// (layer_id, time, canvas_w, canvas_h, buffer_before)
     pending_undo_before: Option<(uuid::Uuid, f64, u32, u32, Vec<u8>)>,
@@ -3625,6 +3627,27 @@ enum RasterTransformHandle {
     Origin,  // the pivot point, draggable
 }
 
+/// Which handle a whole-layer transform drag grabbed.
+#[derive(Clone, Copy, PartialEq)]
+enum LayerTransformHandle {
+    Move,
+    /// A corner (index 0..4: TL, TR, BR, BL), scaling from the opposite corner.
+    Corner(usize),
+    Rotate,
+}
+
+/// In-progress whole-layer transform drag. World-space (document) coords, camera removed.
+struct LayerTransformDrag {
+    layer_id: uuid::Uuid,
+    handle: LayerTransformHandle,
+    /// Mouse position (world) where the drag began.
+    start_mouse: vello::kurbo::Point,
+    /// The layer transform at drag start (for the commit's undo value and the delta math).
+    original: lightningbeam_core::object::Transform,
+    /// Rotate pivot / corner-scale origin, in world coords.
+    pivot: vello::kurbo::Point,
+}
+
 /// Live state for an ongoing raster transform operation.
 struct RasterTransformState {
     /// canvas_id of the float when this state was created. If different → stale, reinit.
@@ -3764,6 +3787,47 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices().nth(char_idx).map(|(b, _)| b).unwrap_or(s.len())
 }
 
+/// Is `p` inside the convex quad `quad` (4 points in winding order)? Uses the consistent-sign
+/// cross-product test.
+fn point_in_quad(quad: &[vello::kurbo::Point], p: vello::kurbo::Point) -> bool {
+    if quad.len() != 4 {
+        return false;
+    }
+    let mut sign = 0.0_f64;
+    for i in 0..4 {
+        let a = quad[i];
+        let b = quad[(i + 1) % 4];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross.abs() > 1e-9 {
+            if sign == 0.0 {
+                sign = cross.signum();
+            } else if cross.signum() != sign {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Decompose an affine into translate / rotate / scale, preserving the original's skew (this
+/// tool doesn't edit skew). `coeffs` are kurbo's `[a, b, c, d, e, f]` for the matrix
+/// `[[a, c, e], [b, d, f]]`, so the x-axis image is `(a, b)` and the y-axis image is `(c, d)`.
+fn decompose_transform(
+    affine: vello::kurbo::Affine,
+    orig: &lightningbeam_core::object::Transform,
+) -> lightningbeam_core::object::Transform {
+    let [a, b, c, d, e, f] = affine.as_coeffs();
+    lightningbeam_core::object::Transform {
+        x: e,
+        y: f,
+        rotation: b.atan2(a).to_degrees(),
+        scale_x: (a * a + b * b).sqrt(),
+        scale_y: (c * c + d * d).sqrt(),
+        skew_x: orig.skew_x,
+        skew_y: orig.skew_y,
+    }
+}
+
 /// Diagonal resize cursor for an axis-aligned box corner (0=TL, 1=TR, 2=BR, 3=BL).
 fn corner_resize_cursor(corner: usize) -> egui::CursorIcon {
     match corner % 4 {
@@ -3800,6 +3864,7 @@ impl StagePane {
             raster_stroke_state: None,
             raster_last_point: None,
             pending_raster_dabs: None,
+            layer_transform_drag: None,
             pending_undo_before: None,
             painting_canvas: None,
             pending_canvas_removal: None,
@@ -10126,9 +10191,10 @@ impl StagePane {
 
         // For vector layers, need a selection to transform
         // For video layers, transform the visible clip at playback time
-        if is_vector_layer && shared.selection.is_empty() {
-            return;
-        } else if !is_vector_layer && !is_video_layer {
+        // Any other layer type (raster, text, group), or a vector layer with nothing selected,
+        // transforms the layer AS A WHOLE via its own Layer::transform.
+        if !is_video_layer && (!is_vector_layer || shared.selection.is_empty()) {
+            self.handle_transform_layer(ui, response, world_pos, active_layer_id, shared);
             return;
         }
 
@@ -11076,6 +11142,189 @@ impl StagePane {
                 }
 
                 *shared.tool_state = ToolState::Idle;
+            }
+        }
+    }
+
+    /// Transform a whole layer via its own `Layer::transform` (position / rotation / scale),
+    /// pivoting about the document centre to match the renderer. Draws a bounding box with corner
+    /// (scale) and rotation handles, previews the drag live, and commits a `TransformLayerAction`
+    /// on release. Skew isn't exposed here yet; an existing non-zero skew is preserved.
+    fn handle_transform_layer(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        world_pos: egui::Vec2,
+        layer_id: uuid::Uuid,
+        shared: &mut SharedPaneState,
+    ) {
+        use lightningbeam_core::layer::AnyLayer;
+        use vello::kurbo::Point;
+
+        let point = Point::new(world_pos.x as f64, world_pos.y as f64);
+        let time = *shared.playback_time;
+
+        // Content bbox (raster uses its keyframe dims; everything else the document bounds) and
+        // the layer's current transform.
+        let (doc_w, doc_h) = {
+            let d = shared.action_executor.document();
+            (d.width, d.height)
+        };
+        let (content_w, content_h, cur_transform) = {
+            let doc = shared.action_executor.document();
+            let Some(layer) = doc.get_layer(&layer_id) else { return };
+            let (w, h) = match layer {
+                AnyLayer::Raster(rl) => rl
+                    .keyframe_at(time)
+                    .map(|kf| (kf.width as f64, kf.height as f64))
+                    .unwrap_or((doc_w, doc_h)),
+                _ => (doc_w, doc_h),
+            };
+            (w, h, layer.layer().transform.clone())
+        };
+
+        // Tween lock: don't disturb a layer that's mid motion-tween between keyframes.
+        if let Some(layer) = shared.action_executor.document().get_layer(&layer_id) {
+            if layer.layer().animation_data.is_object_tweened_at(layer_id, time) {
+                return;
+            }
+        }
+
+        let cx = doc_w / 2.0;
+        let cy = doc_h / 2.0;
+        let obj_affine = cur_transform.to_affine_about_center(cx, cy);
+        let corners: Vec<Point> = [
+            Point::new(0.0, 0.0),
+            Point::new(content_w, 0.0),
+            Point::new(content_w, content_h),
+            Point::new(0.0, content_h),
+        ]
+        .iter()
+        .map(|&p| obj_affine * p)
+        .collect();
+        let visual_center = obj_affine * Point::new(content_w / 2.0, content_h / 2.0);
+        let top_mid = corners[0].midpoint(corners[1]);
+        let up = {
+            let d = top_mid - visual_center;
+            let l = d.hypot();
+            if l > 1e-6 { d / l } else { Point::new(0.0, -1.0) - Point::ZERO }
+        };
+        let rot_offset = 30.0 / self.zoom.max(0.1) as f64;
+        let rot_handle = top_mid + up * rot_offset;
+
+        // --- Draw handles (foreground painter so they sit over the GPU canvas) ---
+        if let Some(rect) = self.last_viewport_rect {
+            let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.id().with(("layer_transform_handles", layer_id)),
+            ));
+            painter.set_clip_rect(rect);
+            let w2s = |p: Point| {
+                egui::pos2(
+                    rect.min.x + self.pan_offset.x + p.x as f32 * self.zoom,
+                    rect.min.y + self.pan_offset.y + p.y as f32 * self.zoom,
+                )
+            };
+            let blue = egui::Color32::from_rgb(0, 120, 255);
+            let s: Vec<egui::Pos2> = corners.iter().map(|&p| w2s(p)).collect();
+            for i in 0..4 {
+                painter.line_segment([s[i], s[(i + 1) % 4]], egui::Stroke::new(1.5, blue));
+            }
+            for &c in &s {
+                painter.rect_filled(egui::Rect::from_center_size(c, egui::vec2(8.0, 8.0)), 1.0, blue);
+                painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(8.0, 8.0)), 1.0, egui::Stroke::new(1.0, egui::Color32::WHITE), egui::StrokeKind::Middle);
+            }
+            let rh = w2s(rot_handle);
+            painter.line_segment([w2s(top_mid), rh], egui::Stroke::new(1.5, blue));
+            painter.circle_filled(rh, 5.0, blue);
+            painter.circle_stroke(rh, 5.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
+        }
+
+        let tol = 12.0 / self.zoom.max(0.1) as f64;
+
+        // --- Active drag: preview live, commit on release ---
+        if self.layer_transform_drag.as_ref().map(|d| d.layer_id) == Some(layer_id) {
+            let drag = self.layer_transform_drag.as_ref().unwrap();
+            let new_t = Self::compute_layer_transform(drag, point, cx, cy);
+            if let Some(layer) = shared.action_executor.document_mut().get_layer_mut(&layer_id) {
+                layer.layer_mut().transform = new_t.clone();
+            }
+            if self.rsp_any_released(ui) || response.drag_stopped() {
+                let drag = self.layer_transform_drag.take().unwrap();
+                if new_t != drag.original {
+                    use lightningbeam_core::actions::TransformLayerAction;
+                    // Restore the original so the action's execute is the single source of truth.
+                    if let Some(layer) = shared.action_executor.document_mut().get_layer_mut(&layer_id) {
+                        layer.layer_mut().transform = drag.original.clone();
+                    }
+                    shared.pending_actions.push(Box::new(TransformLayerAction::new(
+                        layer_id, time, drag.original.clone(), new_t,
+                    )));
+                }
+            }
+            return;
+        }
+
+        // --- Begin a drag on mouse-down over a handle ---
+        let start = self.rsp_drag_started(response)
+            || (self.rsp_primary_down(ui) && response.hovered()
+                && matches!(*shared.tool_state, lightningbeam_core::tool::ToolState::Idle));
+        if start {
+            let handle = if point.distance(rot_handle) < tol {
+                Some((LayerTransformHandle::Rotate, visual_center))
+            } else if let Some((i, _)) = corners.iter().enumerate().find(|(_, c)| point.distance(**c) < tol) {
+                Some((LayerTransformHandle::Corner(i), corners[(i + 2) % 4]))
+            } else if point_in_quad(&corners, point) {
+                Some((LayerTransformHandle::Move, visual_center))
+            } else {
+                None
+            };
+            if let Some((handle, pivot)) = handle {
+                self.layer_transform_drag = Some(LayerTransformDrag {
+                    layer_id,
+                    handle,
+                    start_mouse: point,
+                    original: cur_transform,
+                    pivot,
+                });
+            }
+        }
+    }
+
+    /// Compute the new layer transform for an in-progress drag. `cx`/`cy` are the document-centre
+    /// pivot the transform is expressed about.
+    fn compute_layer_transform(
+        drag: &LayerTransformDrag,
+        current_mouse: vello::kurbo::Point,
+        cx: f64,
+        cy: f64,
+    ) -> lightningbeam_core::object::Transform {
+        use lightningbeam_core::object::Transform;
+        use vello::kurbo::Affine;
+
+        let orig = &drag.original;
+        match drag.handle {
+            LayerTransformHandle::Move => {
+                let d = current_mouse - drag.start_mouse;
+                Transform { x: orig.x + d.x, y: orig.y + d.y, ..orig.clone() }
+            }
+            LayerTransformHandle::Rotate => {
+                let a0 = (drag.start_mouse.y - drag.pivot.y).atan2(drag.start_mouse.x - drag.pivot.x);
+                let a1 = (current_mouse.y - drag.pivot.y).atan2(current_mouse.x - drag.pivot.x);
+                let world_delta = Affine::translate((drag.pivot.x, drag.pivot.y))
+                    * Affine::rotate(a1 - a0)
+                    * Affine::translate((-drag.pivot.x, -drag.pivot.y));
+                decompose_transform(world_delta * orig.to_affine_about_center(cx, cy), orig)
+            }
+            LayerTransformHandle::Corner(_) => {
+                let sv = drag.start_mouse - drag.pivot;
+                let cv = current_mouse - drag.pivot;
+                let sx = if sv.x.abs() > 1e-3 { cv.x / sv.x } else { 1.0 };
+                let sy = if sv.y.abs() > 1e-3 { cv.y / sv.y } else { 1.0 };
+                let world_delta = Affine::translate((drag.pivot.x, drag.pivot.y))
+                    * Affine::scale_non_uniform(sx, sy)
+                    * Affine::translate((-drag.pivot.x, -drag.pivot.y));
+                decompose_transform(world_delta * orig.to_affine_about_center(cx, cy), orig)
             }
         }
     }

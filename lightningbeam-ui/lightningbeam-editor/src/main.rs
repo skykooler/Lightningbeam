@@ -7773,7 +7773,11 @@ impl eframe::App for EditorApp {
                 // must not depend on any particular pane (e.g. the timeline) being rendered —
                 // otherwise the Stage freezes during playback when that pane is off-screen.
                 document.current_time = time;
-                // Bake animation transforms for root layers
+                // Bake each layer's own animated transform (root + nested groups). The renderer
+                // reads layer.transform, so this is what makes an animated raster/vector/group
+                // layer move in the viewport.
+                bake_layer_transforms(&mut document.root.children, time);
+                // Bake animation transforms for root layers' clip instances
                 for layer in document.root.children.iter_mut() {
                     if let lightningbeam_core::layer::AnyLayer::Vector(vl) = layer {
                         for ci in &mut vl.clip_instances {
@@ -7788,6 +7792,7 @@ impl eframe::App for EditorApp {
                 // Bake animation transforms for layers inside movie clips
                 for clip in document.vector_clips.values_mut() {
                     for layer_node in clip.layers.roots.iter_mut() {
+                        bake_layer_transforms(std::slice::from_mut(&mut layer_node.data), time);
                         if let lightningbeam_core::layer::AnyLayer::Vector(vl) = &mut layer_node.data {
                             for ci in &mut vl.clip_instances {
                                 let (t, opacity) = vl.layer.animation_data.eval_clip_instance_transform(
@@ -9208,6 +9213,25 @@ fn render_pane(
 }
 
 /// Get a color for each pane type for visualization
+/// Bake each layer's own animated transform into `layer.transform` at `time`, recursing into
+/// groups. The renderer reads `layer.transform` directly (the compositor flatten pass), so this
+/// makes animated layer transforms show up in the viewport and in hit-testing without threading
+/// the eval through every render call — mirroring how clip-instance transforms are baked. Skips
+/// un-animated layers so it doesn't needlessly rewrite the common case.
+fn bake_layer_transforms(layers: &mut [lightningbeam_core::layer::AnyLayer], time: f64) {
+    for layer in layers.iter_mut() {
+        let id = layer.id();
+        if layer.layer().animation_data.has_object_transform(id) {
+            let base = layer.layer().transform.clone();
+            let t = layer.layer().animation_data.eval_layer_transform(id, time, &base);
+            layer.layer_mut().transform = t;
+        }
+        if let Some(children) = layer.children_mut() {
+            bake_layer_transforms(children, time);
+        }
+    }
+}
+
 fn pane_color(pane_type: PaneType) -> egui::Color32 {
     match pane_type {
         PaneType::Stage => egui::Color32::from_rgb(30, 40, 50),
