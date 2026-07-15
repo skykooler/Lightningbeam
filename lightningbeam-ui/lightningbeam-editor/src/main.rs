@@ -4237,8 +4237,18 @@ impl EditorApp {
             }
             // AddKeyframeAtPlayhead handled above together with NewKeyframe
             MenuAction::AddMotionTween => {
-                println!("Menu: Add Motion Tween");
-                // TODO: Implement add motion tween
+                // Keyframe the active layer's own transform at the playhead. After the first one,
+                // scrubbing + dragging the layer with the Transform tool updates the keyframe at
+                // that time, and the layer tweens between them.
+                if let Some(layer_id) = self.active_layer_id {
+                    let action = lightningbeam_core::actions::SetLayerTransformKeyframeAction::new(
+                        layer_id,
+                        self.playback_time,
+                    );
+                    if let Err(e) = self.action_executor.execute(Box::new(action)) {
+                        eprintln!("Failed to add motion tween: {}", e);
+                    }
+                }
             }
             MenuAction::AddShapeTween => {
                 if let Some(layer_id) = self.active_layer_id {
