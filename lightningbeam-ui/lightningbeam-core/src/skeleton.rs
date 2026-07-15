@@ -86,9 +86,21 @@ impl Skeleton {
     /// Robust to bad `parent` links (missing/cyclic parents fall back to identity so a malformed
     /// skeleton can't hang the renderer).
     pub fn compute_world(&self, time: f64, anim: &AnimationData) -> HashMap<Uuid, Affine> {
+        self.compute_world_with(time, anim, &HashMap::new())
+    }
+
+    /// Like [`Self::compute_world`], but bones listed in `overrides` use the given local transform
+    /// instead of their animated value. Used to preview an in-progress pose (the dragged bone plus
+    /// its descendants) without mutating any curves.
+    pub fn compute_world_with(
+        &self,
+        time: f64,
+        anim: &AnimationData,
+        overrides: &HashMap<Uuid, Transform>,
+    ) -> HashMap<Uuid, Affine> {
         let mut world: HashMap<Uuid, Affine> = HashMap::with_capacity(self.bones.len());
         for bone in &self.bones {
-            self.world_of(bone.id, time, anim, &mut world, 0);
+            self.world_of(bone.id, time, anim, overrides, &mut world, 0);
         }
         world
     }
@@ -98,6 +110,7 @@ impl Skeleton {
         id: Uuid,
         time: f64,
         anim: &AnimationData,
+        overrides: &HashMap<Uuid, Transform>,
         cache: &mut HashMap<Uuid, Affine>,
         depth: usize,
     ) -> Affine {
@@ -111,14 +124,25 @@ impl Skeleton {
         let Some(bone) = self.bone(id) else {
             return Affine::IDENTITY;
         };
-        let local = anim.eval_object_transform(id, time, &bone.rest).to_affine();
+        let local = match overrides.get(&id) {
+            Some(t) => t.to_affine(),
+            None => anim.eval_object_transform(id, time, &bone.rest).to_affine(),
+        };
         let parent_world = match bone.parent {
-            Some(pid) => self.world_of(pid, time, anim, cache, depth + 1),
+            Some(pid) => self.world_of(pid, time, anim, overrides, cache, depth + 1),
             None => Affine::IDENTITY,
         };
         let world = parent_world * local;
         cache.insert(id, world);
         world
+    }
+
+    /// The animated local transform of a bone at `time` (its curves, falling back to rest).
+    pub fn local_posed(&self, id: Uuid, time: f64, anim: &AnimationData) -> Transform {
+        match self.bone(id) {
+            Some(b) => anim.eval_object_transform(id, time, &b.rest),
+            None => Transform::default(),
+        }
     }
 }
 

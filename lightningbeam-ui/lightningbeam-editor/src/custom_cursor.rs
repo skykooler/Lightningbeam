@@ -122,6 +122,9 @@ impl CustomCursor {
 
             // Vertex editing: crosshair to place the point, glyph to say we're in bezier mode.
             Tool::BezierEdit => badge(icons::SPLINE),
+
+            // Rigging: crosshair to place/grab bone joints.
+            Tool::Bone => badge(icons::BONE),
         }
     }
 }

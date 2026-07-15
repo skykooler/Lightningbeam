@@ -3319,6 +3319,13 @@ pub struct StagePane {
     pending_raster_dabs: Option<PendingRasterDabs>,
     /// In-progress whole-layer transform drag (Transform tool on a layer with no selection).
     layer_transform_drag: Option<LayerTransformDrag>,
+    /// In-progress bone-tool drag (create / pose).
+    bone_drag: Option<BoneDrag>,
+    /// The selected bone (armature group id, bone id), for posing + highlight.
+    selected_bone: Option<(uuid::Uuid, uuid::Uuid)>,
+    /// Per-frame modifier/action hints shown in the stage's bottom-left corner (GIMP-style). Any
+    /// tool can push lines during input handling; cleared each frame and rendered by the stage.
+    stage_hints: Vec<String>,
     /// Undo snapshot info captured at mouse-down; claimed when readback completes.
     /// (layer_id, time, canvas_w, canvas_h, buffer_before)
     pending_undo_before: Option<(uuid::Uuid, f64, u32, u32, Vec<u8>)>,
@@ -3636,6 +3643,32 @@ enum LayerTransformHandle {
     Rotate,
 }
 
+/// What a bone-tool drag is doing.
+enum BoneDragKind {
+    /// Creating a root bone: joint fixed at the press point, tip follows the mouse.
+    CreateRoot,
+    /// Creating a child bone from `parent`'s tip.
+    CreateChild { parent_id: uuid::Uuid },
+    /// Posing an existing bone: rotate it about its joint.
+    Pose {
+        bone_id: uuid::Uuid,
+        /// The bone's animated local transform at drag start (undo + delta base).
+        old_local: lightningbeam_core::object::Transform,
+        /// Pointer angle about the joint at drag start (radians).
+        start_angle: f64,
+    },
+}
+
+/// In-progress bone-tool drag. World-space (document == armature) coords, camera removed.
+/// Phase 2a assumes the armature group's own transform is identity, so bone space == document
+/// space.
+struct BoneDrag {
+    group_id: uuid::Uuid,
+    /// The joint (world) the bone pivots/starts from.
+    joint: vello::kurbo::Point,
+    kind: BoneDragKind,
+}
+
 /// In-progress whole-layer transform drag. World-space (document) coords, camera removed.
 struct LayerTransformDrag {
     layer_id: uuid::Uuid,
@@ -3792,6 +3825,35 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
 
 /// Is `p` inside the convex quad `quad` (4 points in winding order)? Uses the consistent-sign
 /// cross-product test.
+/// Colour for a bone at hierarchy `depth` (root = 0, then level 1, 2, …). Cycles for deep chains.
+fn bone_depth_color(depth: usize) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 6] = [
+        egui::Color32::from_rgb(255, 170, 60),  // root — amber
+        egui::Color32::from_rgb(90, 200, 110),  // level 1 — green
+        egui::Color32::from_rgb(70, 190, 230),  // level 2 — cyan
+        egui::Color32::from_rgb(120, 150, 255), // level 3 — blue
+        egui::Color32::from_rgb(200, 130, 240), // level 4 — purple
+        egui::Color32::from_rgb(240, 120, 170), // level 5 — pink
+    ];
+    PALETTE[depth % PALETTE.len()]
+}
+
+/// Shortest distance from point `p` to the segment `a`–`b`.
+fn dist_point_segment(
+    p: vello::kurbo::Point,
+    a: vello::kurbo::Point,
+    b: vello::kurbo::Point,
+) -> f64 {
+    let ab = b - a;
+    let len2 = ab.hypot2();
+    if len2 < 1e-12 {
+        return p.distance(a);
+    }
+    let t = (((p - a).dot(ab)) / len2).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    p.distance(proj)
+}
+
 fn point_in_quad(quad: &[vello::kurbo::Point], p: vello::kurbo::Point) -> bool {
     if quad.len() != 4 {
         return false;
@@ -3868,6 +3930,9 @@ impl StagePane {
             raster_last_point: None,
             pending_raster_dabs: None,
             layer_transform_drag: None,
+            bone_drag: None,
+            selected_bone: None,
+            stage_hints: Vec::new(),
             pending_undo_before: None,
             painting_canvas: None,
             pending_canvas_removal: None,
@@ -11323,6 +11388,359 @@ impl StagePane {
         }
     }
 
+    /// Create + pose bones on the active armature group (Bone tool). Draws the skeleton overlay,
+    /// hit-tests joints/tips/bodies, and drives a self-contained drag lifecycle:
+    /// - drag from empty space → create a **root** bone (joint = press point, tip follows mouse);
+    /// - `Shift`+drag from a bone's tip → extrude a **child** bone;
+    /// - drag from a bone (tip or body) → **pose** it (rotate about its joint), which keyframes at
+    ///   the current time via `TransformBoneAction`.
+    ///
+    /// Phase 2a: bones only draw + animate; they don't deform the layers inside the group yet.
+    fn handle_bone_tool(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        world_pos: egui::Vec2,
+        shared: &mut SharedPaneState,
+    ) {
+        use lightningbeam_core::layer::AnyLayer;
+        use lightningbeam_core::object::Transform;
+        use lightningbeam_core::skeleton::Bone;
+        use std::collections::HashMap;
+        use vello::kurbo::{Affine, Point};
+
+        let point = Point::new(world_pos.x as f64, world_pos.y as f64);
+        let time = *shared.playback_time;
+
+        // The Bone tool operates on the active layer, which must be a group (the armature). A plain
+        // group with no skeleton is fine — the first bone auto-creates one.
+        let Some(group_id) = *shared.active_layer_id else { return };
+        let has_skeleton = {
+            let doc = shared.action_executor.document();
+            match doc.get_layer(&group_id) {
+                Some(AnyLayer::Group(_)) => true,
+                _ => return,
+            }
+        };
+        let _ = has_skeleton;
+
+        // Snapshot the bones and their posed world transforms this frame.
+        let (bones, world): (Vec<Bone>, HashMap<uuid::Uuid, Affine>) = {
+            let doc = shared.action_executor.document();
+            match doc.get_layer(&group_id) {
+                Some(AnyLayer::Group(g)) => match &g.skeleton {
+                    Some(skel) => (
+                        skel.bones.clone(),
+                        skel.compute_world(time, &g.layer.animation_data),
+                    ),
+                    None => (Vec::new(), HashMap::new()),
+                },
+                _ => (Vec::new(), HashMap::new()),
+            }
+        };
+
+        let joint_of = |b: &Bone| world.get(&b.id).map(|w| *w * Point::ZERO).unwrap_or(Point::ZERO);
+        let tip_of = |b: &Bone| world.get(&b.id).map(|w| *w * b.local_tip()).unwrap_or(Point::ZERO);
+        let tol = 10.0 / self.zoom.max(0.1) as f64;
+
+        // Corner hints (drawn by the stage). Content depends on whether the armature has bones yet.
+        self.stage_hints = if bones.is_empty() {
+            vec!["Drag: new root bone".to_string()]
+        } else {
+            vec![
+                "Drag empty: new root bone".to_string(),
+                "Drag bone: pose (rotate)".to_string(),
+                "Shift + drag tip: new child bone".to_string(),
+            ]
+        };
+
+        // The overlay (skeleton, previews) is drawn every frame from the persistent render path in
+        // `render_bone_overlay`, so it stays visible even with the cursor off-stage.
+
+        // --- Active drag: preview above; commit on release ---
+        if self.bone_drag.as_ref().map(|d| d.group_id) == Some(group_id) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if self.rsp_any_released(ui) || response.drag_stopped() {
+                let drag = self.bone_drag.take().unwrap();
+                match drag.kind {
+                    BoneDragKind::CreateRoot => {
+                        let v = point - drag.joint;
+                        let len = v.hypot();
+                        if len >= tol {
+                            let rest = Transform {
+                                x: drag.joint.x,
+                                y: drag.joint.y,
+                                rotation: v.y.atan2(v.x).to_degrees(),
+                                ..Transform::default()
+                            };
+                            let bone = Bone::new("Bone", None, rest, len);
+                            let action = lightningbeam_core::actions::BoneCreateAction::new(group_id, bone);
+                            self.selected_bone = Some((group_id, action.bone_id()));
+                            shared.pending_actions.push(Box::new(action));
+                        }
+                    }
+                    BoneDragKind::CreateChild { parent_id } => {
+                        let v = point - drag.joint;
+                        let len = v.hypot();
+                        if len >= tol {
+                            // Parent world angle (so the child's rest is relative to the parent joint).
+                            let parent_world_angle = world
+                                .get(&parent_id)
+                                .map(|w| { let c = w.as_coeffs(); c[1].atan2(c[0]) })
+                                .unwrap_or(0.0);
+                            let parent_len =
+                                bones.iter().find(|b| b.id == parent_id).map(|b| b.length).unwrap_or(0.0);
+                            let world_angle = v.y.atan2(v.x);
+                            let rest = Transform {
+                                // Child joint sits at the parent's tip: (parent_len, 0) in parent space.
+                                x: parent_len,
+                                y: 0.0,
+                                rotation: (world_angle - parent_world_angle).to_degrees(),
+                                ..Transform::default()
+                            };
+                            let bone = Bone::new("Bone", Some(parent_id), rest, len);
+                            let action = lightningbeam_core::actions::BoneCreateAction::new(group_id, bone);
+                            self.selected_bone = Some((group_id, action.bone_id()));
+                            shared.pending_actions.push(Box::new(action));
+                        }
+                    }
+                    BoneDragKind::Pose { bone_id, old_local, start_angle } => {
+                        let cur_angle = (point.y - drag.joint.y).atan2(point.x - drag.joint.x);
+                        let delta_deg = (cur_angle - start_angle).to_degrees();
+                        if delta_deg.abs() > 1e-3 {
+                            let mut new_local = old_local.clone();
+                            new_local.rotation = old_local.rotation + delta_deg;
+                            let action = lightningbeam_core::actions::TransformBoneAction::new(
+                                group_id, bone_id, time, old_local, new_local,
+                            );
+                            shared.pending_actions.push(Box::new(action));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // --- Cursor feedback + begin a drag on mouse-down ---
+        // Nearest bone tip (for pose / child-extrude) and nearest bone body (for pose).
+        let hit_tip = bones.iter().find(|b| point.distance(tip_of(b)) < tol).map(|b| b.id);
+        let hit_body = bones.iter().find(|b| {
+            let j = joint_of(b);
+            let t = tip_of(b);
+            point.distance(j) < tol || dist_point_segment(point, j, t) < tol
+        }).map(|b| b.id);
+
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        let over_bone = hit_tip.is_some() || hit_body.is_some();
+        ui.ctx().set_cursor_icon(if over_bone && shift_held {
+            // Shift over a bone → extrude a child bone.
+            egui::CursorIcon::Copy
+        } else if over_bone {
+            egui::CursorIcon::Grab
+        } else {
+            egui::CursorIcon::Crosshair
+        });
+
+        let start = self.rsp_drag_started(response)
+            || (self.rsp_primary_down(ui)
+                && response.hovered()
+                && matches!(*shared.tool_state, lightningbeam_core::tool::ToolState::Idle));
+        if !start {
+            return;
+        }
+
+        if shift_held {
+            // Extrude a child bone from a tip (falls back to the nearest bone's tip).
+            if let Some(parent_id) = hit_tip.or(hit_body) {
+                let parent_tip = bones.iter().find(|b| b.id == parent_id).map(|b| tip_of(b)).unwrap_or(point);
+                self.bone_drag = Some(BoneDrag {
+                    group_id,
+                    joint: parent_tip,
+                    kind: BoneDragKind::CreateChild { parent_id },
+                });
+                return;
+            }
+        }
+
+        if let Some(bone_id) = hit_body.or(hit_tip) {
+            // Pose the bone: rotate it about its joint. Guard against posing an in-between (tweened)
+            // frame, which would splice a spurious keyframe into the tween.
+            let tweened = {
+                let doc = shared.action_executor.document();
+                matches!(doc.get_layer(&group_id), Some(AnyLayer::Group(g))
+                    if g.layer.animation_data.is_object_tweened_at(bone_id, time))
+            };
+            self.selected_bone = Some((group_id, bone_id));
+            if tweened {
+                return;
+            }
+            let joint = bones.iter().find(|b| b.id == bone_id).map(|b| joint_of(b)).unwrap_or(point);
+            let old_local = {
+                let doc = shared.action_executor.document();
+                match doc.get_layer(&group_id) {
+                    Some(AnyLayer::Group(g)) => g
+                        .skeleton
+                        .as_ref()
+                        .map(|s| s.local_posed(bone_id, time, &g.layer.animation_data))
+                        .unwrap_or_default(),
+                    _ => Transform::default(),
+                }
+            };
+            let start_angle = (point.y - joint.y).atan2(point.x - joint.x);
+            self.bone_drag = Some(BoneDrag {
+                group_id,
+                joint,
+                kind: BoneDragKind::Pose { bone_id, old_local, start_angle },
+            });
+        } else {
+            // Empty space: start a root bone.
+            self.bone_drag = Some(BoneDrag {
+                group_id,
+                joint: point,
+                kind: BoneDragKind::CreateRoot,
+            });
+        }
+    }
+
+    /// Draw the bone-tool overlay every frame from the persistent render path (so it stays visible
+    /// with the cursor off-stage): the skeleton (bones coloured by depth — root, level 1, level 2…),
+    /// and the in-progress create/pose preview. The corner hint box is drawn separately by
+    /// `render_stage_hints`. Only shown when the Bone tool is active on an armature group.
+    fn render_bone_overlay(&self, ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState) {
+        use lightningbeam_core::layer::AnyLayer;
+        use lightningbeam_core::skeleton::Bone;
+        use std::collections::HashMap;
+        use vello::kurbo::{Affine, Point};
+
+        if *shared.selected_tool != lightningbeam_core::tool::Tool::Bone {
+            return;
+        }
+        let Some(group_id) = *shared.active_layer_id else { return };
+        let time = *shared.playback_time;
+
+        // Snapshot bones + posed world transforms. If a pose drag is active, override the dragged
+        // bone's local so the whole chain previews the in-progress rotation without touching curves.
+        let (bones, world): (Vec<Bone>, HashMap<uuid::Uuid, Affine>) = {
+            let doc = shared.action_executor.document();
+            let Some(AnyLayer::Group(g)) = doc.get_layer(&group_id) else { return };
+            let Some(skel) = &g.skeleton else { return };
+
+            let mut overrides: HashMap<uuid::Uuid, lightningbeam_core::object::Transform> = HashMap::new();
+            if let Some(BoneDrag { group_id: gid, joint, kind: BoneDragKind::Pose { bone_id, old_local, start_angle } }) =
+                self.bone_drag.as_ref()
+            {
+                if *gid == group_id {
+                    if let Some(mouse) = self.pointer_world(ui, rect) {
+                        let cur_angle = (mouse.y - joint.y).atan2(mouse.x - joint.x);
+                        let mut posed = old_local.clone();
+                        posed.rotation = old_local.rotation + (cur_angle - start_angle).to_degrees();
+                        overrides.insert(*bone_id, posed);
+                    }
+                }
+            }
+            (skel.bones.clone(), skel.compute_world_with(time, &g.layer.animation_data, &overrides))
+        };
+
+        // Depth of each bone (root = 0) for depth-coloured drawing.
+        let by_id: HashMap<uuid::Uuid, &Bone> = bones.iter().map(|b| (b.id, b)).collect();
+        let mut depth: HashMap<uuid::Uuid, usize> = HashMap::new();
+        for b in &bones {
+            let mut d = 0usize;
+            let mut cur = b.parent;
+            while let Some(pid) = cur {
+                d += 1;
+                if d > bones.len() { break; } // cyclic guard
+                cur = by_id.get(&pid).and_then(|p| p.parent);
+            }
+            depth.insert(b.id, d);
+        }
+
+        let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.id().with(("bone_overlay", group_id)),
+        ));
+        painter.set_clip_rect(rect);
+        let w2s = |p: Point| {
+            egui::pos2(
+                rect.min.x + self.pan_offset.x + p.x as f32 * self.zoom,
+                rect.min.y + self.pan_offset.y + p.y as f32 * self.zoom,
+            )
+        };
+        let joint_of = |b: &Bone| world.get(&b.id).map(|w| *w * Point::ZERO).unwrap_or(Point::ZERO);
+        let tip_of = |b: &Bone| world.get(&b.id).map(|w| *w * b.local_tip()).unwrap_or(Point::ZERO);
+
+        for b in &bones {
+            let (js, ts) = (w2s(joint_of(b)), w2s(tip_of(b)));
+            let selected = self.selected_bone == Some((group_id, b.id));
+            let col = bone_depth_color(*depth.get(&b.id).unwrap_or(&0));
+            // Selected bone: a white halo under the segment to distinguish it from its depth colour.
+            if selected {
+                painter.line_segment([js, ts], egui::Stroke::new(5.0, egui::Color32::WHITE));
+            }
+            painter.line_segment([js, ts], egui::Stroke::new(2.5, col));
+            painter.circle_filled(js, 4.0, col);
+            painter.circle_stroke(js, 4.0, egui::Stroke::new(1.0, egui::Color32::WHITE));
+            painter.circle_stroke(ts, 3.0, egui::Stroke::new(1.5, col));
+        }
+
+        // In-progress create preview: a line from the anchor joint to the cursor.
+        if let Some(drag) = self.bone_drag.as_ref().filter(|d| d.group_id == group_id) {
+            if matches!(drag.kind, BoneDragKind::CreateRoot | BoneDragKind::CreateChild { .. }) {
+                if let Some(mouse) = self.pointer_world(ui, rect) {
+                    let green = egui::Color32::from_rgb(120, 230, 120);
+                    painter.line_segment([w2s(drag.joint), w2s(mouse)], egui::Stroke::new(2.0, green));
+                    painter.circle_filled(w2s(drag.joint), 4.0, green);
+                }
+            }
+        }
+    }
+
+    /// Draw the per-frame stage hints (`self.stage_hints`) as a GIMP-style translucent box in the
+    /// bottom-left corner. A shared facility: any tool can push hint lines during input handling.
+    fn render_stage_hints(&self, ui: &egui::Ui, rect: egui::Rect) {
+        if self.stage_hints.is_empty() {
+            return;
+        }
+        let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.id().with("stage_hints"),
+        ));
+        painter.set_clip_rect(rect);
+        let font = egui::FontId::proportional(12.0);
+        let (pad, line_h) = (6.0_f32, 16.0_f32);
+        let width = self
+            .stage_hints
+            .iter()
+            .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), egui::Color32::WHITE).size().x)
+            .fold(0.0_f32, f32::max)
+            + pad * 2.0;
+        let box_h = line_h * self.stage_hints.len() as f32 + pad * 2.0;
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + 8.0, rect.max.y - box_h - 8.0),
+            egui::vec2(width, box_h),
+        );
+        painter.rect_filled(box_rect, 4.0, egui::Color32::from_black_alpha(160));
+        for (i, line) in self.stage_hints.iter().enumerate() {
+            painter.text(
+                egui::pos2(box_rect.min.x + pad, box_rect.min.y + pad + i as f32 * line_h),
+                egui::Align2::LEFT_TOP,
+                line,
+                font.clone(),
+                egui::Color32::from_rgb(230, 230, 230),
+            );
+        }
+    }
+
+    /// The current pointer position in document/world space, or `None` if the pointer is unknown.
+    fn pointer_world(&self, ui: &egui::Ui, rect: egui::Rect) -> Option<vello::kurbo::Point> {
+        let p = ui.input(|i| i.pointer.latest_pos())?;
+        let c = p - rect.min - self.pan_offset;
+        Some(vello::kurbo::Point::new(
+            (c.x / self.zoom) as f64,
+            (c.y / self.zoom) as f64,
+        ))
+    }
+
     /// Write `t` to the raster cel `kf_id` (if given) or the layer's own transform, for the live
     /// drag preview.
     fn apply_layer_or_cel_transform(
@@ -11500,6 +11918,9 @@ impl StagePane {
 
     fn handle_input(&mut self, ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState) {
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+
+        // Per-frame stage hints (bottom-left corner); tools repopulate them below.
+        self.stage_hints.clear();
 
         // Check for mouse release to complete drag operations (even if mouse is offscreen)
         use lightningbeam_core::tool::ToolState;
@@ -11995,6 +12416,9 @@ impl StagePane {
                 }
                 Tool::Transform => {
                     self.handle_transform_tool(ui, &response, world_pos, shared);
+                }
+                Tool::Bone => {
+                    self.handle_bone_tool(ui, &response, world_pos, shared);
                 }
                 Tool::PaintBucket if !vector_inbetween => {
                     self.handle_paint_bucket_tool(&response, world_pos, shared);
@@ -13446,8 +13870,14 @@ impl PaneRenderer for StagePane {
             Self::draw_raster_transform_handles_static(ui, rect, ts, zoom, pan);
         }
 
+        // Bone-tool skeleton overlay (drawn here so it persists regardless of pointer position)
+        self.render_bone_overlay(ui, rect, shared);
+
         // Render snap indicator (works for all tools, not just Select/BezierEdit)
         self.render_snap_indicator(ui, rect, shared);
+
+        // Shared stage hint box (bottom-left), populated by tools during input handling
+        self.render_stage_hints(ui, rect);
 
         // Draw ghost cursor during test mode replay
         #[cfg(debug_assertions)]

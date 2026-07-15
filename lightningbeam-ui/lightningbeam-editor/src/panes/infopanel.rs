@@ -1359,6 +1359,52 @@ impl InfopanelPane {
             });
     }
 
+    /// Render the armature section for an active group layer: "Add Armature" when the group has no
+    /// skeleton, or the bone count + "Remove Armature" when it does. Rigging (drawing/posing bones)
+    /// happens on the stage with the Bone tool; this just toggles the skeleton on the group.
+    fn render_group_armature_section(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState, layer_id: Uuid) {
+        // Only for group layers; snapshot bone count, then drop the borrow before mutating shared.
+        let bone_count = {
+            let document = shared.action_executor.document();
+            match document.get_layer(&layer_id) {
+                Some(AnyLayer::Group(g)) => Some(g.skeleton.as_ref().map(|s| s.bones.len())),
+                _ => None,
+            }
+        };
+        let Some(bone_count) = bone_count else { return };
+
+        egui::CollapsingHeader::new("Armature")
+            .id_salt(("armature", path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                match bone_count {
+                    None => {
+                        ui.label("This group has no armature.");
+                        if ui.button("Add Armature").clicked() {
+                            shared.pending_actions.push(Box::new(
+                                lightningbeam_core::actions::SetArmatureAction::add(layer_id),
+                            ));
+                        }
+                        ui.label(
+                            egui::RichText::new("Then use the Bone tool to draw bones on the stage.")
+                                .weak()
+                                .small(),
+                        );
+                    }
+                    Some(n) => {
+                        ui.label(format!("{} bone{}", n, if n == 1 { "" } else { "s" }));
+                        if ui.button("Remove Armature").clicked() {
+                            shared.pending_actions.push(Box::new(
+                                lightningbeam_core::actions::SetArmatureAction::remove(layer_id),
+                            ));
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+            });
+    }
+
     /// Render a text-layer section: edit the text content, font, size, color,
     /// alignment, and box size of the active text layer. Driven by the *active*
     /// layer so it appears whenever a text layer is selected.
@@ -1907,6 +1953,7 @@ impl PaneRenderer for InfopanelPane {
                 if let Some(active_id) = *shared.active_layer_id {
                     self.render_raster_layer_section(ui, path, shared, active_id);
                     self.render_text_layer_section(ui, path, shared, active_id);
+                    self.render_group_armature_section(ui, path, shared, active_id);
                 }
 
                 // Onion-skinning view settings — always available, regardless of selection.

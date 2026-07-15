@@ -2440,6 +2440,32 @@ impl TimelinePane {
                 continue;
             }
 
+            // Right-click a group layer's header → add/remove its armature (skeleton). The interact
+            // sits under the row's sub-widgets, so it only claims right-clicks on empty header area.
+            if let Some(AnyLayer::Group(g)) = document.get_layer(&layer_id) {
+                let has_skeleton = g.skeleton.is_some();
+                let menu_resp = ui.interact(
+                    header_rect,
+                    ui.id().with(("layer_header_ctx", layer_id)),
+                    egui::Sense::click(),
+                );
+                menu_resp.context_menu(|ui| {
+                    if has_skeleton {
+                        if ui.button("Remove Armature").clicked() {
+                            pending_actions.push(Box::new(
+                                lightningbeam_core::actions::SetArmatureAction::remove(layer_id),
+                            ));
+                            ui.close();
+                        }
+                    } else if ui.button("Add Armature").clicked() {
+                        pending_actions.push(Box::new(
+                            lightningbeam_core::actions::SetArmatureAction::add(layer_id),
+                        ));
+                        ui.close();
+                    }
+                });
+            }
+
             // Gutter area (left of indicator) — solid group color, with collapse chevron
             if indent > 0.0 {
                 let gutter_rect = egui::Rect::from_min_size(

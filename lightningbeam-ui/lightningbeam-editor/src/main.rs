@@ -512,7 +512,8 @@ impl ToolIconCache {
                 | Tool::MagicWand
                 | Tool::QuickSelect
                 | Tool::Warp
-                | Tool::Liquify => tool_icons::TODO,
+                | Tool::Liquify
+                | Tool::Bone => tool_icons::TODO,
             };
             if let Some(texture) = rasterize_svg(svg_data, tool.icon_file(), 180, ctx) {
                 self.icons.insert(tool, texture);

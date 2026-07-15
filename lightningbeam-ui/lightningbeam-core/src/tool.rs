@@ -80,6 +80,9 @@ pub enum Tool {
     Warp,
     /// Liquify - freeform pixel warping
     Liquify,
+    // ── Rigging ───────────────────────────────────────────────────────────
+    /// Bone tool — create and pose skeleton bones on an armature group
+    Bone,
 }
 
 /// Region select mode
@@ -315,6 +318,7 @@ impl Tool {
             Tool::QuickSelect   => "Quick Select",
             Tool::Warp          => "Warp",
             Tool::Liquify       => "Liquify",
+            Tool::Bone          => "Bone",
         }
     }
 
@@ -353,7 +357,8 @@ impl Tool {
             | Tool::MagicWand
             | Tool::QuickSelect
             | Tool::Warp
-            | Tool::Liquify     => "todo.svg",
+            | Tool::Liquify
+            | Tool::Bone        => "todo.svg",
         }
     }
 
@@ -402,6 +407,8 @@ impl Tool {
                 Tool::Eyedropper, Tool::Text,
             ],
             Some(LayerType::Text) => &[Tool::Select, Tool::Text, Tool::Transform],
+            // A group is where the armature lives, so the Bone tool shows here.
+            Some(LayerType::Group) => &[Tool::Select, Tool::Transform, Tool::Bone, Tool::Text],
             _ => &[Tool::Select, Tool::Text],
         }
     }
