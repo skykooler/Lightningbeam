@@ -717,7 +717,7 @@ fn render_vector_layer_to_scene(
     layer: &VectorLayer,
     scene: &mut Scene,
     base_transform: Affine,
-    parent_opacity: f64,
+    layer_opacity: f64,
     image_cache: &mut ImageCache,
     video_manager: &std::sync::Arc<std::sync::Mutex<crate::video::VideoManager>>,
     extract: Option<&mut VideoExtract>,
@@ -728,7 +728,7 @@ fn render_vector_layer_to_scene(
         layer,
         scene,
         base_transform,
-        parent_opacity,
+        layer_opacity,
         image_cache,
         video_manager,
         extract,
@@ -918,7 +918,8 @@ fn render_layer(
 ) {
     match layer {
         AnyLayer::Vector(vector_layer) => {
-            render_vector_layer(document, time, vector_layer, scene, base_transform, parent_opacity, image_cache, video_manager, extract)
+            // Legacy single-scene path bakes everything, so fold this layer's own opacity in.
+            render_vector_layer(document, time, vector_layer, scene, base_transform, parent_opacity * vector_layer.layer.opacity, image_cache, video_manager, extract)
         }
         AnyLayer::Audio(_) => {
             // Audio layers don't render visually
@@ -1509,13 +1510,14 @@ fn render_vector_layer(
     layer: &VectorLayer,
     scene: &mut Scene,
     base_transform: Affine,
-    parent_opacity: f64,
+    // The final opacity to bake into the scene. Callers that composite this layer separately
+    // (the isolated path) pass 1.0 so opacity is applied ONCE, at composite time; callers that
+    // bake everything into one scene (the legacy path) pass `parent × this layer's opacity`.
+    layer_opacity: f64,
     image_cache: &mut ImageCache,
     video_manager: &std::sync::Arc<std::sync::Mutex<crate::video::VideoManager>>,
     mut extract: Option<&mut VideoExtract>,
 ) {
-    // Cascade opacity: parent_opacity × layer.opacity
-    let layer_opacity = parent_opacity * layer.layer.opacity;
 
     // Render the layer's own VectorGraph (loose shapes) first, then clip instances
     // (groups / movie clips) on top. Shape tweens are applied here.
@@ -1820,17 +1822,17 @@ fn render_vector_graph_cpu(
     }
 }
 
-/// Render a vector layer to a CPU pixmap.
+/// Render a vector layer to a CPU pixmap. `layer_opacity` is the final opacity to bake (see
+/// [`render_vector_layer`]); the compositor applies the top layer's own opacity separately.
 fn render_vector_layer_cpu(
     document: &Document,
     time: f64,
     layer: &crate::layer::VectorLayer,
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     base_transform: Affine,
-    parent_opacity: f64,
+    layer_opacity: f64,
     image_cache: &mut ImageCache,
 ) {
-    let layer_opacity = parent_opacity * layer.layer.opacity;
 
     // Loose shapes first, then clip instances (groups / movie clips) on top.
     if let Some(graph) = layer.tweened_graph_at(time) {
@@ -1916,7 +1918,10 @@ fn render_vector_content_cpu(
 ) {
     match layer {
         AnyLayer::Vector(vector_layer) => {
-            render_vector_layer_cpu(document, time, vector_layer, pixmap, base_transform, parent_opacity, image_cache);
+            // Bake this layer's own opacity into the pixmap (mirrors the GPU legacy path). The
+            // top-level layer's own opacity is applied by the compositor instead — see
+            // `render_layer_isolated_cpu`, which passes 1.0 so it isn't double-counted here.
+            render_vector_layer_cpu(document, time, vector_layer, pixmap, base_transform, parent_opacity * vector_layer.layer.opacity, image_cache);
         }
         AnyLayer::Group(group_layer) => {
             for child in &group_layer.children {
@@ -1944,15 +1949,31 @@ fn render_layer_isolated_cpu(
     // Reuse the GPU path for non-vector layer types (they don't use the Vello scene anyway)
     let mut rendered = render_layer_isolated(document, time, layer, base_transform, image_cache, video_manager, camera_frame);
 
-    // For vector layers, replace the empty scene with a CPU pixmap
-    if matches!(rendered.layer_type, RenderedLayerType::Vector) {
-        let opacity = layer.opacity() as f64;
+    // For vector layers, replace the empty scene with a CPU pixmap. Render content at opacity 1.0
+    // for the top layer (its own opacity is on `rendered.opacity`, applied once by the compositor)
+    // and skip empty layers rather than allocating a full pixmap for them.
+    if matches!(rendered.layer_type, RenderedLayerType::Vector) && rendered.has_content {
         if let Some(mut pixmap) = tiny_skia::Pixmap::new(width.max(1), height.max(1)) {
             {
                 let mut pm = pixmap.as_mut();
-                render_vector_content_cpu(document, time, layer, &mut pm, base_transform, opacity, image_cache);
+                match layer {
+                    // A group's own opacity is applied by the compositor; its children bake their
+                    // own (parent = 1.0). Mirrors the GPU isolated Group arm.
+                    AnyLayer::Group(group_layer) => {
+                        for child in &group_layer.children {
+                            render_vector_content_cpu(document, time, child, &mut pm, base_transform, 1.0, image_cache);
+                        }
+                    }
+                    // A top-level vector: render content at 1.0 (own opacity → compositor). Call
+                    // render_vector_layer_cpu directly rather than render_vector_content_cpu, which
+                    // would bake the layer's own opacity a second time.
+                    AnyLayer::Vector(vector_layer) => {
+                        render_vector_layer_cpu(document, time, vector_layer, &mut pm, base_transform, 1.0, image_cache);
+                    }
+                    // Text has no CPU-fallback renderer yet (GPU path only).
+                    _ => {}
+                }
             }
-            rendered.has_content = true;
             rendered.cpu_pixmap = Some(pixmap);
         }
     }
