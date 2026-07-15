@@ -503,10 +503,15 @@ fn flatten_layer<'a>(
             rows.push(TimelineRow::CollapsedGroup { group: g, depth });
         }
         AnyLayer::Group(g) => {
-            // Expanded group: no header row, emit children directly.
+            // Expanded group: no header row, emit children directly. Children are stored
+            // bottom-to-top (index 0 = bottom, same convention as root.children), so reverse them
+            // for display exactly like the root layers above — the topmost timeline row is the
+            // top of the composite. Without this, a group's layers show upside-down relative to
+            // their render order, and the drag-reorder math (which assumes the timeline reverses
+            // children) computes the wrong drop index.
             // The first emitted row gets the collapse triangle for this group.
             let mut first_emitted = true;
-            for child in &g.children {
+            for child in g.children.iter().rev() {
                 let before_len = rows.len();
                 flatten_layer(child, depth + 1, Some(g), rows);
                 // Mark the first emitted GroupChild row with the collapse triangle

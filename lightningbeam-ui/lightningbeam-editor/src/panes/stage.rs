@@ -1145,6 +1145,13 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             let mut onion_vector_ghosts: Vec<(vello::Scene, [f32; 3], f32)> = Vec::new();
             if self.ctx.onion.enabled && !shared.is_cpu_renderer {
                 if let Some(active_id) = self.ctx.active_layer_id {
+                    // Ghosts must be drawn with the same accumulated transform the compositor gave
+                    // the active layer's real entry, or a layer inside a transformed group would
+                    // have misplaced ghosts. Falls back to the camera transform for top-level.
+                    let ghost_base = composite_result.layers.iter()
+                        .find(|l| l.layer_id == active_id)
+                        .map(|l| l.base_transform)
+                        .unwrap_or(camera_transform);
                     if let Some(layer) = self.ctx.document.get_layer(&active_id) {
                         if let lightningbeam_core::layer::AnyLayer::Vector(vl) = layer {
                             let onion = self.ctx.onion;
@@ -1167,7 +1174,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                                 for (idx, tint, op) in want {
                                     let kf_time = vl.keyframes[idx].time;
                                     let rl = lightningbeam_core::renderer::render_layer_isolated(
-                                        &self.ctx.document, kf_time, layer, camera_transform,
+                                        &self.ctx.document, kf_time, layer, ghost_base, 1.0,
                                         &mut image_cache, &shared.video_manager,
                                         self.ctx.webcam_frame.as_ref(),
                                     );
@@ -1476,6 +1483,19 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 } else {
                     None
                 };
+
+                // Flattening groups multiplies the entry count, so skip entries with nothing to
+                // draw rather than burning a full-viewport HDR buffer + Vello pass + composite on
+                // them. But keep an empty entry when it still has work: a tool is painting into
+                // its GPU canvas, it's the active layer (onion ghosts render in its arm), or it's
+                // a float (composited from CPU pixels, has_content aside).
+                if !rendered_layer.has_content
+                    && gpu_canvas_kf.is_none()
+                    && Some(rendered_layer.layer_id) != self.ctx.active_layer_id
+                    && !matches!(rendered_layer.layer_type, RenderedLayerType::Float { .. })
+                {
+                    continue;
+                }
 
                 match &rendered_layer.layer_type {
                     RenderedLayerType::Vector => {
@@ -12932,13 +12952,22 @@ impl PaneRenderer for StagePane {
             let doc = shared.action_executor.document_mut();
             fn collect_dirty(layers: &mut [lightningbeam_core::layer::AnyLayer], out: &mut Vec<uuid::Uuid>) {
                 for layer in layers.iter_mut() {
-                    if let lightningbeam_core::layer::AnyLayer::Raster(rl) = layer {
-                        for kf in &mut rl.keyframes {
-                            if kf.texture_dirty {
-                                out.push(kf.id);
-                                kf.texture_dirty = false;
+                    match layer {
+                        lightningbeam_core::layer::AnyLayer::Raster(rl) => {
+                            for kf in &mut rl.keyframes {
+                                if kf.texture_dirty {
+                                    out.push(kf.id);
+                                    kf.texture_dirty = false;
+                                }
                             }
                         }
+                        // Recurse into groups: a raster nested in a group dirties its keyframe on
+                        // commit/undo just like a top-level one, and its GPU cache must be
+                        // invalidated too, or the committed stroke never re-uploads.
+                        lightningbeam_core::layer::AnyLayer::Group(g) => {
+                            collect_dirty(&mut g.children, out);
+                        }
+                        _ => {}
                     }
                 }
             }

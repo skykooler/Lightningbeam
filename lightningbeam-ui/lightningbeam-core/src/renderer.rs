@@ -304,6 +304,10 @@ pub struct RenderedLayer {
     pub blend_mode: BlendMode,
     /// Whether this layer has any visible content
     pub has_content: bool,
+    /// The full affine this entry was rendered with (camera × ancestor group transforms × this
+    /// layer's own transform). Lets the float-insertion and onion-skin code recover a flattened
+    /// group child's placement without re-deriving it.
+    pub base_transform: Affine,
     /// Layer variant — determines how the compositor renders this entry.
     pub layer_type: RenderedLayerType,
 }
@@ -318,6 +322,7 @@ impl RenderedLayer {
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             has_content: false,
+            base_transform: Affine::IDENTITY,
             layer_type: RenderedLayerType::Vector,
         }
     }
@@ -331,6 +336,7 @@ impl RenderedLayer {
             opacity,
             blend_mode,
             has_content: false,
+            base_transform: Affine::IDENTITY,
             layer_type: RenderedLayerType::Vector,
         }
     }
@@ -345,6 +351,7 @@ impl RenderedLayer {
             opacity,
             blend_mode: BlendMode::Normal,
             has_content,
+            base_transform: Affine::IDENTITY,
             layer_type: RenderedLayerType::Effect { effect_instances },
         }
     }
@@ -384,6 +391,166 @@ fn video_decode_target(document: &Document, base_transform: Affine) -> (u32, u32
     (w, h)
 }
 
+/// Accumulated state as the flatten walk descends the layer tree. All three fields describe the
+/// *ancestors* of the layer being visited — they exclude the layer's own transform/opacity.
+#[derive(Clone, Copy)]
+struct FlattenCtx {
+    /// camera × ancestor group transforms.
+    transform: Affine,
+    /// product of ancestor group opacities.
+    opacity: f64,
+    /// nesting depth (0 = top level). Used to keep nested Effect layers inert.
+    depth: u32,
+}
+
+/// Selects which renderer the flatten walk drives, so the GPU and CPU compositing paths share one
+/// traversal and cannot drift.
+enum Backend {
+    Gpu,
+    Cpu { width: u32, height: u32 },
+}
+
+/// Flatten `layer` into `out`, emitting one `RenderedLayer` per non-group layer with its
+/// accumulated transform and opacity. Groups are walked into and emit nothing themselves, so a
+/// group's raster/vector/video children land in the composite list as their own GPU entries
+/// instead of being baked into the group's Vello scene.
+#[allow(clippy::too_many_arguments)]
+fn flatten_layer(
+    document: &Document,
+    time: f64,
+    layer: &AnyLayer,
+    ctx: FlattenCtx,
+    image_cache: &mut ImageCache,
+    video_manager: &std::sync::Arc<std::sync::Mutex<crate::video::VideoManager>>,
+    camera_frame: Option<&crate::webcam::CaptureFrame>,
+    backend: &Backend,
+    out: &mut Vec<RenderedLayer>,
+) {
+    // A hidden layer (including one hidden inside a group — which the old group-baking path
+    // wrongly still drew) contributes nothing.
+    if !layer.visible() {
+        return;
+    }
+    // Audio layers never draw.
+    if matches!(layer, AnyLayer::Audio(_)) {
+        return;
+    }
+    // Effect layers nested in a group stay inert: an Effect post-processes the whole HDR
+    // accumulator, so activating a nested one would grade everything under the group, not just the
+    // group. TODO: group-scoped effects need an isolated per-group accumulator.
+    if ctx.depth > 0 && matches!(layer, AnyLayer::Effect(_)) {
+        return;
+    }
+
+    // This layer's own transform, pivoting about the document centre, composed onto the ancestors.
+    let own = layer
+        .transform()
+        .to_affine_about_center(document.width / 2.0, document.height / 2.0);
+    let xform = ctx.transform * own;
+
+    if let AnyLayer::Group(group) = layer {
+        let child_ctx = FlattenCtx {
+            transform: xform,
+            opacity: ctx.opacity * layer.opacity(),
+            depth: ctx.depth + 1,
+        };
+        for child in &group.children {
+            flatten_layer(document, time, child, child_ctx, image_cache, video_manager, camera_frame, backend, out);
+        }
+        return; // the group itself emits nothing
+    }
+
+    let rendered = match backend {
+        Backend::Gpu => render_layer_isolated(
+            document, time, layer, xform, ctx.opacity, image_cache, video_manager, camera_frame,
+        ),
+        Backend::Cpu { width, height } => render_layer_isolated_cpu(
+            document, time, layer, xform, ctx.opacity, *width, *height, image_cache, video_manager, camera_frame,
+        ),
+    };
+    out.push(rendered);
+}
+
+/// Build the flat, bottom-to-top composite layer list for either backend.
+#[allow(clippy::too_many_arguments)]
+fn build_composite_layers(
+    document: &Document,
+    time: f64,
+    base_transform: Affine,
+    image_cache: &mut ImageCache,
+    video_manager: &std::sync::Arc<std::sync::Mutex<crate::video::VideoManager>>,
+    camera_frame: Option<&crate::webcam::CaptureFrame>,
+    backend: Backend,
+) -> Vec<RenderedLayer> {
+    // Solo is evaluated among top-level layers only (matching today's behavior). TODO: a soloed
+    // layer inside a group is not yet honored.
+    let any_soloed = document.visible_layers().any(|l| l.soloed());
+    let mut out = Vec::new();
+    let ctx = FlattenCtx { transform: base_transform, opacity: 1.0, depth: 0 };
+    for layer in document.visible_layers().filter(|l| !any_soloed || l.soloed()) {
+        flatten_layer(document, time, layer, ctx, image_cache, video_manager, camera_frame, &backend, &mut out);
+    }
+    out
+}
+
+/// Insert the floating raster selection immediately above its parent layer, so it composites at
+/// the right z-position in both edit and export. Shared by the GPU and CPU paths.
+fn insert_floating_selection(
+    layers: &mut Vec<RenderedLayer>,
+    floating_selection: Option<&crate::selection::RasterFloatingSelection>,
+) {
+    let Some(float_sel) = floating_selection else { return };
+    let Some(pos) = layers.iter().position(|l| l.layer_id == float_sel.layer_id) else { return };
+    // Inherit the parent's accumulated transform so the float follows it into any transformed
+    // group / clip context.
+    let parent_transform = layers[pos].base_transform;
+    let float_entry = RenderedLayer {
+        layer_id: Uuid::nil(), // sentinel — not a real document layer
+        scene: Scene::new(),
+        cpu_pixmap: None,
+        opacity: 1.0,
+        blend_mode: crate::gpu::BlendMode::Normal,
+        has_content: !float_sel.pixels.is_empty(),
+        base_transform: parent_transform,
+        layer_type: RenderedLayerType::Float {
+            canvas_id: float_sel.canvas_id,
+            x: float_sel.x,
+            y: float_sel.y,
+            width: float_sel.width,
+            height: float_sel.height,
+            transform: parent_transform,
+            pixels: std::sync::Arc::clone(&float_sel.pixels),
+        },
+    };
+    layers.insert(pos + 1, float_entry);
+}
+
+/// One-shot diagnostic dump of the resolved composite layer list. `LB_LAYER_DEBUG=1` to enable.
+fn debug_dump_composite(layers: &[RenderedLayer]) {
+    if std::env::var("LB_LAYER_DEBUG").is_err() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("[LB_LAYER_DEBUG] composite layers = {}", layers.len());
+        for (i, l) in layers.iter().enumerate() {
+            let desc = match &l.layer_type {
+                RenderedLayerType::Vector =>
+                    format!("Vector (has_content={}, cpu={})", l.has_content, l.cpu_pixmap.is_some()),
+                RenderedLayerType::Raster { width, height, dirty, .. } =>
+                    format!("Raster {width}x{height} dirty={dirty}"),
+                RenderedLayerType::Video { instances } =>
+                    format!("Video ({} instance(s))", instances.len()),
+                RenderedLayerType::Float { width, height, .. } =>
+                    format!("Float {width}x{height}"),
+                RenderedLayerType::Effect { effect_instances } =>
+                    format!("Effect ({} instance(s))", effect_instances.len()),
+            };
+            eprintln!("[LB_LAYER_DEBUG]   layer[{i}] id={} opacity={:.3} type={desc}", l.layer_id, l.opacity);
+        }
+    });
+}
+
 pub fn render_document_for_compositing(
     document: &Document,
     base_transform: Affine,
@@ -399,91 +566,11 @@ pub fn render_document_for_compositing(
     let mut background = Scene::new();
     render_background(document, &mut background, base_transform, draw_checkerboard);
 
-    // Check if any layers are soloed
-    let any_soloed = document.visible_layers().any(|layer| layer.soloed());
-
-    // Collect layers to render
-    let layers_to_render: Vec<_> = document
-        .visible_layers()
-        .filter(|layer| {
-            if any_soloed {
-                layer.soloed()
-            } else {
-                true
-            }
-        })
-        .collect();
-
-    // Render each layer to its own scene
-    let mut rendered_layers = Vec::with_capacity(layers_to_render.len());
-
-    for layer in layers_to_render {
-        let rendered = render_layer_isolated(
-            document,
-            time,
-            layer,
-            base_transform,
-            image_cache,
-            video_manager,
-            camera_frame,
-        );
-        rendered_layers.push(rendered);
-    }
-
-    // Insert the floating raster selection immediately above its parent layer.
-    // This ensures it composites at the correct z-position in both edit and export.
-    if let Some(float_sel) = floating_selection {
-        if let Some(pos) = rendered_layers.iter().position(|l| l.layer_id == float_sel.layer_id) {
-            // Inherit the parent layer's transform so the float follows it into
-            // any transformed clip context.
-            let parent_transform = match &rendered_layers[pos].layer_type {
-                RenderedLayerType::Raster { transform, .. } => *transform,
-                _ => Affine::IDENTITY,
-            };
-            let float_entry = RenderedLayer {
-                layer_id: Uuid::nil(), // sentinel — not a real document layer
-                scene: Scene::new(),
-                cpu_pixmap: None,
-                opacity: 1.0,
-                blend_mode: crate::gpu::BlendMode::Normal,
-                has_content: !float_sel.pixels.is_empty(),
-                layer_type: RenderedLayerType::Float {
-                    canvas_id: float_sel.canvas_id,
-                    x: float_sel.x,
-                    y: float_sel.y,
-                    width: float_sel.width,
-                    height: float_sel.height,
-                    transform: parent_transform,
-                    pixels: std::sync::Arc::clone(&float_sel.pixels),
-                },
-            };
-            rendered_layers.insert(pos + 1, float_entry);
-        }
-    }
-
-    // One-shot diagnostic: dump what the compositor actually receives. Set
-    // LB_LAYER_DEBUG=1 to print a single snapshot of each layer's resolved type.
-    if std::env::var("LB_LAYER_DEBUG").is_ok() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            eprintln!("[LB_LAYER_DEBUG] composite layers = {}", rendered_layers.len());
-            for (i, l) in rendered_layers.iter().enumerate() {
-                let desc = match &l.layer_type {
-                    RenderedLayerType::Vector =>
-                        format!("Vector (has_content={}, scene_empty={})", l.has_content, l.cpu_pixmap.is_none()),
-                    RenderedLayerType::Raster { width, height, dirty, .. } =>
-                        format!("Raster {width}x{height} dirty={dirty}"),
-                    RenderedLayerType::Video { instances } =>
-                        format!("Video ({} instance(s))", instances.len()),
-                    RenderedLayerType::Float { width, height, .. } =>
-                        format!("Float {width}x{height}"),
-                    RenderedLayerType::Effect { effect_instances } =>
-                        format!("Effect ({} instance(s))", effect_instances.len()),
-                };
-                eprintln!("[LB_LAYER_DEBUG]   layer[{i}] id={} type={desc}", l.layer_id);
-            }
-        });
-    }
+    let mut rendered_layers = build_composite_layers(
+        document, time, base_transform, image_cache, video_manager, camera_frame, Backend::Gpu,
+    );
+    insert_floating_selection(&mut rendered_layers, floating_selection);
+    debug_dump_composite(&rendered_layers);
 
     CompositeRenderResult {
         background,
@@ -504,17 +591,21 @@ pub fn render_layer_isolated(
     time: f64,
     layer: &AnyLayer,
     base_transform: Affine,
+    // Product of ancestor (group) opacities — EXCLUDES this layer's own opacity. Together with
+    // this layer's opacity it forms the whole cascade the compositor applies once.
+    parent_opacity: f64,
     image_cache: &mut ImageCache,
     video_manager: &std::sync::Arc<std::sync::Mutex<crate::video::VideoManager>>,
     camera_frame: Option<&crate::webcam::CaptureFrame>,
 ) -> RenderedLayer {
     let layer_id = layer.id();
-    let opacity = layer.opacity() as f32;
+    let effective = (parent_opacity * layer.opacity()) as f32;
 
     // TODO: When we add blend mode support to layers, read it here
     let blend_mode = BlendMode::Normal;
 
-    let mut rendered = RenderedLayer::with_settings(layer_id, opacity, blend_mode);
+    let mut rendered = RenderedLayer::with_settings(layer_id, effective, blend_mode);
+    rendered.base_transform = base_transform;
 
     // Render layer content with full opacity (1.0) - opacity applied during compositing
     match layer {
@@ -534,9 +625,15 @@ pub fn render_layer_isolated(
                 Some(&mut ex),
             );
             if !ex.instances.is_empty() && !ex.drew_other {
-                // Pure video: discard the (now-empty) scene and emit GPU instances.
+                // Pure video: discard the (now-empty) scene and emit GPU instances. The scene was
+                // rendered at 1.0, so fold the cascade into each instance and drop rendered.opacity
+                // to 1.0 — Video composites from inst.opacity and ignores rendered.opacity.
                 rendered.scene = Scene::new();
                 rendered.has_content = true;
+                for inst in &mut ex.instances {
+                    inst.opacity *= effective;
+                }
+                rendered.opacity = 1.0;
                 rendered.layer_type = RenderedLayerType::Video { instances: ex.instances };
             } else {
                 if !ex.instances.is_empty() {
@@ -560,7 +657,10 @@ pub fn render_layer_isolated(
         }
         AnyLayer::Video(video_layer) => {
             use crate::animation::TransformProperty;
-            let layer_opacity = layer.opacity();
+            // Video ignores RenderedLayer::opacity — the compositor reads each instance's own
+            // opacity — so fold the whole cascade (ancestors × this layer) into the instances and
+            // leave rendered.opacity at 1.0 (set after the loop) so it isn't applied twice.
+            let layer_opacity = parent_opacity * layer.opacity();
             let mut video_mgr = video_manager.lock().unwrap();
             let mut instances = Vec::new();
             let (target_w, target_h) = video_decode_target(document, base_transform);
@@ -585,18 +685,9 @@ pub fn render_layer_isolated(
                 let skew_y   = anim.eval(&crate::animation::AnimationTarget::Object { id, property: TransformProperty::SkewY   }, time, t.skew_y);
                 let inst_opacity = anim.eval(&crate::animation::AnimationTarget::Object { id, property: TransformProperty::Opacity }, time, clip_instance.opacity);
 
-                let cx = video_clip.width  / 2.0;
-                let cy = video_clip.height / 2.0;
-                let skew_transform = if skew_x != 0.0 || skew_y != 0.0 {
-                    let sx = if skew_x != 0.0 { Affine::new([1.0, 0.0, skew_x.to_radians().tan(), 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
-                    let sy = if skew_y != 0.0 { Affine::new([1.0, skew_y.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
-                    Affine::translate((cx, cy)) * sx * sy * Affine::translate((-cx, -cy))
-                } else { Affine::IDENTITY };
-
-                let clip_transform = Affine::translate((x, y))
-                    * Affine::rotate(rotation.to_radians())
-                    * Affine::scale_non_uniform(scale_x, scale_y)
-                    * skew_transform;
+                let animated = crate::object::Transform { x, y, rotation, scale_x, scale_y, skew_x, skew_y };
+                let clip_transform =
+                    animated.to_affine_about_center(video_clip.width / 2.0, video_clip.height / 2.0);
 
                 // The decoded frame is scaled down to fit the document (decoder caps
                 // at the canvas size), so its pixel size is smaller than the clip's
@@ -645,6 +736,7 @@ pub fn render_layer_isolated(
             }
 
             rendered.has_content = !instances.is_empty();
+            rendered.opacity = 1.0; // opacity already folded into each instance
             rendered.layer_type = RenderedLayerType::Video { instances };
         }
         AnyLayer::Effect(effect_layer) => {
@@ -656,7 +748,9 @@ pub fn render_layer_isolated(
                 .into_iter()
                 .cloned()
                 .collect();
-            return RenderedLayer::effect_layer(layer_id, opacity, active_effects);
+            let mut eff = RenderedLayer::effect_layer(layer_id, effective, active_effects);
+            eff.base_transform = base_transform;
+            return eff;
         }
         AnyLayer::Group(group_layer) => {
             // Render each child into the group's scene with an extraction sink. The
@@ -1934,12 +2028,15 @@ fn render_vector_content_cpu(
     }
 }
 
-/// Render a single layer to its own isolated CPU pixmap.
+/// Render a single layer to its own isolated CPU pixmap. `parent_opacity` is the product of
+/// ancestor opacities (excludes this layer's own), matching [`render_layer_isolated`].
+#[allow(clippy::too_many_arguments)]
 fn render_layer_isolated_cpu(
     document: &Document,
     time: f64,
     layer: &AnyLayer,
     base_transform: Affine,
+    parent_opacity: f64,
     width: u32,
     height: u32,
     image_cache: &mut ImageCache,
@@ -1947,7 +2044,7 @@ fn render_layer_isolated_cpu(
     camera_frame: Option<&crate::webcam::CaptureFrame>,
 ) -> RenderedLayer {
     // Reuse the GPU path for non-vector layer types (they don't use the Vello scene anyway)
-    let mut rendered = render_layer_isolated(document, time, layer, base_transform, image_cache, video_manager, camera_frame);
+    let mut rendered = render_layer_isolated(document, time, layer, base_transform, parent_opacity, image_cache, video_manager, camera_frame);
 
     // For vector layers, replace the empty scene with a CPU pixmap. Render content at opacity 1.0
     // for the top layer (its own opacity is on `rendered.opacity`, applied once by the compositor)
@@ -2008,50 +2105,12 @@ pub fn render_document_for_compositing_cpu(
         pixmap
     });
 
-    // Solo check
-    let any_soloed = document.visible_layers().any(|layer| layer.soloed());
-
-    let layers_to_render: Vec<_> = document
-        .visible_layers()
-        .filter(|layer| if any_soloed { layer.soloed() } else { true })
-        .collect();
-
-    let mut rendered_layers = Vec::with_capacity(layers_to_render.len());
-    for layer in layers_to_render {
-        let rendered = render_layer_isolated_cpu(
-            document, time, layer, base_transform, w, h,
-            image_cache, video_manager, camera_frame,
-        );
-        rendered_layers.push(rendered);
-    }
-
-    // Insert floating raster selection at the correct z-position (same logic as GPU path)
-    if let Some(float_sel) = floating_selection {
-        if let Some(pos) = rendered_layers.iter().position(|l| l.layer_id == float_sel.layer_id) {
-            let parent_transform = match &rendered_layers[pos].layer_type {
-                RenderedLayerType::Raster { transform, .. } => *transform,
-                _ => Affine::IDENTITY,
-            };
-            let float_entry = RenderedLayer {
-                layer_id: Uuid::nil(),
-                scene: Scene::new(),
-                cpu_pixmap: None,
-                opacity: 1.0,
-                blend_mode: crate::gpu::BlendMode::Normal,
-                has_content: !float_sel.pixels.is_empty(),
-                layer_type: RenderedLayerType::Float {
-                    canvas_id: float_sel.canvas_id,
-                    x: float_sel.x,
-                    y: float_sel.y,
-                    width: float_sel.width,
-                    height: float_sel.height,
-                    transform: parent_transform,
-                    pixels: std::sync::Arc::clone(&float_sel.pixels),
-                },
-            };
-            rendered_layers.insert(pos + 1, float_entry);
-        }
-    }
+    let mut rendered_layers = build_composite_layers(
+        document, time, base_transform, image_cache, video_manager, camera_frame,
+        Backend::Cpu { width: w, height: h },
+    );
+    insert_floating_selection(&mut rendered_layers, floating_selection);
+    debug_dump_composite(&rendered_layers);
 
     CompositeRenderResult {
         background: Scene::new(),
