@@ -6212,7 +6212,7 @@ impl PaneRenderer for TimelinePane {
         &mut self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
-        _path: &NodePath,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
         // Reset layer control click flag at start of frame
@@ -6537,6 +6537,7 @@ impl PaneRenderer for TimelinePane {
                 .get(&drag_key)
                 .and_then(|v| v.clone());
             let lane_id = egui::Id::new("automation_lane")
+                .with(path)
                 .with(lane.layer_id)
                 .with(lane.node_id);
             let lane_min_x = lane.lane_rect.min.x;
@@ -6950,7 +6951,7 @@ impl PaneRenderer for TimelinePane {
 
                         // Show tooltip with thumbnail positioned near cursor
                         let tooltip_pos = hover_pos + egui::vec2(10.0, 10.0);
-                        egui::Area::new(egui::Id::new(format!("video_hover_tooltip_{}", clip_id)))
+                        egui::Area::new(egui::Id::new(format!("video_hover_tooltip_{}", clip_id)).with(path))
                             .fixed_pos(tooltip_pos)
                             .order(egui::Order::Tooltip)
                             .show(ui.ctx(), |ui| {
@@ -6965,7 +6966,7 @@ impl PaneRenderer for TimelinePane {
                     } else {
                         // Show simple tooltip if no thumbnail available
                         let tooltip_pos = hover_pos + egui::vec2(10.0, 10.0);
-                        egui::Area::new(egui::Id::new(format!("video_tooltip_{}", clip_id)))
+                        egui::Area::new(egui::Id::new(format!("video_tooltip_{}", clip_id)).with(path))
                             .fixed_pos(tooltip_pos)
                             .order(egui::Order::Tooltip)
                             .show(ui.ctx(), |ui| {
@@ -7314,7 +7315,7 @@ impl PaneRenderer for TimelinePane {
                     MenuAction::ActualSize | MenuAction::RecenterView => {
                         shared.pending_handlers.push(super::ViewActionHandler {
                             priority: our_priority,
-                            pane_path: _path.clone(),
+                            pane_path: path.clone(),
                             zoom_center: center,
                         });
                     }
