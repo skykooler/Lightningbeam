@@ -3326,6 +3326,12 @@ pub struct StagePane {
     /// Per-frame modifier/action hints shown in the stage's bottom-left corner (GIMP-style). Any
     /// tool can push lines during input handling; cleared each frame and rendered by the stage.
     stage_hints: Vec<String>,
+    /// In-progress weight-paint stroke (weight-paint mode).
+    weight_paint_stroke: Option<WeightPaintStroke>,
+    /// Cached heatmap texture for the weight-paint overlay, plus the (layer, bone, cel) it was
+    /// built for so it's only rebuilt when the target changes or a stroke is editing it.
+    weight_overlay_tex: Option<egui::TextureHandle>,
+    weight_overlay_key: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid)>,
     /// Undo snapshot info captured at mouse-down; claimed when readback completes.
     /// (layer_id, time, canvas_w, canvas_h, buffer_before)
     pending_undo_before: Option<(uuid::Uuid, f64, u32, u32, Vec<u8>)>,
@@ -3669,6 +3675,18 @@ struct BoneDrag {
     kind: BoneDragKind,
 }
 
+/// In-progress weight-paint stroke (weight-paint mode reuses the brush tools to paint a bone's
+/// per-pixel skinning influence into a raster cel). Coordinates are cel-local pixels.
+struct WeightPaintStroke {
+    layer_id: uuid::Uuid,
+    keyframe_id: uuid::Uuid,
+    bone_id: uuid::Uuid,
+    /// The bone's weight map before the stroke, for undo (`None` = the cel had no map).
+    before: Option<Vec<u8>>,
+    /// Last stamped cel-pixel position, to interpolate dabs along fast strokes.
+    last_pixel: Option<vello::kurbo::Point>,
+}
+
 /// In-progress whole-layer transform drag. World-space (document) coords, camera removed.
 struct LayerTransformDrag {
     layer_id: uuid::Uuid,
@@ -3825,8 +3843,63 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
 
 /// Is `p` inside the convex quad `quad` (4 points in winding order)? Uses the consistent-sign
 /// cross-product test.
+/// Stamp one soft circular weight-brush dab into a single-channel weight map at cel-pixel `(cx,cy)`.
+/// `alpha` is the per-dab strength (0..1); the value moves toward 255 (add) or 0 (remove) so
+/// repeated dabs build up/erode smoothly without overshooting. `hardness` sets the solid-core
+/// fraction before the edge falloff begins.
+fn stamp_weight_dab(
+    map: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    hardness: f64,
+    alpha: f64,
+    add: bool,
+) {
+    if radius <= 0.0 {
+        return;
+    }
+    let x0 = (cx - radius).floor().max(0.0) as usize;
+    let y0 = (cy - radius).floor().max(0.0) as usize;
+    let x1 = ((cx + radius).ceil() as isize).clamp(0, w as isize) as usize;
+    let y1 = ((cy + radius).ceil() as isize).clamp(0, h as isize) as usize;
+    let core = (hardness * radius).min(radius); // solid up to here, then fade to 0 at `radius`
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
+            if d > radius {
+                continue;
+            }
+            let fall = if d <= core || radius <= core {
+                1.0
+            } else {
+                1.0 - (d - core) / (radius - core)
+            };
+            let a = (alpha * fall).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let idx = y * w + x;
+            let v = map[idx] as f64;
+            let nv = if add { v + (255.0 - v) * a } else { v * (1.0 - a) };
+            map[idx] = nv.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Whether any descendant of `group` (recursively) is `layer_id`.
+fn group_subtree_contains(group: &lightningbeam_core::layer::GroupLayer, layer_id: uuid::Uuid) -> bool {
+    use lightningbeam_core::layer::AnyLayer;
+    fn contains(layer: &AnyLayer, id: uuid::Uuid) -> bool {
+        layer.id() == id || layer.children().iter().any(|ch| contains(ch, id))
+    }
+    group.children.iter().any(|ch| contains(ch, layer_id))
+}
+
 /// Colour for a bone at hierarchy `depth` (root = 0, then level 1, 2, …). Cycles for deep chains.
-fn bone_depth_color(depth: usize) -> egui::Color32 {
+pub(crate) fn bone_depth_color(depth: usize) -> egui::Color32 {
     const PALETTE: [egui::Color32; 6] = [
         egui::Color32::from_rgb(255, 170, 60),  // root — amber
         egui::Color32::from_rgb(90, 200, 110),  // level 1 — green
@@ -3933,6 +4006,9 @@ impl StagePane {
             bone_drag: None,
             selected_bone: None,
             stage_hints: Vec::new(),
+            weight_paint_stroke: None,
+            weight_overlay_tex: None,
+            weight_overlay_key: None,
             pending_undo_before: None,
             painting_canvas: None,
             pending_canvas_removal: None,
@@ -11612,10 +11688,16 @@ impl StagePane {
         use std::collections::HashMap;
         use vello::kurbo::{Affine, Point};
 
-        if *shared.selected_tool != lightningbeam_core::tool::Tool::Bone {
+        // Show the skeleton with the Bone tool (active layer is the armature group) OR while
+        // weight-painting (active layer is a raster child) so you can see the bones you're
+        // painting influence for.
+        let show = *shared.selected_tool == lightningbeam_core::tool::Tool::Bone
+            || shared.raster_settings.weight_paint;
+        if !show {
             return;
         }
-        let Some(group_id) = *shared.active_layer_id else { return };
+        let Some(active_id) = *shared.active_layer_id else { return };
+        let Some(group_id) = self.armature_group_id(shared, active_id) else { return };
         let time = *shared.playback_time;
 
         // Snapshot bones + posed world transforms. If a pose drag is active, override the dragged
@@ -11695,6 +11777,140 @@ impl StagePane {
         }
     }
 
+    /// The armature group governing `layer_id`: the layer itself if it is a group with a skeleton,
+    /// otherwise the nearest ancestor group with a skeleton that contains it. `None` if neither.
+    fn armature_group_id(&self, shared: &SharedPaneState, layer_id: uuid::Uuid) -> Option<uuid::Uuid> {
+        use lightningbeam_core::layer::AnyLayer;
+        let doc = shared.action_executor.document();
+        if let Some(AnyLayer::Group(g)) = doc.get_layer(&layer_id) {
+            if g.skeleton.is_some() {
+                return Some(layer_id);
+            }
+        }
+        for layer in doc.all_layers() {
+            if let AnyLayer::Group(g) = layer {
+                if g.skeleton.is_some() && group_subtree_contains(g, layer_id) {
+                    return Some(g.layer.id);
+                }
+            }
+        }
+        None
+    }
+
+    /// The depth colour of `bone_id` (matching the skeleton overlay), found by scanning armature
+    /// groups for the skeleton that owns it. `None` if no skeleton contains the bone.
+    fn skeleton_bone_color(&self, shared: &SharedPaneState, bone_id: uuid::Uuid) -> Option<egui::Color32> {
+        use lightningbeam_core::layer::AnyLayer;
+        let doc = shared.action_executor.document();
+        for layer in doc.all_layers() {
+            if let AnyLayer::Group(g) = layer {
+                if let Some(skel) = &g.skeleton {
+                    if skel.bone(bone_id).is_some() {
+                        let mut depth = 0usize;
+                        let mut cur = skel.bone(bone_id).and_then(|b| b.parent);
+                        while let Some(pid) = cur {
+                            depth += 1;
+                            if depth > skel.bones.len() {
+                                break;
+                            }
+                            cur = skel.bone(pid).and_then(|b| b.parent);
+                        }
+                        return Some(bone_depth_color(depth));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Draw the weight-paint heatmap overlay: the selected bone's influence on the active raster
+    /// cel, tinted red (opaque = full influence). Only while weight-paint mode is on. The heatmap
+    /// texture is rebuilt only when the target cel/bone changes or a stroke is editing it.
+    fn render_weight_overlay(&mut self, ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState) {
+        use lightningbeam_core::layer::AnyLayer;
+        use vello::kurbo::Point;
+
+        if !shared.raster_settings.weight_paint {
+            self.weight_overlay_tex = None;
+            self.weight_overlay_key = None;
+            return;
+        }
+        let Some(layer_id) = *shared.active_layer_id else { return };
+        let Some(bone_id) = shared.raster_settings.weight_paint_bone else { return };
+        let time = *shared.playback_time;
+
+        // Pull the cel dims, weight map, and cel→document affine.
+        let built = {
+            let doc = shared.action_executor.document();
+            let (dw, dh) = (doc.width, doc.height);
+            match doc.get_layer(&layer_id) {
+                Some(AnyLayer::Raster(rl)) => rl.keyframe_at(time).and_then(|kf| {
+                    kf.weight_map(bone_id).map(|map| {
+                        let aff = kf.transform.to_affine_about_center(dw / 2.0, dh / 2.0);
+                        (kf.id, kf.width as usize, kf.height as usize, map.to_vec(), aff)
+                    })
+                }),
+                _ => None,
+            }
+        };
+        let Some((kf_id, cw, ch, map, cel_affine)) = built else { return };
+        if cw == 0 || ch == 0 || map.len() != cw * ch {
+            return;
+        }
+
+        // Tint the heatmap with the bone's own depth colour (matches the skeleton overlay).
+        let tint = self.skeleton_bone_color(shared, bone_id).unwrap_or(egui::Color32::from_rgb(255, 40, 40));
+
+        // Rebuild the heatmap texture only when needed (target changed or actively painting).
+        let key = (layer_id, bone_id, kf_id);
+        let painting = self.weight_paint_stroke.is_some();
+        if self.weight_overlay_tex.is_none() || self.weight_overlay_key != Some(key) || painting {
+            let mut pixels = Vec::with_capacity(cw * ch);
+            for &w in &map {
+                // Transparent at 0 influence → the bone's colour at full influence.
+                let a = ((w as f32 / 255.0) * 0.6 * 255.0) as u8;
+                pixels.push(egui::Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), a));
+            }
+            let image = egui::ColorImage::new([cw, ch], pixels);
+            let handle = self.weight_overlay_tex.get_or_insert_with(|| {
+                ui.ctx().load_texture("weight_overlay", egui::ColorImage::example(), egui::TextureOptions::LINEAR)
+            });
+            handle.set(image, egui::TextureOptions::LINEAR);
+            self.weight_overlay_key = Some(key);
+        }
+        let Some(tex) = &self.weight_overlay_tex else { return };
+
+        // Map the cel's four corners to screen and draw the texture as a quad mesh.
+        let w2s = |p: Point| {
+            egui::pos2(
+                rect.min.x + self.pan_offset.x + p.x as f32 * self.zoom,
+                rect.min.y + self.pan_offset.y + p.y as f32 * self.zoom,
+            )
+        };
+        let corners = [
+            (Point::new(0.0, 0.0), egui::pos2(0.0, 0.0)),
+            (Point::new(cw as f64, 0.0), egui::pos2(1.0, 0.0)),
+            (Point::new(cw as f64, ch as f64), egui::pos2(1.0, 1.0)),
+            (Point::new(0.0, ch as f64), egui::pos2(0.0, 1.0)),
+        ];
+        let mut mesh = egui::epaint::Mesh::with_texture(tex.id());
+        for (cp, uv) in corners {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: w2s(cel_affine * cp),
+                uv,
+                color: egui::Color32::WHITE,
+            });
+        }
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+
+        let mut painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.id().with(("weight_overlay", layer_id)),
+        ));
+        painter.set_clip_rect(rect);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
     /// Draw the per-frame stage hints (`self.stage_hints`) as a GIMP-style translucent box in the
     /// bottom-left corner. A shared facility: any tool can push hint lines during input handling.
     fn render_stage_hints(&self, ui: &egui::Ui, rect: egui::Rect) {
@@ -11728,6 +11944,159 @@ impl StagePane {
                 font.clone(),
                 egui::Color32::from_rgb(230, 230, 230),
             );
+        }
+    }
+
+    /// Weight-paint mode: paint the selected bone's per-pixel skinning influence into the active
+    /// raster cel by reusing the brush tools (paint tools add, Erase removes). CPU soft-brush into
+    /// the cel's single-channel weight map; the whole stroke commits as one undoable action.
+    fn handle_weight_paint_stroke(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        world_pos: egui::Vec2,
+        add: bool,
+        shared: &mut SharedPaneState,
+    ) {
+        use lightningbeam_core::layer::AnyLayer;
+        use vello::kurbo::Point;
+
+        let Some(layer_id) = *shared.active_layer_id else { return };
+        let time = *shared.playback_time;
+
+        // Active layer must be a raster layer with a cel at this time. Grab the cel id/dims and the
+        // cel→document affine (renderer convention: pivot about the document centre).
+        let (kf_id, cw, ch, cel_affine) = {
+            let doc = shared.action_executor.document();
+            let (dw, dh) = (doc.width, doc.height);
+            match doc.get_layer(&layer_id) {
+                Some(AnyLayer::Raster(rl)) => match rl.keyframe_at(time) {
+                    Some(kf) => (
+                        kf.id,
+                        kf.width as usize,
+                        kf.height as usize,
+                        kf.transform.to_affine_about_center(dw / 2.0, dh / 2.0),
+                    ),
+                    None => return,
+                },
+                _ => return,
+            }
+        };
+        if cw == 0 || ch == 0 {
+            return;
+        }
+
+        // A target bone is required.
+        let Some(bone_id) = shared.raster_settings.weight_paint_bone else {
+            self.stage_hints = vec!["Weight paint: pick a bone (Bone tool → click a bone)".to_string()];
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return;
+        };
+        self.stage_hints = vec![
+            "Paint tools: add influence".to_string(),
+            "Erase: remove influence".to_string(),
+        ];
+
+        let kind = if add { crate::tools::BrushKind::Paint } else { crate::tools::BrushKind::Erase };
+        let slot = shared.raster_settings.brush(kind);
+        let radius = (slot.radius as f64).max(1.0);
+        let hardness = slot.hardness.clamp(0.0, 1.0) as f64;
+        let alpha = (slot.strength.clamp(0.05, 1.0) as f64) * 0.35; // per-dab build toward target
+
+        // Document point → cel pixel.
+        let cel_pt = cel_affine.inverse() * Point::new(world_pos.x as f64, world_pos.y as f64);
+
+        let pressed = self.rsp_primary_pressed(ui) && response.hovered();
+        let down = self.rsp_primary_down(ui);
+        let released = self.rsp_any_released(ui) || response.drag_stopped();
+
+        // Start of stroke: snapshot the prior weight map for undo.
+        if pressed && self.weight_paint_stroke.is_none() {
+            let before = match shared.action_executor.document().get_layer(&layer_id) {
+                Some(AnyLayer::Raster(rl)) => rl
+                    .keyframes
+                    .iter()
+                    .find(|k| k.id == kf_id)
+                    .and_then(|k| k.weight_map(bone_id).map(|m| m.to_vec())),
+                _ => None,
+            };
+            self.weight_paint_stroke = Some(WeightPaintStroke {
+                layer_id,
+                keyframe_id: kf_id,
+                bone_id,
+                before,
+                last_pixel: None,
+            });
+        }
+
+        if self.weight_paint_stroke.is_some() {
+            if down {
+                // Interpolate dabs from the last stamped pixel to the current one.
+                let from = self
+                    .weight_paint_stroke
+                    .as_ref()
+                    .and_then(|s| s.last_pixel)
+                    .unwrap_or(cel_pt);
+                if let Some(AnyLayer::Raster(rl)) =
+                    shared.action_executor.document_mut().get_layer_mut(&layer_id)
+                {
+                    if let Some(kf) = rl.keyframes.iter_mut().find(|k| k.id == kf_id) {
+                        let map = kf.weight_map_mut(bone_id);
+                        let dist = (cel_pt - from).hypot();
+                        let step = (radius * 0.4).max(1.0);
+                        let n = (dist / step).ceil().max(1.0) as usize;
+                        for i in 0..=n {
+                            let t = if n == 0 { 0.0 } else { i as f64 / n as f64 };
+                            let p = from.lerp(cel_pt, t);
+                            stamp_weight_dab(map, cw, ch, p.x, p.y, radius, hardness, alpha, add);
+                        }
+                        kf.dirty = true;
+                    }
+                }
+                if let Some(s) = self.weight_paint_stroke.as_mut() {
+                    s.last_pixel = Some(cel_pt);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                ui.ctx().request_repaint();
+            }
+            if released {
+                let stroke = self.weight_paint_stroke.take().unwrap();
+                let after = match shared.action_executor.document().get_layer(&stroke.layer_id) {
+                    Some(AnyLayer::Raster(rl)) => rl
+                        .keyframes
+                        .iter()
+                        .find(|k| k.id == stroke.keyframe_id)
+                        .and_then(|k| k.weight_map(stroke.bone_id).map(|m| m.to_vec())),
+                    _ => None,
+                };
+                if let Some(after) = after {
+                    if stroke.before.as_ref() != Some(&after) {
+                        // Restore the pre-stroke map so the action's execute is the single source of
+                        // truth for the change (keeps redo correct).
+                        if let Some(AnyLayer::Raster(rl)) =
+                            shared.action_executor.document_mut().get_layer_mut(&stroke.layer_id)
+                        {
+                            if let Some(kf) = rl.keyframes.iter_mut().find(|k| k.id == stroke.keyframe_id) {
+                                match &stroke.before {
+                                    Some(b) => { kf.bone_weights.insert(stroke.bone_id, b.clone()); }
+                                    None => { kf.bone_weights.remove(&stroke.bone_id); }
+                                }
+                            }
+                        }
+                        shared.pending_actions.push(Box::new(
+                            lightningbeam_core::actions::WeightPaintAction::new(
+                                stroke.layer_id,
+                                stroke.keyframe_id,
+                                stroke.bone_id,
+                                stroke.before,
+                                after,
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
     }
 
@@ -12361,6 +12730,21 @@ impl StagePane {
                 }
             }).unwrap_or(false);
 
+            // Weight-paint mode: the raster brush tools paint a bone's skinning influence instead of
+            // RGBA. Intercept before normal tool dispatch — paint tools ADD influence, Erase REMOVES
+            // it; non-brush tools (select/transform/…) still work normally.
+            let weight_brush_add = if shared.raster_settings.weight_paint {
+                match *shared.selected_tool {
+                    Tool::Draw | Tool::Pencil | Tool::Pen | Tool::Airbrush => Some(true),
+                    Tool::Erase => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(add) = weight_brush_add {
+                self.handle_weight_paint_stroke(ui, &response, world_pos, add, shared);
+            } else {
             match *shared.selected_tool {
                 Tool::Select => {
                     let active = shared.active_layer_id.and_then(|id| {
@@ -12450,6 +12834,7 @@ impl StagePane {
                 _ => {
                     // Other tools not implemented yet
                 }
+            }
             }
         }
 
@@ -13869,6 +14254,9 @@ impl PaneRenderer for StagePane {
             let pan  = self.pan_offset;
             Self::draw_raster_transform_handles_static(ui, rect, ts, zoom, pan);
         }
+
+        // Weight-paint heatmap (under the skeleton overlay so bones stay visible on top)
+        self.render_weight_overlay(ui, rect, shared);
 
         // Bone-tool skeleton overlay (drawn here so it persists regardless of pointer position)
         self.render_bone_overlay(ui, rect, shared);

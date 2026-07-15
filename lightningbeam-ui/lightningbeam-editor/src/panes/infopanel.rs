@@ -1405,6 +1405,75 @@ impl InfopanelPane {
             });
     }
 
+    /// Render the skinning-weights section for an active raster layer that lives inside an armature
+    /// group: a "Weight paint" mode toggle and a bone picker (each bone shown in its depth colour).
+    /// While the mode is on, the raster brush tools paint the picked bone's influence; the stage
+    /// shows a heatmap. Only appears when the raster is a descendant of a group with a skeleton.
+    fn render_skinning_weights_section(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState, layer_id: Uuid) {
+        // The active layer must be a raster inside an armature group. Collect the group's bones
+        // (id, name, depth) for the picker, then drop the document borrow before mutating shared.
+        let bones: Vec<(Uuid, String, usize)> = {
+            let document = shared.action_executor.document();
+            if !matches!(document.get_layer(&layer_id), Some(AnyLayer::Raster(_))) {
+                return;
+            }
+            let mut found = Vec::new();
+            for layer in document.all_layers() {
+                if let AnyLayer::Group(g) = layer {
+                    if let Some(skel) = &g.skeleton {
+                        if group_subtree_contains(g, layer_id) {
+                            for b in &skel.bones {
+                                let mut depth = 0usize;
+                                let mut cur = b.parent;
+                                while let Some(pid) = cur {
+                                    depth += 1;
+                                    if depth > skel.bones.len() { break; }
+                                    cur = skel.bone(pid).and_then(|p| p.parent);
+                                }
+                                found.push((b.id, b.name.clone(), depth));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if bones.is_empty() {
+            return;
+        }
+
+        egui::CollapsingHeader::new("Skinning Weights")
+            .id_salt(("skinning_weights", path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let mut wp = shared.raster_settings.weight_paint;
+                if ui.checkbox(&mut wp, "Weight paint mode").changed() {
+                    shared.raster_settings.weight_paint = wp;
+                }
+                ui.label(
+                    egui::RichText::new("Paint tools add influence, Erase removes it.")
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(2.0);
+                ui.label("Bone:");
+                for (bid, name, depth) in &bones {
+                    let selected = shared.raster_settings.weight_paint_bone == Some(*bid);
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2.0, crate::panes::stage::bone_depth_color(*depth));
+                        if ui.selectable_label(selected, name).clicked() {
+                            shared.raster_settings.weight_paint_bone = Some(*bid);
+                            shared.raster_settings.weight_paint = true;
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            });
+    }
+
     /// Render a text-layer section: edit the text content, font, size, color,
     /// alignment, and box size of the active text layer. Driven by the *active*
     /// layer so it appears whenever a text layer is selected.
@@ -1954,6 +2023,7 @@ impl PaneRenderer for InfopanelPane {
                     self.render_raster_layer_section(ui, path, shared, active_id);
                     self.render_text_layer_section(ui, path, shared, active_id);
                     self.render_group_armature_section(ui, path, shared, active_id);
+                    self.render_skinning_weights_section(ui, path, shared, active_id);
                 }
 
                 // Onion-skinning view settings — always available, regardless of selection.
@@ -1981,4 +2051,12 @@ fn render_color_slot_row(ui: &mut Ui, use_fg: &mut bool) {
         ui.selectable_value(use_fg, false, "BG")
             .on_hover_text("Background (fill) color");
     });
+}
+
+/// Whether any descendant of `group` (recursively through sub-groups) is `layer_id`.
+fn group_subtree_contains(group: &lightningbeam_core::layer::GroupLayer, layer_id: uuid::Uuid) -> bool {
+    fn contains(layer: &AnyLayer, id: uuid::Uuid) -> bool {
+        layer.id() == id || layer.children().iter().any(|ch| contains(ch, id))
+    }
+    group.children.iter().any(|ch| contains(ch, layer_id))
 }

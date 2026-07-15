@@ -265,6 +265,81 @@ fn raster_proxy_media_id(kf_id: Uuid) -> Uuid {
     Uuid::from_u128(kf_id.as_u128() ^ SENTINEL)
 }
 
+/// Derived id for a raster keyframe's bone-weight blob row (all bones' skinning weight maps for
+/// that cel, packed together). Distinct id region from the full raster + proxy rows.
+fn bone_weights_media_id(kf_id: Uuid) -> Uuid {
+    // "LBBW" repeated.
+    const SENTINEL: u128 = 0x4C42_4257_4C42_4257_4C42_4257_4C42_4257;
+    Uuid::from_u128(kf_id.as_u128() ^ SENTINEL)
+}
+
+/// Encode all of a raster cel's non-empty bone weight maps into one blob (grayscale PNG per bone).
+/// `None` if the cel has no painted weights. Format: `b"LBBW"`, version `u8`, `count u32`, then per
+/// bone `[uuid:16][w:u32][h:u32][png_len:u32][png]` (little-endian).
+fn encode_weight_blob(kf: &crate::raster_layer::RasterKeyframe) -> Option<Vec<u8>> {
+    let maps: Vec<(&Uuid, &Vec<u8>)> = kf
+        .bone_weights
+        .iter()
+        .filter(|(_, m)| m.len() == (kf.width as usize) * (kf.height as usize) && m.iter().any(|&w| w != 0))
+        .collect();
+    if maps.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"LBBW");
+    out.push(1);
+    out.extend_from_slice(&(maps.len() as u32).to_le_bytes());
+    for (bid, map) in maps {
+        let png = encode_gray_png(map, kf.width, kf.height)?;
+        out.extend_from_slice(bid.as_bytes());
+        out.extend_from_slice(&kf.width.to_le_bytes());
+        out.extend_from_slice(&kf.height.to_le_bytes());
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&png);
+    }
+    Some(out)
+}
+
+/// Decode a bone-weight blob written by [`encode_weight_blob`] back into `bone_id → weight map`.
+fn decode_weight_blob(bytes: &[u8]) -> std::collections::HashMap<Uuid, Vec<u8>> {
+    let mut out = std::collections::HashMap::new();
+    if bytes.len() < 9 || &bytes[0..4] != b"LBBW" {
+        return out;
+    }
+    let count = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+    let mut off = 9;
+    for _ in 0..count {
+        if off + 28 > bytes.len() {
+            break;
+        }
+        let bid = Uuid::from_slice(&bytes[off..off + 16]).ok();
+        off += 24; // 16 uuid + 4 w + 4 h (dims recovered from the PNG)
+        let plen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + plen > bytes.len() {
+            break;
+        }
+        let png = &bytes[off..off + plen];
+        off += plen;
+        if let (Some(bid), Some(map)) = (bid, decode_gray_png(png)) {
+            out.insert(bid, map);
+        }
+    }
+    out
+}
+
+fn encode_gray_png(map: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    let img = image::GrayImage::from_raw(w, h, map.to_vec())?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
+}
+
+fn decode_gray_png(png: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    Some(img.to_luma8().into_raw())
+}
+
 pub fn save_beam(
     path: &Path,
     document: &Document,
@@ -419,6 +494,11 @@ pub fn save_beam(
                         if txn.media_exists(proxy_id)? {
                             live_media.insert(proxy_id);
                         }
+                        // Preserve the weight-map row too (clean keyframe, weights unchanged).
+                        let weights_id = bone_weights_media_id(kf.id);
+                        if kf.has_weights() && txn.media_exists(weights_id)? {
+                            live_media.insert(weights_id);
+                        }
                         raster_skipped += 1;
                         continue;
                     }
@@ -461,6 +541,17 @@ pub fn save_beam(
                         live_media.insert(proxy_id);
                     }
                 }
+
+                // --- per-bone skinning weight maps (phase 2b), keyed by a derived id ---
+                let weights_id = bone_weights_media_id(kf.id);
+                if let Some(blob) = encode_weight_blob(kf) {
+                    // Re-encode when the cel is dirty or the row is missing; otherwise keep it.
+                    if kf.dirty || !txn.media_exists(weights_id)? {
+                        txn.put_media_packed(weights_id, MediaKind::BoneWeights, "lbbw", &blob, MediaMeta::default())?;
+                    }
+                    live_media.insert(weights_id);
+                }
+                // No non-empty weights ⇒ don't add to live_media, so any stale row is GC'd.
             }
         }
     }
@@ -757,6 +848,15 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
                             });
                             proxy_load_count += 1;
                         }
+                    }
+                }
+
+                // Skinning weight maps are small (grayscale-PNG compressed) and needed for the
+                // heatmap + deform, so load them eagerly rather than paging.
+                let weights_id = bone_weights_media_id(kf.id);
+                if let Ok(Some(_)) = archive.media_info(weights_id) {
+                    if let Ok(bytes) = archive.read_media_full(weights_id) {
+                        kf.bone_weights = decode_weight_blob(&bytes);
                     }
                 }
             }
@@ -1093,4 +1193,37 @@ fn load_beam_zip_legacy(path: &Path) -> Result<LoadedProject, String> {
         thumbnail_blobs: std::collections::HashMap::new(), // legacy ZIP has no thumbnail packs
         missing_files,
     })
+}
+
+#[cfg(test)]
+mod weight_blob_tests {
+    use super::*;
+    use crate::raster_layer::RasterKeyframe;
+
+    #[test]
+    fn weight_blob_round_trips_per_bone_maps() {
+        let mut kf = RasterKeyframe::new(0.0, 4, 3);
+        let b0 = Uuid::new_v4();
+        let b1 = Uuid::new_v4();
+        // Two bones with distinct 4x3 weight maps.
+        let m0: Vec<u8> = (0..12).map(|i| (i * 20) as u8).collect();
+        let m1: Vec<u8> = (0..12).map(|i| (255 - i * 15) as u8).collect();
+        kf.bone_weights.insert(b0, m0.clone());
+        kf.bone_weights.insert(b1, m1.clone());
+
+        let blob = encode_weight_blob(&kf).expect("has weights");
+        let decoded = decode_weight_blob(&blob);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.get(&b0), Some(&m0));
+        assert_eq!(decoded.get(&b1), Some(&m1));
+    }
+
+    #[test]
+    fn empty_and_all_zero_maps_encode_to_nothing() {
+        let mut kf = RasterKeyframe::new(0.0, 4, 3);
+        assert!(encode_weight_blob(&kf).is_none(), "no maps");
+        kf.bone_weights.insert(Uuid::new_v4(), vec![0u8; 12]);
+        assert!(encode_weight_blob(&kf).is_none(), "all-zero map is dropped");
+        assert!(decode_weight_blob(b"not a blob").is_empty());
+    }
 }

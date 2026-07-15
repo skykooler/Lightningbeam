@@ -66,6 +66,9 @@ pub enum MediaKind {
     /// of the bytes so identical fonts dedupe). Registered into the font collection
     /// on load so documents render faithfully on machines lacking the font.
     Font = 7,
+    /// Per-bone skinning weight maps for one raster keyframe (all bones packed into one blob,
+    /// keyed by a sentinel-derived id from the keyframe id). See `file_io::bone_weights_media_id`.
+    BoneWeights = 8,
 }
 
 impl MediaKind {
@@ -79,6 +82,7 @@ impl MediaKind {
             5 => Some(Self::Thumbnail),
             6 => Some(Self::RasterProxy),
             7 => Some(Self::Font),
+            8 => Some(Self::BoneWeights),
             _ => None,
         }
     }

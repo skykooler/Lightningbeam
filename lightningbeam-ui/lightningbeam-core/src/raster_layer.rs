@@ -152,6 +152,13 @@ pub struct RasterKeyframe {
     /// keyframe has no persisted proxy yet (new/unsaved, or pre-proxy project).
     #[serde(skip)]
     pub proxy: Option<RasterProxy>,
+    /// Per-bone influence weight maps for skeletal skinning (phase 2b). One single-channel
+    /// (`u8`, 0..=255) map per bone id, each `width * height` in this cel's **local** pixel space
+    /// so the weights move with the art. Painted with the brush tools in weight-paint mode and
+    /// normalized across bones at deform time (2c). Bulk binary — persisted alongside the pixels in
+    /// the container, never in the document JSON.
+    #[serde(skip)]
+    pub bone_weights: std::collections::HashMap<Uuid, Vec<u8>>,
 }
 
 fn default_true() -> bool { true }
@@ -191,7 +198,26 @@ impl RasterKeyframe {
             needs_fault_in: false,
             dirty: false,
             proxy: None,
+            bone_weights: std::collections::HashMap::new(),
         }
+    }
+
+    /// The influence-weight map for `bone_id` (single channel, `width * height`, 0..=255), or
+    /// `None` if this cel has never been weight-painted for that bone.
+    pub fn weight_map(&self, bone_id: Uuid) -> Option<&[u8]> {
+        self.bone_weights.get(&bone_id).map(|v| v.as_slice())
+    }
+
+    /// The influence-weight map for `bone_id`, creating a zero-filled (`width * height`) map if this
+    /// cel had none. Used by the weight-paint brush to accumulate influence.
+    pub fn weight_map_mut(&mut self, bone_id: Uuid) -> &mut Vec<u8> {
+        let len = (self.width as usize) * (self.height as usize);
+        self.bone_weights.entry(bone_id).or_insert_with(|| vec![0u8; len])
+    }
+
+    /// True if any bone has a weight map painted on this cel.
+    pub fn has_weights(&self) -> bool {
+        self.bone_weights.values().any(|m| m.iter().any(|&w| w != 0))
     }
 
     /// Change the canvas to `(new_w, new_h)`. `Scale` resamples the content (Lanczos3) to fill the
@@ -229,6 +255,33 @@ impl RasterKeyframe {
                 }
             };
             self.proxy = None; // invalidate any downsampled proxy
+        }
+        // Resample each bone weight map to the new size so it stays aligned with the pixels (single
+        // channel; nearest/Lanczos as for pixels). Maps that don't match the old dims are dropped.
+        if !self.bone_weights.is_empty() {
+            let (ow, oh) = (self.width, self.height);
+            for map in self.bone_weights.values_mut() {
+                if map.len() != (ow as usize) * (oh as usize) {
+                    *map = vec![0u8; (new_w as usize) * (new_h as usize)];
+                    continue;
+                }
+                let old = std::mem::take(map);
+                *map = match mode {
+                    RasterResizeMode::Scale => match image::GrayImage::from_raw(ow, oh, old) {
+                        Some(img) => image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3).into_raw(),
+                        None => vec![0u8; (new_w as usize) * (new_h as usize)],
+                    },
+                    RasterResizeMode::Canvas => {
+                        let mut buf = vec![0u8; (new_w as usize) * (new_h as usize)];
+                        let (copy_w, copy_h) = (ow.min(new_w) as usize, oh.min(new_h) as usize);
+                        let (owu, nwu) = (ow as usize, new_w as usize);
+                        for y in 0..copy_h {
+                            buf[y * nwu..y * nwu + copy_w].copy_from_slice(&old[y * owu..y * owu + copy_w]);
+                        }
+                        buf
+                    }
+                };
+            }
         }
         self.width = new_w;
         self.height = new_h;
@@ -378,15 +431,21 @@ impl RasterLayer {
         if self.keyframe_index_at_exact(time, 0.001).is_some() {
             return None;
         }
-        // Snapshot the source keyframe's pixels/dims/transform.
+        // Snapshot the source keyframe's pixels/dims/transform/weights.
         let source = self.keyframe_at(time)?;
-        let (w, h, pixels, transform) =
-            (source.width, source.height, source.raw_pixels.clone(), source.transform.clone());
+        let (w, h, pixels, transform, weights) = (
+            source.width,
+            source.height,
+            source.raw_pixels.clone(),
+            source.transform.clone(),
+            source.bone_weights.clone(),
+        );
 
         let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
         let mut kf = RasterKeyframe::new(time, w, h);
         kf.raw_pixels = pixels;
         kf.transform = transform;
+        kf.bone_weights = weights;
         kf.texture_dirty = true;
         let id = kf.id;
         self.keyframes.insert(insert_idx, kf);
