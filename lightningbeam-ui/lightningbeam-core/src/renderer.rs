@@ -443,9 +443,13 @@ fn flatten_layer(
     }
 
     // This layer's own transform, pivoting about the document centre, composed onto the ancestors.
-    let own = layer
-        .transform()
-        .to_affine_about_center(document.width / 2.0, document.height / 2.0);
+    // A raster layer's transform lives on its active cel (the keyframe at-or-before `time`), so it
+    // animates stepwise per keyframe; every other layer type uses its single Layer::transform.
+    let own_transform = match layer {
+        AnyLayer::Raster(rl) => rl.effective_transform(time),
+        _ => layer.transform().clone(),
+    };
+    let own = own_transform.to_affine_about_center(document.width / 2.0, document.height / 2.0);
     let xform = ctx.transform * own;
 
     if let AnyLayer::Group(group) = layer {

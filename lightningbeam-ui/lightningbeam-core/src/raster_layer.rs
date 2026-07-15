@@ -114,6 +114,12 @@ pub struct RasterKeyframe {
     /// Stroke history (for potential replay / future non-destructive editing)
     pub stroke_log: Vec<StrokeRecord>,
     pub tween_after: TweenType,
+    /// The layer's transform for this cel (position / rotation / scale / skew), pivoting about
+    /// the document centre. A raster layer's effective transform is the transform of the keyframe
+    /// at-or-before the current time (stepwise / hold), so a transform edit only affects that
+    /// cel's span. `#[serde(default)]` keeps older `.beam` files loading.
+    #[serde(default)]
+    pub transform: crate::object::Transform,
     /// Raw RGBA pixel buffer (width × height × 4 bytes).
     ///
     /// This is the working in-memory representation used by the brush engine and renderer.
@@ -162,6 +168,7 @@ impl RasterKeyframe {
             height,
             stroke_log: Vec::new(),
             tween_after: TweenType::Hold,
+            transform: crate::object::Transform::default(),
             raw_pixels: Vec::new(),
             texture_dirty: true,
             needs_fault_in: false,
@@ -296,28 +303,43 @@ impl RasterLayer {
         } else {
             (width, height)
         };
+        // A blank cel keeps the previous transform so the layer doesn't snap back to identity —
+        // only the pixels are blank.
+        let transform = self.effective_transform(time);
         let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
-        let kf = RasterKeyframe::new(time, w, h);
+        let mut kf = RasterKeyframe::new(time, w, h);
+        kf.transform = transform;
         let id = kf.id;
         self.keyframes.insert(insert_idx, kf);
         Some(id)
     }
 
-    /// Insert a keyframe at `time` that duplicates the pixels of the keyframe currently shown at
-    /// `time` (the one at-or-before it). Returns the new keyframe's id, or `None` if a keyframe
-    /// already exists at `time` or there's nothing to copy. Used by "New Keyframe" so a new cel
-    /// starts from the previous drawing rather than blank (blank is a separate command).
+    /// The layer's effective transform at `time`: the transform of the keyframe at-or-before
+    /// `time` (stepwise / hold). Identity if there's no keyframe yet.
+    pub fn effective_transform(&self, time: f64) -> crate::object::Transform {
+        self.keyframe_at(time)
+            .map(|kf| kf.transform.clone())
+            .unwrap_or_default()
+    }
+
+    /// Insert a keyframe at `time` that duplicates the keyframe currently shown at `time` (the one
+    /// at-or-before it) — its pixels AND its transform. Returns the new keyframe's id, or `None`
+    /// if a keyframe already exists at `time` or there's nothing to copy. Used by "New Keyframe"
+    /// so a new cel starts from the previous drawing rather than blank (blank is a separate
+    /// command).
     pub fn insert_duplicate_keyframe_at(&mut self, time: f64) -> Option<Uuid> {
         if self.keyframe_index_at_exact(time, 0.001).is_some() {
             return None;
         }
-        // Snapshot the source keyframe's pixels/dims.
+        // Snapshot the source keyframe's pixels/dims/transform.
         let source = self.keyframe_at(time)?;
-        let (w, h, pixels) = (source.width, source.height, source.raw_pixels.clone());
+        let (w, h, pixels, transform) =
+            (source.width, source.height, source.raw_pixels.clone(), source.transform.clone());
 
         let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
         let mut kf = RasterKeyframe::new(time, w, h);
         kf.raw_pixels = pixels;
+        kf.transform = transform;
         kf.texture_dirty = true;
         let id = kf.id;
         self.keyframes.insert(insert_idx, kf);
@@ -353,4 +375,26 @@ impl LayerTrait for RasterLayer {
     fn set_soloed(&mut self, soloed: bool) { self.layer.soloed = soloed; }
     fn locked(&self) -> bool { self.layer.locked }
     fn set_locked(&mut self, locked: bool) { self.layer.locked = locked; }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    #[test]
+    fn effective_transform_is_stepwise_per_cel() {
+        let mut rl = RasterLayer::new("r");
+        // Seed a t=0 keyframe (mirrors layer creation) and a t=60 duplicate.
+        rl.keyframes.push(RasterKeyframe::new(0.0, 100, 100));
+        let kf60 = rl.insert_duplicate_keyframe_at(60.0).expect("dup at 60");
+
+        // Move only the t=60 cel.
+        rl.keyframes.iter_mut().find(|k| k.id == kf60).unwrap().transform.x = 100.0;
+
+        // Stepwise: before 60 holds the t=0 cel (x=0); at/after 60 uses the t=60 cel (x=100).
+        assert_eq!(rl.effective_transform(1.0).x, 0.0, "frame 1 keeps the original cel");
+        assert_eq!(rl.effective_transform(59.9).x, 0.0);
+        assert_eq!(rl.effective_transform(60.0).x, 100.0, "frame 60 uses the edited cel");
+        assert_eq!(rl.effective_transform(120.0).x, 100.0);
+    }
 }

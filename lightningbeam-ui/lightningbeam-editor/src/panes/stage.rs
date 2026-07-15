@@ -3639,10 +3639,13 @@ enum LayerTransformHandle {
 /// In-progress whole-layer transform drag. World-space (document) coords, camera removed.
 struct LayerTransformDrag {
     layer_id: uuid::Uuid,
+    /// For a raster layer, the cel being transformed (raster transforms are per-keyframe). `None`
+    /// for other layer types, which use the single `Layer::transform`.
+    raster_keyframe_id: Option<uuid::Uuid>,
     handle: LayerTransformHandle,
     /// Mouse position (world) where the drag began.
     start_mouse: vello::kurbo::Point,
-    /// The layer transform at drag start (for the commit's undo value and the delta math).
+    /// The transform at drag start (for the commit's undo value and the delta math).
     original: lightningbeam_core::object::Transform,
     /// Rotate pivot / corner-scale origin, in world coords.
     pivot: vello::kurbo::Point,
@@ -11170,23 +11173,25 @@ impl StagePane {
             let d = shared.action_executor.document();
             (d.width, d.height)
         };
-        let (content_w, content_h, cur_transform) = {
+        let (content_w, content_h, cur_transform, raster_keyframe_id) = {
             let doc = shared.action_executor.document();
             let Some(layer) = doc.get_layer(&layer_id) else { return };
-            let (w, h) = match layer {
-                AnyLayer::Raster(rl) => rl
-                    .keyframe_at(time)
-                    .map(|kf| (kf.width as f64, kf.height as f64))
-                    .unwrap_or((doc_w, doc_h)),
-                _ => (doc_w, doc_h),
-            };
-            (w, h, layer.layer().transform.clone())
+            match layer {
+                // Raster: transform the active cel (per-keyframe) — its dims and its transform.
+                AnyLayer::Raster(rl) => match rl.keyframe_at(time) {
+                    Some(kf) => (kf.width as f64, kf.height as f64, kf.transform.clone(), Some(kf.id)),
+                    None => (doc_w, doc_h, layer.layer().transform.clone(), None),
+                },
+                _ => (doc_w, doc_h, layer.layer().transform.clone(), None),
+            }
         };
 
-        // Tween lock: don't disturb a layer that's mid motion-tween between keyframes.
-        if let Some(layer) = shared.action_executor.document().get_layer(&layer_id) {
-            if layer.layer().animation_data.is_object_tweened_at(layer_id, time) {
-                return;
+        // Tween lock only applies to the curve-animated layer transform (non-raster).
+        if raster_keyframe_id.is_none() {
+            if let Some(layer) = shared.action_executor.document().get_layer(&layer_id) {
+                if layer.layer().animation_data.is_object_tweened_at(layer_id, time) {
+                    return;
+                }
             }
         }
 
@@ -11264,21 +11269,24 @@ impl StagePane {
         // --- Active drag: preview live, commit on release ---
         if self.layer_transform_drag.as_ref().map(|d| d.layer_id) == Some(layer_id) {
             let drag = self.layer_transform_drag.as_ref().unwrap();
+            let kf_id = drag.raster_keyframe_id;
             let new_t = Self::compute_layer_transform(drag, point, cx, cy);
-            if let Some(layer) = shared.action_executor.document_mut().get_layer_mut(&layer_id) {
-                layer.layer_mut().transform = new_t.clone();
-            }
+            Self::apply_layer_or_cel_transform(shared, layer_id, kf_id, &new_t);
             if self.rsp_any_released(ui) || response.drag_stopped() {
                 let drag = self.layer_transform_drag.take().unwrap();
                 if new_t != drag.original {
-                    use lightningbeam_core::actions::TransformLayerAction;
                     // Restore the original so the action's execute is the single source of truth.
-                    if let Some(layer) = shared.action_executor.document_mut().get_layer_mut(&layer_id) {
-                        layer.layer_mut().transform = drag.original.clone();
-                    }
-                    shared.pending_actions.push(Box::new(TransformLayerAction::new(
-                        layer_id, time, drag.original.clone(), new_t,
-                    )));
+                    Self::apply_layer_or_cel_transform(shared, layer_id, kf_id, &drag.original);
+                    let action: Box<dyn lightningbeam_core::action::Action> = if let Some(kf_id) = kf_id {
+                        Box::new(lightningbeam_core::actions::SetRasterKeyframeTransformAction::new(
+                            layer_id, kf_id, drag.original.clone(), new_t,
+                        ))
+                    } else {
+                        Box::new(lightningbeam_core::actions::TransformLayerAction::new(
+                            layer_id, time, drag.original.clone(), new_t,
+                        ))
+                    };
+                    shared.pending_actions.push(action);
                 }
             }
             return;
@@ -11301,12 +11309,34 @@ impl StagePane {
             if let Some((handle, pivot)) = handle {
                 self.layer_transform_drag = Some(LayerTransformDrag {
                     layer_id,
+                    raster_keyframe_id,
                     handle,
                     start_mouse: point,
                     original: cur_transform,
                     pivot,
                 });
             }
+        }
+    }
+
+    /// Write `t` to the raster cel `kf_id` (if given) or the layer's own transform, for the live
+    /// drag preview.
+    fn apply_layer_or_cel_transform(
+        shared: &mut SharedPaneState,
+        layer_id: uuid::Uuid,
+        kf_id: Option<uuid::Uuid>,
+        t: &lightningbeam_core::object::Transform,
+    ) {
+        use lightningbeam_core::layer::AnyLayer;
+        let doc = shared.action_executor.document_mut();
+        if let Some(kf_id) = kf_id {
+            if let Some(AnyLayer::Raster(rl)) = doc.get_layer_mut(&layer_id) {
+                if let Some(kf) = rl.keyframes.iter_mut().find(|k| k.id == kf_id) {
+                    kf.transform = t.clone();
+                }
+            }
+        } else if let Some(layer) = doc.get_layer_mut(&layer_id) {
+            layer.layer_mut().transform = t.clone();
         }
     }
 
