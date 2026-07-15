@@ -9,7 +9,7 @@ use vello::kurbo::Shape as KurboShape;
 
 /// 2D transform for an object
 /// Contains only geometric transformations (position, rotation, scale, skew)
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     /// X position
     pub x: f64,

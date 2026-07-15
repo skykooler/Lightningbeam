@@ -108,6 +108,12 @@ pub struct Layer {
 
     /// Animation data for this layer
     pub animation_data: AnimationData,
+
+    /// Layer transform (position / rotation / scale / skew), applied about the document centre.
+    /// Identity by default, so ungrouped/un-rigged layers are unaffected. Cascades to children
+    /// for group layers. `#[serde(default)]` keeps older `.beam` files loading.
+    #[serde(default)]
+    pub transform: crate::object::Transform,
 }
 
 impl Layer {
@@ -126,6 +132,7 @@ impl Layer {
             soloed: false,
             locked: false,
             animation_data: AnimationData::new(),
+            transform: crate::object::Transform::default(),
         }
     }
 
@@ -144,6 +151,7 @@ impl Layer {
             soloed: false,
             locked: false,
             animation_data: AnimationData::new(),
+            transform: crate::object::Transform::default(),
         }
     }
 
@@ -1124,6 +1132,16 @@ impl AnyLayer {
         }
     }
 
+    /// The layer's transform (position / rotation / scale / skew).
+    pub fn transform(&self) -> &crate::object::Transform {
+        &self.layer().transform
+    }
+
+    /// Mutable access to the layer's transform.
+    pub fn transform_mut(&mut self) -> &mut crate::object::Transform {
+        &mut self.layer_mut().transform
+    }
+
     /// Child layers, for container layer types. Returns an empty slice for leaves, so callers can
     /// recurse into `children()` unconditionally without matching on the variant.
     pub fn children(&self) -> &[AnyLayer] {
@@ -1156,6 +1174,27 @@ impl AnyLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_transform_defaults_when_absent_from_json() {
+        // Back-compat: a `.beam` saved before Layer gained `transform` has no such field.
+        // `#[serde(default)]` must fill an identity transform rather than fail to load.
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000000",
+            "layer_type": "Vector",
+            "name": "old",
+            "has_custom_name": false,
+            "visible": true,
+            "opacity": 1.0,
+            "volume": 1.0,
+            "muted": false,
+            "soloed": false,
+            "locked": false,
+            "animation_data": { "curves": {} }
+        }"#;
+        let layer: Layer = serde_json::from_str(json).expect("legacy Layer JSON must still load");
+        assert_eq!(layer.transform, crate::object::Transform::default());
+    }
 
     #[test]
     fn tweened_graph_at_morphs_between_shape_keyframes() {
