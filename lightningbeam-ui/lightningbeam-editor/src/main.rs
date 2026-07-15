@@ -4248,16 +4248,30 @@ impl EditorApp {
             }
             // AddKeyframeAtPlayhead handled above together with NewKeyframe
             MenuAction::AddMotionTween => {
-                // Keyframe the active layer's own transform at the playhead. After the first one,
-                // scrubbing + dragging the layer with the Transform tool updates the keyframe at
-                // that time, and the layer tweens between them.
                 if let Some(layer_id) = self.active_layer_id {
-                    let action = lightningbeam_core::actions::SetLayerTransformKeyframeAction::new(
-                        layer_id,
-                        self.playback_time,
-                    );
-                    if let Err(e) = self.action_executor.execute(Box::new(action)) {
-                        eprintln!("Failed to add motion tween: {}", e);
+                    let document = self.action_executor.document();
+                    // Raster: turn the active cel into a motion tween — its transform interpolates
+                    // to the next cel's. Non-raster: keyframe the layer's own transform curve.
+                    let action: Option<Box<dyn lightningbeam_core::action::Action>> =
+                        match document.get_layer(&layer_id) {
+                            Some(AnyLayer::Raster(rl)) => rl.keyframe_at(self.playback_time).map(|kf| {
+                                Box::new(lightningbeam_core::actions::SetRasterKeyframeTweenAction::new(
+                                    layer_id,
+                                    kf.id,
+                                    lightningbeam_core::raster_layer::TweenType::Motion,
+                                )) as Box<dyn lightningbeam_core::action::Action>
+                            }),
+                            _ => Some(Box::new(
+                                lightningbeam_core::actions::SetLayerTransformKeyframeAction::new(
+                                    layer_id,
+                                    self.playback_time,
+                                ),
+                            )),
+                        };
+                    if let Some(action) = action {
+                        if let Err(e) = self.action_executor.execute(action) {
+                            eprintln!("Failed to add motion tween: {}", e);
+                        }
                     }
                 }
             }

@@ -11186,12 +11186,16 @@ impl StagePane {
             }
         };
 
-        // Tween lock only applies to the curve-animated layer transform (non-raster).
-        if raster_keyframe_id.is_none() {
-            if let Some(layer) = shared.action_executor.document().get_layer(&layer_id) {
-                if layer.layer().animation_data.is_object_tweened_at(layer_id, time) {
-                    return;
-                }
+        // Tween lock: don't edit a transform mid-tween (the handles would show the interpolated
+        // pose but writes would hit the start cel / a spurious keyframe). Raster locks inside a
+        // motion-tween span; other layers lock on a curve in-between frame.
+        if let Some(layer) = shared.action_executor.document().get_layer(&layer_id) {
+            let locked = match layer {
+                AnyLayer::Raster(rl) => rl.is_transform_tweened_at(time),
+                _ => layer.layer().animation_data.is_object_tweened_at(layer_id, time),
+            };
+            if locked {
+                return;
             }
         }
 

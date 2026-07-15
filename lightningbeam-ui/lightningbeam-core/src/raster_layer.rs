@@ -79,11 +79,14 @@ pub struct StrokeRecord {
     pub points: Vec<StrokePoint>,
 }
 
-/// Specifies how the raster content transitions to the next keyframe
+/// Specifies how a raster keyframe transitions to the next one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TweenType {
-    /// Hold the pixel buffer until the next keyframe
+    /// Hold the cel's state (pixels + transform) until the next keyframe — stepwise.
     Hold,
+    /// Motion tween: the pixels are held, but the cel's *transform* interpolates smoothly toward
+    /// the next keyframe's transform, so the drawing slides / rotates / scales between the two.
+    Motion,
 }
 
 impl Default for TweenType {
@@ -152,6 +155,20 @@ pub struct RasterKeyframe {
 }
 
 fn default_true() -> bool { true }
+
+/// Linear interpolation between two transforms, component-wise, for motion tweens.
+fn lerp_transform(a: &crate::object::Transform, b: &crate::object::Transform, t: f64) -> crate::object::Transform {
+    let l = |x: f64, y: f64| x + (y - x) * t;
+    crate::object::Transform {
+        x: l(a.x, b.x),
+        y: l(a.y, b.y),
+        rotation: l(a.rotation, b.rotation),
+        scale_x: l(a.scale_x, b.scale_x),
+        scale_y: l(a.scale_y, b.scale_y),
+        skew_x: l(a.skew_x, b.skew_x),
+        skew_y: l(a.skew_y, b.skew_y),
+    }
+}
 
 impl RasterKeyframe {
     /// Returns true when the pixel buffer has been initialised (non-blank).
@@ -314,12 +331,42 @@ impl RasterLayer {
         Some(id)
     }
 
-    /// The layer's effective transform at `time`: the transform of the keyframe at-or-before
-    /// `time` (stepwise / hold). Identity if there's no keyframe yet.
+    /// The layer's effective transform at `time`. Normally the transform of the keyframe
+    /// at-or-before `time` (stepwise / hold). When that keyframe's `tween_after` is
+    /// [`TweenType::Motion`] and a next keyframe exists, the transform interpolates linearly toward
+    /// the next keyframe's transform. Identity if there's no keyframe yet.
     pub fn effective_transform(&self, time: f64) -> crate::object::Transform {
-        self.keyframe_at(time)
-            .map(|kf| kf.transform.clone())
-            .unwrap_or_default()
+        let idx = self.keyframes.partition_point(|kf| kf.time <= time);
+        if idx == 0 {
+            return crate::object::Transform::default();
+        }
+        let prev = &self.keyframes[idx - 1];
+        if prev.tween_after == TweenType::Motion {
+            if let Some(next) = self.keyframes.get(idx) {
+                let span = next.time - prev.time;
+                if span > 1e-9 {
+                    let t = ((time - prev.time) / span).clamp(0.0, 1.0);
+                    return lerp_transform(&prev.transform, &next.transform, t);
+                }
+            }
+        }
+        prev.transform.clone()
+    }
+
+    /// True when `time` is strictly inside a motion-tween span (the active cel has
+    /// `tween_after == Motion` and there's a next cel). Editing a cel's transform mid-tween would
+    /// be confusing (the handles show the interpolated pose but writes hit the start cel), so the
+    /// transform tool locks there — you edit at the keyframes instead.
+    pub fn is_transform_tweened_at(&self, time: f64) -> bool {
+        let tol = 0.001;
+        let idx = self.keyframes.partition_point(|kf| kf.time <= time);
+        if idx == 0 {
+            return false;
+        }
+        let prev = &self.keyframes[idx - 1];
+        prev.tween_after == TweenType::Motion
+            && (time - prev.time).abs() > tol
+            && self.keyframes.get(idx).map_or(false, |next| (next.time - time).abs() > tol)
     }
 
     /// Insert a keyframe at `time` that duplicates the keyframe currently shown at `time` (the one
@@ -396,5 +443,28 @@ mod transform_tests {
         assert_eq!(rl.effective_transform(59.9).x, 0.0);
         assert_eq!(rl.effective_transform(60.0).x, 100.0, "frame 60 uses the edited cel");
         assert_eq!(rl.effective_transform(120.0).x, 100.0);
+    }
+
+    #[test]
+    fn motion_tween_interpolates_transform_between_cels() {
+        let mut rl = RasterLayer::new("r");
+        rl.keyframes.push(RasterKeyframe::new(0.0, 100, 100));
+        let kf10 = rl.insert_duplicate_keyframe_at(10.0).unwrap();
+        rl.keyframes.iter_mut().find(|k| k.id == kf10).unwrap().transform.x = 100.0;
+
+        // Stepwise by default: mid-span holds the start cel.
+        assert_eq!(rl.effective_transform(5.0).x, 0.0);
+
+        // Turn the t=0 cel into a motion tween → transform interpolates 0..100 over 0..10.
+        rl.keyframes[0].tween_after = TweenType::Motion;
+        assert!((rl.effective_transform(5.0).x - 50.0).abs() < 1e-6, "expected 50 at the midpoint");
+        assert_eq!(rl.effective_transform(0.0).x, 0.0);
+        assert_eq!(rl.effective_transform(10.0).x, 100.0);
+        // Past the last keyframe there is nothing to tween to → hold.
+        assert_eq!(rl.effective_transform(20.0).x, 100.0);
+
+        assert!(rl.is_transform_tweened_at(5.0), "mid-span is locked for editing");
+        assert!(!rl.is_transform_tweened_at(0.0), "at a keyframe is editable");
+        assert!(!rl.is_transform_tweened_at(10.0));
     }
 }
