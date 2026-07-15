@@ -9261,6 +9261,7 @@ fn render_pane(
 /// the eval through every render call — mirroring how clip-instance transforms are baked. Skips
 /// un-animated layers so it doesn't needlessly rewrite the common case.
 fn bake_layer_transforms(layers: &mut [lightningbeam_core::layer::AnyLayer], time: f64) {
+    use lightningbeam_core::layer::AnyLayer;
     for layer in layers.iter_mut() {
         let id = layer.id();
         if layer.layer().animation_data.has_object_transform(id) {
@@ -9268,7 +9269,20 @@ fn bake_layer_transforms(layers: &mut [lightningbeam_core::layer::AnyLayer], tim
             let t = layer.layer().animation_data.eval_layer_transform(id, time, &base);
             layer.layer_mut().transform = t;
         }
-        if let Some(children) = layer.children_mut() {
+        // Armature groups: pose the skeleton by computing each bone's world transform (from the
+        // group's animation_data, keyed by bone id) and caching it on the bone, so the stage
+        // gizmos and info panel read a stable posed value. Bones aren't `children`.
+        if let AnyLayer::Group(g) = layer {
+            if let Some(skel) = &g.skeleton {
+                let world = skel.compute_world(time, &g.layer.animation_data);
+                if let Some(skel) = g.skeleton.as_mut() {
+                    for bone in &mut skel.bones {
+                        bone.posed_world = world.get(&bone.id).copied();
+                    }
+                }
+            }
+            bake_layer_transforms(&mut g.children, time);
+        } else if let Some(children) = layer.children_mut() {
             bake_layer_transforms(children, time);
         }
     }
