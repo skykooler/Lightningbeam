@@ -803,6 +803,12 @@ pub struct GroupLayer {
     /// has `Some`; regular groups default to `None` (inherit parent tempo).
     #[serde(default)]
     pub tempo_map: Option<TempoMap>,
+
+    /// Optional skeleton (armature). When `Some`, this group is a rig: its bones are keyframed
+    /// (curves in `layer.animation_data`, keyed by bone id) and — in a later phase — deform the
+    /// layers inside the group via per-pixel / per-control-point weights. A plain group has `None`.
+    #[serde(default)]
+    pub skeleton: Option<crate::skeleton::Skeleton>,
 }
 
 fn default_true() -> bool {
@@ -843,6 +849,7 @@ impl GroupLayer {
             children: Vec::new(),
             expanded: true,
             tempo_map: None,
+            skeleton: None,
         }
     }
 
@@ -857,6 +864,7 @@ impl GroupLayer {
             children: Vec::new(),
             expanded: false, // collapsed so it always renders a visible header row
             tempo_map: Some(TempoMap::constant(bpm)),
+            skeleton: None,
         }
     }
 

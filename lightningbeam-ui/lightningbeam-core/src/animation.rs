@@ -511,7 +511,7 @@ pub struct AnimationData {
 /// serde adapter: `HashMap<AnimationTarget, AnimationCurve>` ⇄ `Vec<AnimationCurve>`.
 mod curves_as_seq {
     use super::{AnimationCurve, AnimationTarget};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserializer, Serialize, Serializer};
     use std::collections::HashMap;
 
     pub fn serialize<S: Serializer>(
