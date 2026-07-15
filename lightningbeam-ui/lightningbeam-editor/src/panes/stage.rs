@@ -11242,6 +11242,25 @@ impl StagePane {
 
         let tol = 12.0 / self.zoom.max(0.1) as f64;
 
+        // --- Cursor feedback: open hand over the layer, closed hand while dragging, resize on the
+        // corners, four-way over the rotate handle. Setting a non-default icon here takes priority
+        // over the tool's own cursor.
+        let cursor = if let Some(drag) = self.layer_transform_drag.as_ref().filter(|d| d.layer_id == layer_id) {
+            match drag.handle {
+                LayerTransformHandle::Rotate => egui::CursorIcon::AllScroll,
+                _ => egui::CursorIcon::Grabbing,
+            }
+        } else if point.distance(rot_handle) < tol {
+            egui::CursorIcon::AllScroll
+        } else if let Some((i, _)) = corners.iter().enumerate().find(|(_, c)| point.distance(**c) < tol) {
+            corner_resize_cursor(i)
+        } else if point_in_quad(&corners, point) {
+            egui::CursorIcon::Grab
+        } else {
+            egui::CursorIcon::Grab // still transform mode: keep the open hand, not an arrow
+        };
+        ui.ctx().set_cursor_icon(cursor);
+
         // --- Active drag: preview live, commit on release ---
         if self.layer_transform_drag.as_ref().map(|d| d.layer_id) == Some(layer_id) {
             let drag = self.layer_transform_drag.as_ref().unwrap();

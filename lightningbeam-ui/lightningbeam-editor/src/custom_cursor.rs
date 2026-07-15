@@ -78,7 +78,9 @@ impl CustomCursor {
         match tool {
             // The OS knows these better than we do.
             Tool::Select => CursorKind::System(Sys::Default),
-            Tool::Transform => CursorKind::System(Sys::Move),
+            // Open hand while in transform mode; the stage handlers refine it to a closed hand
+            // while dragging and to resize/rotate cursors over the handles.
+            Tool::Transform => CursorKind::System(Sys::Grab),
 
             // Glyphs with a real tip: the icon is the cursor.
             Tool::Draw => precise(icons::BRUSH, TIP_BOTTOM_LEFT),

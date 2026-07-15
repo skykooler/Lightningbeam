@@ -303,6 +303,27 @@ impl RasterLayer {
         Some(id)
     }
 
+    /// Insert a keyframe at `time` that duplicates the pixels of the keyframe currently shown at
+    /// `time` (the one at-or-before it). Returns the new keyframe's id, or `None` if a keyframe
+    /// already exists at `time` or there's nothing to copy. Used by "New Keyframe" so a new cel
+    /// starts from the previous drawing rather than blank (blank is a separate command).
+    pub fn insert_duplicate_keyframe_at(&mut self, time: f64) -> Option<Uuid> {
+        if self.keyframe_index_at_exact(time, 0.001).is_some() {
+            return None;
+        }
+        // Snapshot the source keyframe's pixels/dims.
+        let source = self.keyframe_at(time)?;
+        let (w, h, pixels) = (source.width, source.height, source.raw_pixels.clone());
+
+        let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
+        let mut kf = RasterKeyframe::new(time, w, h);
+        kf.raw_pixels = pixels;
+        kf.texture_dirty = true;
+        let id = kf.id;
+        self.keyframes.insert(insert_idx, kf);
+        Some(id)
+    }
+
     /// Remove the keyframe with the given id, returning it if found.
     pub fn remove_keyframe(&mut self, id: Uuid) -> Option<RasterKeyframe> {
         self.keyframes

@@ -4188,9 +4188,10 @@ impl EditorApp {
                     let document = self.action_executor.document();
                     let is_raster = matches!(document.get_layer(&layer_id), Some(AnyLayer::Raster(_)));
                     if is_raster {
-                        // Raster layers: insert a blank cel at the playhead.
+                        // Raster layers: duplicate the previous cel at the playhead (blank cels
+                        // are the separate "New Blank Keyframe" command).
                         let (doc_w, doc_h) = (document.width as u32, document.height as u32);
-                        let action = lightningbeam_core::actions::AddRasterKeyframeAction::new(
+                        let action = lightningbeam_core::actions::AddRasterKeyframeAction::new_duplicate(
                             layer_id, self.playback_time, doc_w, doc_h,
                         );
                         if let Err(e) = self.action_executor.execute(Box::new(action)) {
@@ -4224,8 +4225,18 @@ impl EditorApp {
                 }
             }
             MenuAction::NewBlankKeyframe => {
-                println!("Menu: New Blank Keyframe");
-                // TODO: Implement new blank keyframe
+                if let Some(layer_id) = self.active_layer_id {
+                    let document = self.action_executor.document();
+                    if matches!(document.get_layer(&layer_id), Some(AnyLayer::Raster(_))) {
+                        let (doc_w, doc_h) = (document.width as u32, document.height as u32);
+                        let action = lightningbeam_core::actions::AddRasterKeyframeAction::new(
+                            layer_id, self.playback_time, doc_w, doc_h,
+                        );
+                        if let Err(e) = self.action_executor.execute(Box::new(action)) {
+                            eprintln!("Failed to add blank keyframe: {}", e);
+                        }
+                    }
+                }
             }
             MenuAction::DeleteFrame => {
                 println!("Menu: Delete Frame");
@@ -9091,7 +9102,14 @@ fn render_pane(
         }
 
         if let Some(pane_instance) = ctx.pane_instances.get_mut(path) {
-            let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(header_controls_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            // Salt the header ui by the pane path so header widgets (e.g. the timeline's format
+            // combos) don't collide on widget ids when two panes of the same type are open.
+            let mut header_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("pane_header", path))
+                    .max_rect(header_controls_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
             pane_instance.render_header(&mut header_ui, &mut ctx.shared);
         }
     }
