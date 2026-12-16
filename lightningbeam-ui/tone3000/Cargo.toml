@@ -1,0 +1,22 @@
+[package]
+name = "tone3000"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+description = "Minimal TONE3000 API client (OAuth2 PKCE with loopback redirect, tone browsing, model download) for Lightningbeam"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+url = "2"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+directories = "5.0"
+
+[build-dependencies]
+# build.rs fetches the TONE3000 logo pack (not stored in the repo); see build.rs.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
