@@ -4,7 +4,7 @@ use super::midi::{MidiClipId, MidiClipInstance, MidiClipInstanceId, MidiEvent};
 use super::midi_pool::MidiClipPool;
 use super::node_graph::AudioGraph;
 use super::node_graph::nodes::{AudioInputNode, AudioOutputNode};
-use super::node_graph::preset::GraphPreset;
+use super::node_graph::preset::{GraphPreset, NamEmbed};
 use super::pool::AudioClipPool;
 use crate::tempo_map::TempoMap;
 use crate::time::{Beats, Seconds};
@@ -492,7 +492,13 @@ impl Metatrack {
 
     /// Prepare for serialization by saving the audio graph as a preset
     pub fn prepare_for_save(&mut self) {
-        self.audio_graph_preset = Some(self.audio_graph.to_preset("Metatrack Graph"));
+        self.audio_graph_preset = Some(self.audio_graph.to_preset_embedding("Metatrack Graph", NamEmbed::All));
+    }
+
+    /// Drop the embedded model from every TONE3000 amp in the saved graph preset (see
+    /// `GraphPreset::strip_tone3000_models`). Call after `prepare_for_save`. Returns the count.
+    pub fn strip_tone3000_models(&mut self) -> usize {
+        self.audio_graph_preset.as_mut().map_or(0, |p| p.strip_tone3000_models())
     }
 
     /// Rebuild the audio graph from preset after deserialization.
@@ -761,7 +767,13 @@ impl MidiTrack {
 
     /// Prepare for serialization by saving the instrument graph as a preset
     pub fn prepare_for_save(&mut self) {
-        self.instrument_graph_preset = Some(self.instrument_graph.to_preset("Instrument Graph"));
+        self.instrument_graph_preset = Some(self.instrument_graph.to_preset_embedding("Instrument Graph", NamEmbed::All));
+    }
+
+    /// Drop the embedded model from every TONE3000 amp in the saved graph preset (see
+    /// `GraphPreset::strip_tone3000_models`). Call after `prepare_for_save`. Returns the count.
+    pub fn strip_tone3000_models(&mut self) -> usize {
+        self.instrument_graph_preset.as_mut().map_or(0, |p| p.strip_tone3000_models())
     }
 
     /// Rebuild the instrument graph from preset after deserialization
@@ -1049,7 +1061,13 @@ impl AudioTrack {
 
     /// Prepare for serialization by saving the effects graph as a preset
     pub fn prepare_for_save(&mut self) {
-        self.effects_graph_preset = Some(self.effects_graph.to_preset("Effects Graph"));
+        self.effects_graph_preset = Some(self.effects_graph.to_preset_embedding("Effects Graph", NamEmbed::All));
+    }
+
+    /// Drop the embedded model from every TONE3000 amp in the saved graph preset (see
+    /// `GraphPreset::strip_tone3000_models`). Call after `prepare_for_save`. Returns the count.
+    pub fn strip_tone3000_models(&mut self) -> usize {
+        self.effects_graph_preset.as_mut().map_or(0, |p| p.strip_tone3000_models())
     }
 
     /// Rebuild the effects graph from preset after deserialization

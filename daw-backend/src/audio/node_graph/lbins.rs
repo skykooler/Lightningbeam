@@ -158,7 +158,12 @@ pub fn save_lbins(path: &Path, preset: &GraphPreset, asset_base: Option<&Path>) 
 
         // NAM model path
         if let Some(ref orig) = node.nam_model_path.clone() {
-            if !orig.starts_with("bundled:") && !orig.is_empty() {
+            // TONE3000 models are never embedded (their terms forbid redistribution);
+            // the `tone3000:` reference is saved as-is and re-resolved from the cache on load.
+            if !orig.starts_with("bundled:")
+                && !orig.starts_with(super::nam_cache::TONE3000_PREFIX)
+                && !orig.is_empty()
+            {
                 match resolve_asset(orig, "models") {
                     Ok(zip_path) => node.nam_model_path = Some(zip_path),
                     Err(e) => eprintln!("Warning: {}", e),

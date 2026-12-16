@@ -851,8 +851,40 @@ impl AudioGraph {
         self.frontend_groups = groups;
     }
 
-    /// Serialize the graph to a preset
+    /// How many amp nodes in this graph (including VoiceAllocator templates) use a TONE3000 model.
+    pub fn count_tone3000_models(&self) -> usize {
+        use crate::audio::node_graph::nodes::{AmpSimNode, VoiceAllocatorNode};
+        let mut count = 0;
+        for idx in self.graph.node_indices() {
+            let Some(graph_node) = self.graph.node_weight(idx) else { continue };
+            let node = &graph_node.node;
+            if let Some(amp) = node.as_any().downcast_ref::<AmpSimNode>() {
+                if amp
+                    .model_path()
+                    .is_some_and(|p| p.starts_with(crate::audio::node_graph::nam_cache::TONE3000_PREFIX))
+                {
+                    count += 1;
+                }
+            } else if let Some(va) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
+                count += va.template_graph().count_tone3000_models();
+            }
+        }
+        count
+    }
+
+    /// Serialize the graph to a preset. Amp models are referenced by path only, never embedded,
+    /// so the result is safe to share, export or re-read.
     pub fn to_preset(&self, name: impl Into<String>) -> crate::audio::node_graph::preset::GraphPreset {
+        self.to_preset_embedding(name, crate::audio::node_graph::preset::NamEmbed::None)
+    }
+
+    /// Serialize the graph to a preset, embedding amp models as selected by `nam`
+    /// (see [`NamEmbed`](crate::audio::node_graph::preset::NamEmbed)).
+    pub fn to_preset_embedding(
+        &self,
+        name: impl Into<String>,
+        nam: crate::audio::node_graph::preset::NamEmbed,
+    ) -> crate::audio::node_graph::preset::GraphPreset {
         use crate::audio::node_graph::preset::{GraphPreset, SerializedConnection, SerializedNode};
         use crate::audio::node_graph::nodes::{VoiceAllocatorNode, MixerNode, SubtrackInputsNode};
 
@@ -889,7 +921,7 @@ impl AudioGraph {
                 if node.node_type() == "VoiceAllocator" {
                     // Downcast using safe Any trait
                     if let Some(va_node) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
-                        let template_preset = va_node.template_graph().to_preset("template");
+                        let template_preset = va_node.template_graph().to_preset_embedding("template", nam);
                         serialized.template_graph = Some(Box::new(template_preset));
                     }
                 }
@@ -1039,6 +1071,7 @@ impl AudioGraph {
                     use crate::audio::node_graph::nodes::AmpSimNode;
                     if let Some(amp_sim) = node.as_any().downcast_ref::<AmpSimNode>() {
                         serialized.nam_model_path = amp_sim.model_path().map(|s| s.to_string());
+                        serialized.nam_model_data = amp_sim.embedded_model(nam);
                     }
                 }
 
@@ -1325,11 +1358,21 @@ impl AudioGraph {
                 if serialized_node.node_type == "AmpSim" {
                     use crate::audio::node_graph::nodes::AmpSimNode;
                     eprintln!("[AmpSim] Preset restore: nam_model_path={:?}", model_path);
+                    // A model stored in the preset/project wins over the path: the path may be gone.
+                    let embedded = serialized_node.nam_model_data.as_ref().and_then(|d| {
+                        use base64::{engine::general_purpose::STANDARD, Engine as _};
+                        STANDARD.decode(&d.data_base64).ok().map(|bytes| (bytes, d.info.clone()))
+                    });
                     if let Some(graph_node) = graph.graph.node_weight_mut(node_idx) {
                         if let Some(amp_sim) = graph_node.node.as_any_mut().downcast_mut::<AmpSimNode>() {
-                            let result = if let Some(bundled_name) = model_path.strip_prefix("bundled:") {
-                                eprintln!("[AmpSim] Preset: loading bundled model {:?}", bundled_name);
-                                amp_sim.load_bundled_model(bundled_name)
+                            let result = if let Some((bytes, info)) = embedded {
+                                eprintln!("[AmpSim] Preset: loading embedded model for {:?}", model_path);
+                                amp_sim.load_embedded(model_path, bytes, info)
+                            } else if model_path.starts_with("bundled:")
+                                || model_path.starts_with(crate::audio::node_graph::nam_cache::TONE3000_PREFIX)
+                            {
+                                eprintln!("[AmpSim] Preset: loading model ref {:?}", model_path);
+                                amp_sim.load_model_ref(model_path)
                             } else if let Some(bytes) = embedded_assets.and_then(|a| a.get(model_path.as_str())) {
                                 eprintln!("[AmpSim] Preset: loading from bundle {:?}", model_path);
                                 amp_sim.load_model_from_bytes(model_path, bytes)

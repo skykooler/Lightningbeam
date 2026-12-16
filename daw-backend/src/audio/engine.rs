@@ -1984,7 +1984,7 @@ impl Engine {
                 }
             }
 
-            Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags) => {
+            Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags, embed_models) => {
                 let graph = match self.project.get_track(track_id) {
                     Some(TrackNode::Midi(track)) => Some(&track.instrument_graph),
                     Some(TrackNode::Audio(track)) => Some(&track.effects_graph),
@@ -1992,8 +1992,13 @@ impl Engine {
                     _ => None,
                 };
                 if let Some(graph) = graph {
-                    // Serialize the graph to a preset
-                    let mut preset = graph.to_preset(&preset_name);
+                    // Serialize the graph to a preset. A shared preset may carry the user's own amp
+                    // models if asked to, but never TONE3000 ones.
+                    use crate::audio::node_graph::preset::NamEmbed;
+                    let mut preset = graph.to_preset_embedding(
+                        &preset_name,
+                        if embed_models { NamEmbed::Shareable } else { NamEmbed::None },
+                    );
                     preset.metadata.description = description;
                     preset.metadata.tags = tags;
                     preset.metadata.author = String::from("User");
@@ -2332,13 +2337,8 @@ impl Engine {
                     let node_idx = NodeIndex::new(node_id as usize);
                     if let Some(graph_node) = graph.get_graph_node_mut(node_idx) {
                         if let Some(amp_sim) = graph_node.node.as_any_mut().downcast_mut::<AmpSimNode>() {
-                            let result = if let Some(bundled_name) = model_path.strip_prefix("bundled:") {
-                                eprintln!("[AmpSim] Loading bundled model: {}", bundled_name);
-                                amp_sim.load_bundled_model(bundled_name)
-                            } else {
-                                eprintln!("[AmpSim] Loading model from file: {}", model_path);
-                                amp_sim.load_model(&model_path)
-                            };
+                            eprintln!("[AmpSim] Loading model: {}", model_path);
+                            let result = amp_sim.load_model_ref(&model_path);
                             match &result {
                                 Ok(()) => eprintln!("[AmpSim] Model loaded successfully"),
                                 Err(e) => eprintln!("[AmpSim] Failed to load NAM model: {}", e),
@@ -3176,6 +3176,9 @@ impl Engine {
                 // first so the clone carries the serialized graph data.
                 self.project.prepare_for_save();
                 QueryResponse::ProjectRetrieved(Ok(Box::new(self.project.clone())))
+            }
+            Query::CountTone3000Models => {
+                QueryResponse::Tone3000ModelCount(self.project.count_tone3000_models())
             }
             Query::SetProject(new_project) => {
                 // Replace the current project with the new one
@@ -4371,8 +4374,8 @@ impl EngineController {
     }
 
     /// Save the current graph as a preset
-    pub fn graph_save_preset(&mut self, track_id: TrackId, preset_path: String, preset_name: String, description: String, tags: Vec<String>) {
-        let _ = self.command_tx.push(Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags));
+    pub fn graph_save_preset(&mut self, track_id: TrackId, preset_path: String, preset_name: String, description: String, tags: Vec<String>, embed_models: bool) {
+        let _ = self.command_tx.push(Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags, embed_models));
     }
 
     /// Load a preset into a track's graph
@@ -4984,6 +4987,22 @@ impl EngineController {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
+        Err("Query timeout".to_string())
+    }
+
+    /// Number of amp nodes currently using a TONE3000 model (blocking, with timeout).
+    pub fn count_tone3000_models(&mut self) -> Result<usize, String> {
+        if self.query_tx.push(Query::CountTone3000Models).is_err() {
+            return Err("Failed to send query - queue full".to_string());
+        }
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(2);
+        while start.elapsed() < timeout {
+            if let Ok(QueryResponse::Tone3000ModelCount(n)) = self.query_response_rx.pop() {
+                return Ok(n);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Err("Query timeout".to_string())
     }
 

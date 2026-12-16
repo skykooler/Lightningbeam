@@ -681,6 +681,32 @@ impl Project {
         }
     }
 
+    /// Remove the embedded model from every TONE3000 amp node in the saved graph presets, keeping
+    /// the `tone3000:` references. Call after `prepare_for_save`, on a *copy* of the project that is
+    /// about to be written for sharing. Returns how many models were removed.
+    pub fn strip_tone3000_models(&mut self) -> usize {
+        self.tracks
+            .values_mut()
+            .map(|track| match track {
+                TrackNode::Audio(t) => t.strip_tone3000_models(),
+                TrackNode::Midi(t) => t.strip_tone3000_models(),
+                TrackNode::Group(t) => t.strip_tone3000_models(),
+            })
+            .sum()
+    }
+
+    /// How many amp nodes across all live track graphs currently use a TONE3000 model.
+    pub fn count_tone3000_models(&self) -> usize {
+        self.tracks
+            .values()
+            .map(|track| match track {
+                TrackNode::Audio(t) => t.effects_graph.count_tone3000_models(),
+                TrackNode::Midi(t) => t.instrument_graph.count_tone3000_models(),
+                TrackNode::Group(t) => t.audio_graph.count_tone3000_models(),
+            })
+            .sum()
+    }
+
     /// Rebuild all audio graphs from presets after deserialization
     ///
     /// This should be called after deserializing a Project to reconstruct

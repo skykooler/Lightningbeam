@@ -2,6 +2,7 @@ mod graph;
 mod node_trait;
 mod types;
 pub mod lbins;
+pub mod nam_cache;
 pub mod nodes;
 pub mod preset;
 
