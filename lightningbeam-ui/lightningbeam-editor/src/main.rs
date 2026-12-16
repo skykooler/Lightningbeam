@@ -1868,6 +1868,17 @@ impl EditorApp {
         });
     }
 
+    /// Keyboard shortcuts on the start screen (Ctrl+O to open a project, etc.). Only file- and
+    /// app-level actions apply there; see `MenuAction::applies_on_start_screen`.
+    fn handle_start_screen_shortcuts(&mut self, ctx: &egui::Context) {
+        // Resolve inside the input closure but act outside it: handling an action can call back
+        // into egui, and `ctx.input` holds the context lock for its whole closure.
+        let action = ctx.input(|i| MenuSystem::check_shortcuts(i, Some(&self.keymap)));
+        if let Some(action) = action.filter(|a| a.applies_on_start_screen()) {
+            self.handle_menu_action(action);
+        }
+    }
+
     /// Render a clickable file item (for recent projects list)
     fn render_file_item(&self, ui: &mut egui::Ui, name: &str, width: f32) -> bool {
         let height = 36.0;
@@ -7897,6 +7908,8 @@ impl eframe::App for EditorApp {
             } else {
                 self.render_start_screen(ctx);
             }
+            // The editor's shortcut dispatch is at the end of update(), which we return before.
+            self.handle_start_screen_shortcuts(ctx);
             return; // Skip editor rendering
         }
 

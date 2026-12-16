@@ -349,6 +349,22 @@ pub enum MenuAction {
     CloseWindow,
 }
 
+impl MenuAction {
+    /// Whether this action's keyboard shortcut should work on the start screen, where there is no
+    /// project yet: only file- and app-level actions. Editing, selection, view, tool and transport
+    /// shortcuts have nothing to act on there.
+    pub fn applies_on_start_screen(self) -> bool {
+        matches!(
+            self,
+            MenuAction::OpenFile
+                | MenuAction::NewFile
+                | MenuAction::Quit
+                | MenuAction::Settings
+                | MenuAction::Preferences
+        )
+    }
+}
+
 /// Menu item definition
 pub struct MenuItemDef {
     pub label: &'static str,
@@ -1111,6 +1127,63 @@ impl MenuSystem {
                 let _ = item.set_enabled(enabled);
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_screen_shortcut_tests {
+    use super::*;
+    use crate::keymap::KeymapManager;
+
+    /// Press `key` with Ctrl held for one headless frame and return the menu action the app's own
+    /// shortcut resolution (the same call the editor and start screen use) would fire.
+    fn ctrl_press(key: egui::Key) -> Option<MenuAction> {
+        let keymap = KeymapManager::new(&Default::default());
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let mut resolved = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            modifiers,
+            events: vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            resolved = ctx.input(|i| MenuSystem::check_shortcuts(i, Some(&keymap)));
+        });
+        resolved
+    }
+
+    #[test]
+    fn ctrl_o_resolves_to_open_and_is_allowed_on_the_start_screen() {
+        let action = ctrl_press(egui::Key::O);
+        assert_eq!(action, Some(MenuAction::OpenFile));
+        assert!(action.unwrap().applies_on_start_screen());
+    }
+
+    #[test]
+    fn app_level_shortcuts_work_on_the_start_screen() {
+        for (key, want) in [(egui::Key::N, MenuAction::NewFile), (egui::Key::Q, MenuAction::Quit)] {
+            let action = ctrl_press(key).unwrap_or_else(|| panic!("Ctrl+{key:?} resolved to nothing"));
+            assert_eq!(action, want);
+            assert!(action.applies_on_start_screen());
+        }
+    }
+
+    #[test]
+    fn editing_shortcuts_do_nothing_on_the_start_screen() {
+        // They resolve fine in the editor, but there is no project for them to act on here.
+        for key in [egui::Key::S, egui::Key::Z, egui::Key::A] {
+            if let Some(action) = ctrl_press(key) {
+                assert!(!action.applies_on_start_screen(), "Ctrl+{key:?} -> {action:?} must not fire on the start screen");
+            }
+        }
+        for action in [
+            MenuAction::Save, MenuAction::SaveAs, MenuAction::Undo, MenuAction::Redo, MenuAction::Copy,
+            MenuAction::Cut, MenuAction::Paste, MenuAction::Delete, MenuAction::SelectAll,
+        ] {
+            assert!(!action.applies_on_start_screen(), "{action:?}");
         }
     }
 }
