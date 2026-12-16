@@ -165,6 +165,19 @@ impl BeamArchive {
         Ok(archive)
     }
 
+    /// Open an existing archive read-only (it can't modify, lock-escalate or create anything).
+    /// Used to copy media out of the project's current container while saving elsewhere.
+    pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql)?;
+        let archive = Self { conn, chunk_size: CHUNK_SIZE };
+        archive.verify_schema()?;
+        Ok(archive)
+    }
+
     /// Quick check: does `path` look like a SQLite database (vs. a legacy ZIP)?
     /// Reads the 16-byte SQLite header magic. Used to route between the SQLite
     /// loader and the legacy-ZIP migration path.
@@ -565,6 +578,32 @@ impl BeamTxn<'_> {
         write_media_packed_from_path(&self.tx, self.chunk_size, id, kind, codec, path, meta)
     }
 
+    /// Copy one media row from another (read-only) archive into this one, streaming packed
+    /// bytes chunk by chunk. Returns `false` if the source has no such row.
+    pub fn copy_media_from(&self, src: &BeamArchive, src_path: &Path, id: Uuid) -> Result<bool, String> {
+        let Some(info) = src.media_info(id)? else { return Ok(false) };
+        let meta = MediaMeta {
+            channels: info.channels,
+            sample_rate: info.sample_rate,
+            width: info.width,
+            height: info.height,
+        };
+        match info.storage {
+            MediaStorage::Packed => {
+                let mut reader = std::io::BufReader::new(src.open_blob_reader(src_path, id)?);
+                write_media_packed_from_reader(
+                    &self.tx, self.chunk_size, id, info.kind, &info.codec, &mut reader, meta,
+                    &format!("media {id} in {src_path:?}"),
+                )?;
+            }
+            MediaStorage::Referenced => {
+                let Some(ext) = info.ext_path.as_deref() else { return Ok(false) };
+                write_media_referenced(&self.tx, id, info.kind, &info.codec, ext, meta)?;
+            }
+        }
+        Ok(true)
+    }
+
     pub fn set_project_json(&self, json: &str) -> Result<(), String> {
         set_project_json_conn(&self.tx, json)
     }
@@ -674,13 +713,29 @@ fn write_media_packed_from_path(
     path: &Path,
     meta: MediaMeta,
 ) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
+    let mut reader = std::io::BufReader::new(file);
+    write_media_packed_from_reader(conn, chunk_size, id, kind, codec, &mut reader, meta, &format!("{path:?}"))
+}
+
+/// Chunk-by-chunk core of the packed writers: streams `reader` into `media_chunk` rows, so
+/// arbitrarily large media is never fully in memory. `label` names the source in error messages.
+#[allow(clippy::too_many_arguments)]
+fn write_media_packed_from_reader(
+    conn: &Connection,
+    chunk_size: u64,
+    id: Uuid,
+    kind: MediaKind,
+    codec: &str,
+    reader: &mut dyn Read,
+    meta: MediaMeta,
+    label: &str,
+) -> Result<(), String> {
     let id_bytes = id.as_bytes().to_vec();
     conn.execute("DELETE FROM media WHERE id = ?1", [&id_bytes]).map_err(map_sql)?;
     conn.execute("DELETE FROM media_chunk WHERE media_id = ?1", [&id_bytes])
         .map_err(map_sql)?;
 
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
-    let mut reader = std::io::BufReader::new(file);
     let mut buf = vec![0u8; chunk_size as usize];
     let mut chunk_index: i64 = 0;
     let mut total_len: u64 = 0;
@@ -691,7 +746,7 @@ fn write_media_packed_from_path(
         while filled < buf.len() {
             let n = reader
                 .read(&mut buf[filled..])
-                .map_err(|e| format!("Failed to read {:?}: {}", path, e))?;
+                .map_err(|e| format!("Failed to read {}: {}", label, e))?;
             if n == 0 {
                 break;
             }

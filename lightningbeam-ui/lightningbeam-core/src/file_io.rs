@@ -91,12 +91,57 @@ pub struct SaveSettings {
     /// How to store files at/above [`LARGE_MEDIA_THRESHOLD`] (pack vs reference).
     /// `Ask` behaves as `Reference` here (safe default: don't bloat the DB).
     pub large_media_mode: LargeMediaMode,
+    /// The project's *current* container, when this save goes to a different file.
+    ///
+    /// Media the editor has paged out of memory (raster frames, image assets, video, waveforms…)
+    /// exists only in the current container; the save can only "keep the existing row" for it if
+    /// the row is already in the target, which is true for an in-place re-save but not for a new
+    /// file. With this set, those rows are copied across from the source (read-only) instead of
+    /// being dropped. `None` (or the same path as the target) = no copying.
+    pub copy_media_from: Option<PathBuf>,
 }
 
 impl Default for SaveSettings {
     fn default() -> Self {
         Self {
             large_media_mode: LargeMediaMode::Ask,
+            copy_media_from: None,
+        }
+    }
+}
+
+/// Ensures a media row the save wants to keep "as is" exists in the target container, copying it
+/// from the project's current container when the target is a new file (see
+/// [`SaveSettings::copy_media_from`]).
+struct MediaCarry {
+    /// The source archive (opened read-only) and its path.
+    source: Option<(BeamArchive, PathBuf)>,
+}
+
+impl MediaCarry {
+    fn new(settings: &SaveSettings, target: &Path) -> Self {
+        let source = settings
+            .copy_media_from
+            .as_deref()
+            .filter(|src| *src != target && BeamArchive::is_sqlite(src))
+            .and_then(|src| match BeamArchive::open_readonly(src) {
+                Ok(a) => Some((a, src.to_path_buf())),
+                Err(e) => {
+                    eprintln!("⚠️ [SAVE_BEAM] can't read source container {:?} to copy media: {}", src, e);
+                    None
+                }
+            });
+        Self { source }
+    }
+
+    /// True if row `id` is in the target after this call (already there, or copied from the source).
+    fn have(&self, txn: &crate::beam_archive::BeamTxn<'_>, id: Uuid) -> Result<bool, String> {
+        if txn.media_exists(id)? {
+            return Ok(true);
+        }
+        match &self.source {
+            Some((src, src_path)) => txn.copy_media_from(src, src_path, id),
+            None => Ok(false),
         }
     }
 }
@@ -371,6 +416,9 @@ pub fn save_beam(
         now.clone()
     };
 
+    // Rows kept "as is" must exist in the target; for a save to a new file they are copied from
+    // the project's current container (see `SaveSettings::copy_media_from`).
+    let carry = MediaCarry::new(settings, path);
     let txn = archive.transaction()?;
 
     // --- audio pool entries -> media rows (packed) or external references ---
@@ -384,7 +432,7 @@ pub fn save_beam(
         // Already packed in this archive (in-place re-save): leave the bytes
         // untouched, just keep the reference.
         if let Some(id) = existing_id {
-            if txn.media_exists(id)? {
+            if carry.have(&txn, id)? {
                 live_media.insert(id);
                 e.media_id = Some(id.to_string());
                 e.relative_path = None;
@@ -465,7 +513,7 @@ pub fn save_beam(
         if let Some(blob) = entry.waveform_blob.as_ref() {
             txn.put_media_packed(wf_id, MediaKind::Waveform, "lbwf", blob, MediaMeta::default())?;
             live_media.insert(wf_id);
-        } else if txn.media_exists(wf_id)? {
+        } else if carry.have(&txn, wf_id)? {
             // Unchanged this save — keep the stored waveform row.
             live_media.insert(wf_id);
         }
@@ -488,15 +536,15 @@ pub fn save_beam(
             for kf in &rl.keyframes {
                 if !kf.raw_pixels.is_empty() {
                     // Clean + already stored → keep the existing full + proxy rows untouched.
-                    if !kf.dirty && txn.media_exists(kf.id)? {
+                    if !kf.dirty && carry.have(&txn, kf.id)? {
                         live_media.insert(kf.id);
                         let proxy_id = raster_proxy_media_id(kf.id);
-                        if txn.media_exists(proxy_id)? {
+                        if carry.have(&txn, proxy_id)? {
                             live_media.insert(proxy_id);
                         }
                         // Preserve the weight-map row too (clean keyframe, weights unchanged).
                         let weights_id = bone_weights_media_id(kf.id);
-                        if kf.has_weights() && txn.media_exists(weights_id)? {
+                        if kf.has_weights() && carry.have(&txn, weights_id)? {
                             live_media.insert(weights_id);
                         }
                         raster_skipped += 1;
@@ -533,11 +581,11 @@ pub fn save_beam(
                         )?;
                         live_media.insert(proxy_id);
                     }
-                } else if txn.media_exists(kf.id)? {
+                } else if carry.have(&txn, kf.id)? {
                     // Pixels not resident but already stored — keep both rows.
                     live_media.insert(kf.id);
                     let proxy_id = raster_proxy_media_id(kf.id);
-                    if txn.media_exists(proxy_id)? {
+                    if carry.have(&txn, proxy_id)? {
                         live_media.insert(proxy_id);
                     }
                 }
@@ -563,7 +611,7 @@ pub fn save_beam(
         if let Some(blob) = thumbnail_blobs.get(clip_id) {
             txn.put_media_packed(tn_id, MediaKind::Thumbnail, "lbtn", blob, MediaMeta::default())?;
             live_media.insert(tn_id);
-        } else if txn.media_exists(tn_id)? {
+        } else if carry.have(&txn, tn_id)? {
             // Not regenerated this session — keep the stored pack.
             live_media.insert(tn_id);
         }
@@ -575,7 +623,7 @@ pub fn save_beam(
     // decoded by streaming from the blob (see video.rs `VideoSource` + ffmpeg-blob-io).
     for (clip_id, clip) in &document.video_clips {
         // In-place re-save: an unchanged packed video keeps its row, never re-streamed.
-        if clip.media_id == Some(*clip_id) && txn.media_exists(*clip_id)? {
+        if clip.media_id == Some(*clip_id) && carry.have(&txn, *clip_id)? {
             live_media.insert(*clip_id);
             continue;
         }
@@ -647,7 +695,7 @@ pub fn save_beam(
             )?;
             live_media.insert(*id);
             image_count += 1;
-        } else if txn.media_exists(*id)? {
+        } else if carry.have(&txn, *id)? {
             // Bytes not resident (paged out) but already stored — keep the row.
             live_media.insert(*id);
         }
@@ -1193,6 +1241,93 @@ fn load_beam_zip_legacy(path: &Path) -> Result<LoadedProject, String> {
         thumbnail_blobs: std::collections::HashMap::new(), // legacy ZIP has no thumbnail packs
         missing_files,
     })
+}
+
+#[cfg(test)]
+mod new_file_save_tests {
+    use super::*;
+    use crate::layer::AnyLayer;
+    use crate::raster_layer::{RasterKeyframe, RasterLayer};
+
+    fn project_with_frame() -> (Document, Uuid) {
+        let mut doc = Document::new("t");
+        let mut rl = RasterLayer::new("paint");
+        let mut kf = RasterKeyframe::new(0.0, 4, 4);
+        kf.raw_pixels = vec![200u8; 4 * 4 * 4];
+        kf.dirty = true;
+        let id = kf.id;
+        rl.keyframes.push(kf);
+        doc.root.children.push(AnyLayer::Raster(rl));
+        (doc, id)
+    }
+
+    /// What the editor does to frames beyond its resident budget: drop the pixels of a clean frame
+    /// (they live only in the project file) and re-arm fault-in.
+    fn evict(doc: &mut Document) {
+        for layer in doc.all_layers_mut() {
+            if let AnyLayer::Raster(rl) = layer {
+                for kf in rl.keyframes.iter_mut() {
+                    kf.raw_pixels = Vec::new();
+                    kf.needs_fault_in = true;
+                    kf.dirty = false;
+                }
+            }
+        }
+    }
+
+    fn save(path: &Path, doc: &Document, settings: &SaveSettings) -> Result<(), String> {
+        let mut audio = AudioProject::new(48_000);
+        save_beam(path, doc, &mut audio, vec![], &Default::default(), &Default::default(), settings)
+    }
+
+    fn has_row(path: &Path, id: Uuid) -> bool {
+        BeamArchive::open(path).unwrap().media_info(id).unwrap().is_some()
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lb-save-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Frames the editor has paged out of memory exist only in the current project file, so a save
+    /// to a *different* file (Save As, a shared copy, a recovery snapshot) must copy them across.
+    #[test]
+    fn save_to_a_new_file_keeps_frames_that_were_paged_out() {
+        let d = dir("evicted");
+        let (mut doc, kf_id) = project_with_frame();
+        let a = d.join("a.beam");
+        save(&a, &doc, &SaveSettings::default()).unwrap();
+        assert!(has_row(&a, kf_id));
+
+        evict(&mut doc);
+        let b = d.join("b.beam");
+        let settings = SaveSettings { copy_media_from: Some(a.clone()), ..Default::default() };
+        save(&b, &doc, &settings).unwrap();
+        assert!(has_row(&b, kf_id), "the paged-out frame must be copied into the new file");
+        // The proxy row travels with it, so a cold open still has something to show.
+        assert!(has_row(&b, raster_proxy_media_id(kf_id)));
+
+        // The source file is untouched.
+        assert!(has_row(&a, kf_id));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Without a source container there is nothing to copy from, which is the pre-existing
+    /// behaviour: documents that bug so the fix above can't silently regress.
+    #[test]
+    fn without_a_source_a_paged_out_frame_cannot_be_saved_to_a_new_file() {
+        let d = dir("nosource");
+        let (mut doc, kf_id) = project_with_frame();
+        let a = d.join("a.beam");
+        save(&a, &doc, &SaveSettings::default()).unwrap();
+        evict(&mut doc);
+        let b = d.join("b.beam");
+        save(&b, &doc, &SaveSettings::default()).unwrap();
+        assert!(!has_row(&b, kf_id));
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 #[cfg(test)]
