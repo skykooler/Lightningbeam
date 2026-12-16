@@ -301,6 +301,7 @@ impl From<MenuAction> for AppAction {
             MenuAction::NewWindow => Self::NewWindow,
             MenuAction::Save => Self::Save,
             MenuAction::SaveAs => Self::SaveAs,
+            MenuAction::SaveCopyWithoutTone3000 => Self::SaveAs, // not directly mappable (no shortcut)
             MenuAction::OpenFile => Self::OpenFile,
             MenuAction::OpenRecent(_) => Self::OpenFile, // not directly mappable
             MenuAction::ClearRecentFiles => Self::OpenFile, // not directly mappable

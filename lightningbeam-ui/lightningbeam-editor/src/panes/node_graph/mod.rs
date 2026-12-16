@@ -9,7 +9,7 @@ pub mod graph_data;
 mod mobile;
 
 use backend::{BackendNodeId, GraphBackend};
-use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, ValueType};
+use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, PendingTone3000, ValueType};
 use super::NodePath;
 use eframe::egui;
 use egui_node_graph2::*;
@@ -146,6 +146,9 @@ pub struct NodeGraphPane {
 
     /// Mobile (touch) Focus/Patch view state.
     mobile: mobile::MobileNodeState,
+
+    /// "Browse TONE3000" window for amp nodes (also used by the mobile layout; untested there).
+    tone3000: crate::t3k::Tone3000Window,
 }
 
 impl NodeGraphPane {
@@ -176,6 +179,79 @@ impl NodeGraphPane {
             last_oscilloscope_poll: std::time::Instant::now(),
             backend_track_id: None,
             mobile: mobile::MobileNodeState::default(),
+            tone3000: crate::t3k::Tone3000Window::new(),
+        }
+    }
+
+    /// Apply a queued amp-model choice from an amp node's picker: load it in the backend and
+    /// remember its name (and TONE3000 reference, which is what the node UI keys off) on the node.
+    /// Shared by the desktop and mobile layouts.
+    fn handle_pending_amp_sim_load(&mut self, shared: &mut crate::panes::SharedPaneState) {
+        let Some(load) = self.user_state.pending_amp_sim_load.take() else { return };
+        let Some(backend_track_id) = self.backend_track_id else { return };
+        let Some(controller_arc) = &shared.audio_controller else { return };
+
+        match load {
+            PendingAmpSimLoad::FromPath { node_id, backend_node_id, path, name } => {
+                controller_arc.lock().unwrap().amp_sim_load_model(backend_track_id, backend_node_id, path.clone());
+                if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    node.user_data.nam_model_name = Some(name);
+                    node.user_data.nam_model_ref = path.starts_with("tone3000:").then_some(path);
+                }
+            }
+            PendingAmpSimLoad::FromFile { node_id, backend_node_id } => {
+                if let Some(path) = rfd::FileDialog::new().add_filter("NAM Model", &["nam"]).pick_file() {
+                    let model_name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Model".to_string());
+                    let path_str = path.to_string_lossy().to_string();
+                    controller_arc.lock().unwrap().amp_sim_load_model(backend_track_id, backend_node_id, path_str.clone());
+                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                        node.user_data.nam_model_name = Some(model_name.clone());
+                        node.user_data.nam_model_ref = None;
+                    }
+                    // Add user-loaded model to the available list if not already present
+                    if !self.user_state.available_nam_models.iter().any(|m| m.path == path_str) {
+                        self.user_state.available_nam_models.push(NamModelInfo {
+                            name: model_name,
+                            path: path_str,
+                            is_bundled: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drive the TONE3000 window: refresh the downloaded-models list, open the window when an amp
+    /// node asks, and load the model the user picked. Shared by the desktop and mobile layouts.
+    fn tone3000_tick(&mut self, ctx: &egui::Context, shared: &mut crate::panes::SharedPaneState) {
+        let generation = crate::t3k::cache_generation();
+        if self.user_state.tone3000_cache_gen != generation {
+            self.user_state.tone3000_cached = crate::t3k::list_cached();
+            self.user_state.tone3000_cache_gen = generation;
+        }
+
+        match self.user_state.pending_tone3000.take() {
+            Some(PendingTone3000::Browse { node_id, backend_node_id }) => {
+                self.tone3000.open_browse((node_id, backend_node_id));
+            }
+            Some(PendingTone3000::Redownload { node_id, backend_node_id, reference }) => {
+                self.tone3000.open_redownload(ctx, (node_id, backend_node_id), &reference);
+            }
+            None => {}
+        }
+
+        if let Some(chosen) = self.tone3000.show(ctx, shared.is_mobile) {
+            let (node_id, backend_node_id) = chosen.target;
+            if let (Some(track), Some(controller)) = (self.backend_track_id, &shared.audio_controller) {
+                controller.lock().unwrap().amp_sim_load_model(track, backend_node_id, chosen.reference.clone());
+            }
+            if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                node.user_data.nam_model_name = Some(chosen.display_name);
+                node.user_data.nam_model_ref = Some(chosen.reference);
+            }
         }
     }
 
@@ -2666,50 +2742,9 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 self.handle_pending_sampler_load(load, shared);
             }
 
-            // Handle pending AmpSim model load from bottom_ui()
-            if let Some(load) = self.user_state.pending_amp_sim_load.take() {
-                if let Some(backend_track_id) = self.backend_track_id {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        match load {
-                            PendingAmpSimLoad::FromPath { node_id, backend_node_id, path, name } => {
-                                controller_arc.lock().unwrap().amp_sim_load_model(
-                                    backend_track_id, backend_node_id, path,
-                                );
-                                if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                                    node.user_data.nam_model_name = Some(name);
-                                }
-                            }
-                            PendingAmpSimLoad::FromFile { node_id, backend_node_id } => {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("NAM Model", &["nam"])
-                                    .pick_file()
-                                {
-                                    let model_name = path.file_stem()
-                                        .map(|s| s.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| "Model".to_string());
-                                    controller_arc.lock().unwrap().amp_sim_load_model(
-                                        backend_track_id,
-                                        backend_node_id,
-                                        path.to_string_lossy().to_string(),
-                                    );
-                                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                                        node.user_data.nam_model_name = Some(model_name.clone());
-                                    }
-                                    // Add user-loaded model to the available list if not already present
-                                    let path_str = path.to_string_lossy().to_string();
-                                    if !self.user_state.available_nam_models.iter().any(|m| m.path == path_str) {
-                                        self.user_state.available_nam_models.push(NamModelInfo {
-                                            name: model_name,
-                                            path: path_str,
-                                            is_bundled: false,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // Handle pending AmpSim model load from bottom_ui(), and the TONE3000 window
+            self.handle_pending_amp_sim_load(shared);
+            self.tone3000_tick(ui.ctx(), shared);
 
             // Render sample import dialog if active
             if let Some(dialog) = &mut self.user_state.sample_import_dialog {

@@ -67,6 +67,9 @@ mod svg_import;
 
 mod curve_editor;
 
+/// TONE3000 amp-model browser (NAM) — see `t3k/mod.rs`.
+mod t3k;
+
 /// Lightningbeam Editor - Animation and video editing software
 #[derive(Parser, Debug)]
 #[command(name = "Lightningbeam Editor")]
@@ -651,6 +654,13 @@ enum FileCommand {
         /// Clips whose thumbnail generation has finished — partial sets are still
         /// persisted (and resumed on load), but flagged incomplete.
         complete_thumbnail_clips: std::collections::HashSet<uuid::Uuid>,
+        /// "Save a copy without TONE3000 models": write a standalone copy for sharing. Every
+        /// embedded TONE3000 model is removed (references stay), and an existing file at `path`
+        /// is replaced rather than updated in place.
+        share_copy: bool,
+        /// The project's current container, when this save goes to a different file: media that
+        /// only exists there (paged-out raster frames, …) is copied across. `None` = don't copy.
+        copy_media_from: Option<std::path::PathBuf>,
         progress_tx: std::sync::mpsc::Sender<FileProgress>,
     },
     Load {
@@ -688,6 +698,12 @@ enum FileOperation {
 const AUTOSAVE_INTERVAL_SECS: f64 = 45.0;
 
 /// Background crash-recovery autosave state (see the `autosave` field on `EditorApp`).
+/// A "Save a Copy Without TONE3000 Models" write in progress on the file worker.
+struct ShareCopy {
+    rx: std::sync::mpsc::Receiver<FileProgress>,
+    path: std::path::PathBuf,
+}
+
 struct AutosaveState {
     /// Per-session recovery container path (in the app data dir). `None` disables autosave
     /// (e.g. the data dir couldn't be resolved/created).
@@ -866,8 +882,8 @@ impl FileOperationsWorker {
     fn run(self) {
         while let Ok(command) = self.command_rx.recv() {
             match command {
-                FileCommand::Save { path, document, layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, progress_tx } => {
-                    self.handle_save(path, document, &layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, progress_tx);
+                FileCommand::Save { path, document, layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, share_copy, copy_media_from, progress_tx } => {
+                    self.handle_save(path, document, &layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, share_copy, copy_media_from, progress_tx);
                 }
                 FileCommand::Load { path, progress_tx } => {
                     self.handle_load(path, progress_tx);
@@ -886,6 +902,8 @@ impl FileOperationsWorker {
         waveform_blobs: std::collections::HashMap<usize, Vec<u8>>,
         thumbnail_snapshot: std::collections::HashMap<uuid::Uuid, Vec<(f64, std::sync::Arc<Vec<u8>>)>>,
         complete_thumbnail_clips: std::collections::HashSet<uuid::Uuid>,
+        share_copy: bool,
+        copy_media_from: Option<std::path::PathBuf>,
         progress_tx: std::sync::mpsc::Sender<FileProgress>,
     ) {
         use lightningbeam_core::file_io::{save_beam, SaveSettings};
@@ -941,12 +959,29 @@ impl FileOperationsWorker {
         };
         eprintln!("📊 [SAVE] Step 2: Get audio project took {:.2}ms", step2_start.elapsed().as_secs_f64() * 1000.0);
 
+        // A shareable copy: drop every embedded TONE3000 model from the project (the references
+        // stay, so whoever opens it is offered a download). This is a throwaway clone, so the open
+        // project in the engine is untouched.
+        if share_copy {
+            let removed = audio_project.strip_tone3000_models();
+            eprintln!("📊 [SAVE] Shareable copy: removed {} TONE3000 model(s)", removed);
+            // Start from an empty file: updating an existing .beam in place would keep stale media
+            // rows (e.g. frames from an older copy) that don't belong to this project state.
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    let _ = progress_tx.send(FileProgress::Error(format!("Couldn't replace {}: {}", path.display(), e)));
+                    return;
+                }
+            }
+        }
+
         // Step 3: Save to file
         let _ = progress_tx.send(FileProgress::WritingZip);
         let step3_start = std::time::Instant::now();
 
         let settings = SaveSettings {
             large_media_mode,
+            copy_media_from,
         };
         match save_beam(&path, &document, &mut audio_project, audio_pool_entries, layer_to_track_map, &thumbnail_blobs, &settings) {
             Ok(()) => {
@@ -1332,6 +1367,13 @@ struct EditorApp {
     /// exit. A leftover file on next launch signals an unclean shutdown → offer to restore.
     autosave: AutosaveState,
 
+    /// In-flight "Save a Copy Without TONE3000 Models" write, if any (see `save_copy_without_tone3000`).
+    share_copy: Option<ShareCopy>,
+    /// Background poll of whether the project contains TONE3000 models (drives that menu item).
+    tone3000_poll: t3k::ProjectModelsPoll,
+    /// Last state pushed to the native (macOS) menu item, so we only call into it on change.
+    native_copy_item_enabled: Option<bool>,
+
     /// `ActionExecutor::epoch()` at the last manual save (or new/load) — the document is "modified"
     /// (has unsaved changes vs. the user's file) when the current epoch differs, or `media_modified`
     /// is set. Distinct from the autosave baseline, which also moves on every background autosave.
@@ -1649,6 +1691,9 @@ impl EditorApp {
             file_command_tx,
             file_operation: None, // No file operation in progress initially
             autosave: AutosaveState::new(),
+            share_copy: None,
+            tone3000_poll: Default::default(),
+            native_copy_item_enabled: None,
             saved_epoch: 0,
             media_modified: false,
             unsaved_prompt: None,
@@ -3578,6 +3623,9 @@ impl EditorApp {
                     self.save_to_file(path);
                 }
             }
+            MenuAction::SaveCopyWithoutTone3000 => {
+                self.save_copy_without_tone3000();
+            }
             MenuAction::OpenFile => {
                 use rfd::FileDialog;
 
@@ -4394,7 +4442,92 @@ impl EditorApp {
             waveform_blobs,
             thumbnail_snapshot,
             complete_thumbnail_clips,
+            share_copy: false,
+            copy_media_from: None,
             progress_tx,
+        }
+    }
+
+    /// File ▸ Save a Copy Without TONE3000 Models: write a standalone copy of the project for
+    /// sharing, with every downloaded TONE3000 model removed (their terms don't allow
+    /// redistributing them). Like autosave it has its own progress channel and never touches the
+    /// current file path, the unsaved-changes state or the raster dirty flags — the open project
+    /// carries on exactly as it was.
+    fn save_copy_without_tone3000(&mut self) {
+        use rfd::FileDialog;
+
+        if self.audio_controller.is_none() || self.share_copy.is_some() {
+            return;
+        }
+
+        let stem = self
+            .current_file_path
+            .as_ref()
+            .filter(|p| !AutosaveState::is_recovery_path(p))
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let dialog = FileDialog::new()
+            .add_filter("Lightningbeam Project", &["beam"])
+            .set_file_name(format!("{stem} (no TONE3000 models).beam"));
+        let dialog = match self
+            .current_file_path
+            .as_ref()
+            .filter(|p| !AutosaveState::is_recovery_path(p))
+            .and_then(|p| p.parent())
+        {
+            Some(parent) => dialog.set_directory(parent),
+            None => dialog,
+        };
+        let Some(path) = dialog.save_file() else { return };
+
+        // Never write the stripped copy over the project being edited: that would delete the
+        // user's own models from their working file.
+        let same_file = |a: &std::path::Path, b: &std::path::Path| {
+            a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+        };
+        if self.current_file_path.as_deref().is_some_and(|cur| same_file(&path, cur)) {
+            notifications::notify_error(
+                "Save Copy Failed",
+                "That is the project you're editing. Choose a different file for the copy.",
+            );
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut command = self.build_save_command(path.clone(), tx);
+        if let FileCommand::Save { share_copy, copy_media_from, .. } = &mut command {
+            *share_copy = true;
+            *copy_media_from = self.current_file_path.clone();
+        }
+        if self.file_command_tx.send(command).is_err() {
+            eprintln!("❌ Failed to send save-copy command");
+            return;
+        }
+        self.share_copy = Some(ShareCopy { rx, path });
+    }
+
+    /// Poll the in-flight shareable copy and report the result.
+    fn poll_share_copy(&mut self) {
+        let Some(copy) = &self.share_copy else { return };
+        let mut finished = false;
+        while let Ok(progress) = copy.rx.try_recv() {
+            match progress {
+                FileProgress::Done => {
+                    println!("✅ Saved shareable copy: {}", copy.path.display());
+                    notifications::notify_copy_saved(&copy.path);
+                    finished = true;
+                }
+                FileProgress::Error(e) => {
+                    eprintln!("❌ Save copy error: {}", e);
+                    notifications::notify_error("Save Copy Failed", &e);
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        if finished {
+            self.share_copy = None;
         }
     }
 
@@ -6111,6 +6244,16 @@ impl eframe::App for EditorApp {
 
         // Background crash-recovery autosave (cheap early-out unless dirty + interval elapsed).
         self.maybe_autosave(ctx);
+        self.poll_share_copy();
+        t3k::poll_project_models(&mut self.tone3000_poll, self.audio_controller.as_ref());
+        // Native (macOS) menu items can't be hidden at runtime, so grey this one out instead.
+        let has_models = t3k::project_has_tone3000_models();
+        if self.native_copy_item_enabled != Some(has_models) {
+            if let Some(menu_system) = &self.menu_system {
+                menu_system.set_enabled(crate::menu::MenuAction::SaveCopyWithoutTone3000, has_models);
+            }
+            self.native_copy_item_enabled = Some(has_models);
+        }
         // Offer to restore a previous session's unsaved work (if a recovery file was left behind).
         self.render_recovery_prompt(ctx);
         // Prompt to save unsaved changes before switching files (New / Open / Open Recent).
@@ -7727,16 +7870,19 @@ impl eframe::App for EditorApp {
                     (false, true) => &[crate::menu::MenuAction::ShowMasterTrack],
                     (false, false) => &[],
                 };
-                let hidden: &[crate::menu::MenuAction] = if timeline_is_measures && self.metronome_enabled {
-                    &[]
-                } else {
-                    &[crate::menu::MenuAction::ToggleCountIn]
-                };
+                let mut hidden: Vec<crate::menu::MenuAction> = Vec::new();
+                if !(timeline_is_measures && self.metronome_enabled) {
+                    hidden.push(crate::menu::MenuAction::ToggleCountIn);
+                }
+                // Only offered while the project actually contains TONE3000 models.
+                if !t3k::project_has_tone3000_models() {
+                    hidden.push(crate::menu::MenuAction::SaveCopyWithoutTone3000);
+                }
 
                 if let Some(action) = menu_system.render_egui_menu_bar(
                     ui, &recent_files, Some(&self.keymap),
                     &layout_names, self.current_layout_index,
-                    checked, hidden,
+                    checked, &hidden,
                 ) {
                     self.handle_menu_action(action);
                 }

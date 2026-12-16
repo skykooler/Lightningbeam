@@ -238,7 +238,11 @@ impl VirtualPianoPane {
         // If a modal dialog is open, don't process mouse input — just render keys visually.
         // We read raw input (ui.input) which bypasses egui's modal blocking, so we must check manually.
         let modal_active = ui.ctx().memory(|m| m.top_modal_layer().is_some());
-        if modal_active {
+        // This pane reads raw pointer state, so egui can't stop clicks reaching it through a window
+        // or popup drawn on top (e.g. the TONE3000 browser). Treat a pointer over any other layer
+        // like a modal: no notes, keys drawn only.
+        let pointer_covered = crate::widgets::pointer_over_other_layer(ui);
+        if modal_active || pointer_covered {
             // Release any held notes so they don't get stuck
             if self.dragging_note.is_some() {
                 if let Some(note) = self.dragging_note.take() {

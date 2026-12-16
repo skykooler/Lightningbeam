@@ -1,4 +1,12 @@
 # 1.0.9-alpha:
+Changes:
+- Amp simulation now supports Neural Amp Modeler A2 models (better sounding and more efficient than A1); slimmable A2 models get a new Quality control to trade quality for CPU
+- Browse and load amp captures from TONE3000 inside the editor: sign in with your own TONE3000 account, browse Trending / Latest / Favorites / Downloaded, and download the model you pick straight into an amp node (desktop; the mobile layout is untested)
+- Amp models are now saved inside your project, so a project keeps working even if the original file moves or TONE3000 changes or disappears; the creator and license travel with the model
+- Presets can include the amp models you loaded yourself (new checkbox in Save Preset). Models downloaded from TONE3000 are never included in presets, instrument bundles or exports, because TONE3000's terms don't allow redistributing them
+- Amp models you load from a file are no longer lost when the file is moved or deleted
+- File ▸ "Save a Copy Without TONE3000 Models…" (shown only while the project contains TONE3000 models) writes a copy that is safe to share: the models are removed but kept as references, so whoever opens it is offered a download. Your open project is not changed
+
 Bugfixes:
 - Fix audio recording placement: a second recording landed at the wrong spot (and clicking/dragging clips was similarly off) at any tempo other than 60 BPM — recordings now start exactly at the playhead at any tempo
 - While recording a second audio clip, the live bar showed as a zero-length clip until you stopped; it now grows as you record

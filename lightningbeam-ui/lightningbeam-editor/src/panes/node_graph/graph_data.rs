@@ -180,6 +180,10 @@ pub struct NodeData {
     /// Display name of loaded NAM model (for AmpSim nodes)
     #[serde(default)]
     pub nam_model_name: Option<String>,
+    /// `tone3000:<tone>/<model>` reference when the amp's model came from TONE3000. Projects
+    /// store only this reference, never the model itself.
+    #[serde(default)]
+    pub nam_model_ref: Option<String>,
 }
 
 fn default_root_note() -> u8 { 69 }
@@ -195,6 +199,7 @@ impl NodeData {
             sample_slot_names: Vec::new(),
             script_sample_names: HashMap::new(),
             nam_model_name: None,
+            nam_model_ref: None,
         }
     }
 }
@@ -240,6 +245,14 @@ pub enum PendingAmpSimLoad {
     FromPath { node_id: NodeId, backend_node_id: u32, path: String, name: String },
     /// Open file dialog to browse for a .nam file
     FromFile { node_id: NodeId, backend_node_id: u32 },
+}
+
+/// Request from an amp node to open the TONE3000 window, handled by the node graph pane
+pub enum PendingTone3000 {
+    /// Browse and pick a model for this node
+    Browse { node_id: NodeId, backend_node_id: u32 },
+    /// The node's TONE3000 model is missing from the local cache: download it again
+    Redownload { node_id: NodeId, backend_node_id: u32, reference: String },
 }
 
 /// Pending sampler load request from bottom_ui(), handled by the node graph pane
@@ -301,6 +314,12 @@ pub struct GraphState {
     pub available_nam_models: Vec<NamModelInfo>,
     /// Search text for the NAM model picker popup
     pub nam_search_text: String,
+    /// Pending request to open the TONE3000 window from an amp node
+    pub pending_tone3000: Option<PendingTone3000>,
+    /// TONE3000 models already downloaded (shown in the amp picker; refreshed when the cache changes)
+    pub tone3000_cached: Vec<crate::t3k::CachedModel>,
+    /// `t3k::cache_generation()` that `tone3000_cached` was built from
+    pub tone3000_cache_gen: u64,
     /// Edit buffers for AutomationInput display names, keyed by frontend NodeId
     pub automation_name_edits: HashMap<NodeId, String>,
     /// Pending automation name changes (node_id, backend_node_id, new_name)
@@ -333,6 +352,9 @@ impl Default for GraphState {
             pending_amp_sim_load: None,
             available_nam_models: Vec::new(),
             nam_search_text: String::new(),
+            pending_tone3000: None,
+            tone3000_cached: Vec::new(),
+            tone3000_cache_gen: 0,
             automation_name_edits: HashMap::new(),
             pending_automation_name_changes: Vec::new(),
             pending_automation_name_queries: Vec::new(),
@@ -1448,9 +1470,50 @@ impl NodeDataTrait for NodeData {
             }
         } else if self.template == NodeTemplate::AmpSim {
             let backend_node_id = user_state.node_backend_ids.get(&node_id).copied().unwrap_or(0);
-            let button_text = self.nam_model_name.as_deref().unwrap_or("Select Model...");
+            // TONE3000 models are tracked by reference; look up whether the file is in the local
+            // store and who to credit.
+            let t3k = self
+                .nam_model_ref
+                .as_deref()
+                .filter(|r| r.starts_with("tone3000:"))
+                .map(|r| (r.to_string(), crate::t3k::model_status(r)));
+            let t3k_missing = matches!(&t3k, Some((_, s)) if !s.present);
+            let model_name = self.nam_model_name.as_deref().unwrap_or("Select Model...");
+            let button_text = if t3k_missing { format!("⚠ {model_name}") } else { model_name.to_string() };
 
-            let button = ui.button(button_text);
+            let button = ui
+                .horizontal(|ui| {
+                    if t3k.is_some() {
+                        if let Some(tex) = crate::t3k::mark_texture(ui.ctx()) {
+                            let h = 14.0;
+                            ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(h * tex.size_vec2().x / tex.size_vec2().y, h)));
+                        }
+                    }
+                    ui.button(button_text)
+                })
+                .inner;
+            if let Some((reference, status)) = &t3k {
+                button.clone().on_hover_ui(|ui| {
+                    if let Some(info) = &status.info {
+                        ui.label(egui::RichText::new(crate::t3k::display_name(info)).strong());
+                        if !info.model_name.is_empty() && info.model_name != info.tone_title {
+                            ui.label(&info.model_name);
+                        }
+                        if !info.creator.is_empty() {
+                            ui.label(format!("by {}", info.creator));
+                        }
+                        if !info.license.is_empty() {
+                            ui.label(&info.license);
+                        }
+                    } else {
+                        ui.label(reference);
+                    }
+                    if !status.present {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Model not downloaded on this computer");
+                    }
+                    ui.label(egui::RichText::new(tone3000::branding::CREDIT_TEXT).small().weak());
+                });
+            }
             if button.clicked() {
                 user_state.nam_search_text.clear();
             }
@@ -1508,7 +1571,40 @@ impl NodeDataTrait for NodeData {
                     }
                 }
 
+                // Models already downloaded from TONE3000: instant and offline.
+                let cached: Vec<(String, String)> = user_state
+                    .tone3000_cached
+                    .iter()
+                    .map(|m| (m.reference.clone(), m.display_name()))
+                    .filter(|(_, name)| search.is_empty() || name.to_lowercase().contains(&search))
+                    .collect();
+                if !cached.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("TONE3000 (downloaded)").small().weak());
+                    let items = cached.iter().map(|(r, name)| (self.nam_model_ref.as_deref() == Some(r.as_str()), name.as_str()));
+                    if let Some(idx) = widgets::scrollable_list(ui, 200.0, items) {
+                        user_state.pending_amp_sim_load = Some(PendingAmpSimLoad::FromPath {
+                            node_id, backend_node_id,
+                            path: cached[idx].0.clone(),
+                            name: cached[idx].1.clone(),
+                        });
+                        close_popup = true;
+                    }
+                }
+
                 ui.separator();
+                if let (true, Some((reference, _))) = (t3k_missing, &t3k) {
+                    if ui.button("Re-download missing model…").clicked() {
+                        user_state.pending_tone3000 = Some(PendingTone3000::Redownload {
+                            node_id, backend_node_id, reference: reference.clone(),
+                        });
+                        close_popup = true;
+                    }
+                }
+                if ui.button("Browse TONE3000…").on_hover_text("Find and download amp captures from tone3000.com").clicked() {
+                    user_state.pending_tone3000 = Some(PendingTone3000::Browse { node_id, backend_node_id });
+                    close_popup = true;
+                }
                 if ui.button("Open...").clicked() {
                     user_state.pending_amp_sim_load = Some(PendingAmpSimLoad::FromFile {
                         node_id, backend_node_id,

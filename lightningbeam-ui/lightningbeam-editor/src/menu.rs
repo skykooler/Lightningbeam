@@ -276,6 +276,9 @@ pub enum MenuAction {
     NewWindow,
     Save,
     SaveAs,
+    /// Save a shareable copy with every downloaded TONE3000 model removed (their terms don't
+    /// allow redistribution). Only offered while the project contains such models.
+    SaveCopyWithoutTone3000,
     OpenFile,
     OpenRecent(usize), // Index into recent files list
     ClearRecentFiles,  // Clear recent files list
@@ -379,6 +382,7 @@ impl MenuItemDef {
     const NEW_WINDOW: Self = Self { label: "New Window", action: MenuAction::NewWindow, shortcut: Some(Shortcut::new(ShortcutKey::N, CTRL, SHIFT, NO_ALT)) };
     const SAVE: Self = Self { label: "Save", action: MenuAction::Save, shortcut: Some(Shortcut::new(ShortcutKey::S, CTRL, NO_SHIFT, NO_ALT)) };
     const SAVE_AS: Self = Self { label: "Save As...", action: MenuAction::SaveAs, shortcut: Some(Shortcut::new(ShortcutKey::S, CTRL, SHIFT, NO_ALT)) };
+    const SAVE_COPY_WITHOUT_TONE3000: Self = Self { label: "Save a Copy Without TONE3000 Models...", action: MenuAction::SaveCopyWithoutTone3000, shortcut: None };
     const OPEN_FILE: Self = Self { label: "Open File...", action: MenuAction::OpenFile, shortcut: Some(Shortcut::new(ShortcutKey::O, CTRL, NO_SHIFT, NO_ALT)) };
     const REVERT: Self = Self { label: "Revert", action: MenuAction::Revert, shortcut: None };
     const IMPORT: Self = Self { label: "Import...", action: MenuAction::Import, shortcut: Some(Shortcut::new(ShortcutKey::I, CTRL, NO_SHIFT, NO_ALT)) };
@@ -475,6 +479,7 @@ impl MenuItemDef {
                     MenuDef::Separator,
                     MenuDef::Item(&Self::SAVE),
                     MenuDef::Item(&Self::SAVE_AS),
+                    MenuDef::Item(&Self::SAVE_COPY_WITHOUT_TONE3000),
                     MenuDef::Separator,
                     MenuDef::Submenu {
                         label: "Open Recent",

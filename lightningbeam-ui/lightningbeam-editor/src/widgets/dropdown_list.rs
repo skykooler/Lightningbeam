@@ -62,7 +62,10 @@ pub fn scrollable_list<'a>(
     // Force the ScrollArea to use the full width set by the parent
     let width = ui.available_width();
 
+    // egui's default ScrollArea id is the same for every area in a ui, so two lists in one popup
+    // (e.g. "Bundled" and "TONE3000") would clash. `next_auto_id` is unique per position.
     egui::ScrollArea::vertical()
+        .id_salt(ui.next_auto_id())
         .max_height(max_height)
         .show(ui, |ui| {
             ui.set_min_width(width);

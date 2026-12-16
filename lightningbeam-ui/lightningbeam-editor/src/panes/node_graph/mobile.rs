@@ -139,6 +139,9 @@ impl NodeGraphPane {
         if let Some(load) = self.user_state.pending_script_sample_load.take() {
             self.handle_pending_script_sample_load(load, shared);
         }
+        // Amp model picks and the TONE3000 window (full-screen layout; UNTESTED on a mobile build).
+        self.handle_pending_amp_sim_load(shared);
+        self.tone3000_tick(ui.ctx(), shared);
         self.user_state.pending_sequencer_changes.clear();
         self.user_state.pending_draw_param_changes.clear();
         self.user_state.pending_root_note_changes.clear();
