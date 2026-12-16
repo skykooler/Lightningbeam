@@ -535,6 +535,99 @@ impl WarpApplyPipeline {
 }
 
 // ---------------------------------------------------------------------------
+// Skeletal-skinning pipeline (phase 2c)
+// ---------------------------------------------------------------------------
+
+/// CPU-side parameters uniform for `skeleton_skin.wgsl` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinParams {
+    dst_w:      u32,
+    dst_h:      u32,
+    bone_count: u32,
+    _pad:       u32,
+}
+
+/// Compute pipeline that blends per-bone backward affines by each pixel's weights into a
+/// displacement buffer (consumed afterwards by `warp_apply` in per-pixel mode).
+struct SkeletonSkinPipeline {
+    pipeline:  wgpu::ComputePipeline,
+    bg_layout: wgpu::BindGroupLayout,
+}
+
+impl SkeletonSkinPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label:  Some("skeleton_skin_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("panes/shaders/skeleton_skin.wgsl").into()),
+        });
+        let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skeleton_skin_bgl"),
+            entries: &[
+                // 0: params uniform
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // 1: per-bone affines (read-only storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // 2: weight texture array (one layer per bone)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type:    wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled:   false,
+                    },
+                    count: None,
+                },
+                // 3: displacement buffer (read-write storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label:                Some("skeleton_skin_pl"),
+            bind_group_layouts:   &[&bg_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label:   Some("skeleton_skin_pipeline"),
+            layout:  Some(&pipeline_layout),
+            module:  &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, bg_layout }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Liquify-brush pipeline
 // ---------------------------------------------------------------------------
 
@@ -1027,6 +1120,8 @@ pub struct GpuBrushEngine {
     liquify_brush_pipeline: Option<LiquifyBrushPipeline>,
     /// Lazily created on first gradient fill use.
     gradient_fill_pipeline: Option<GradientFillPipeline>,
+    /// Lazily created on first skeletal-skinning dispatch (phase 2c).
+    skeleton_skin_pipeline: Option<SkeletonSkinPipeline>,
     /// Lazily created on first unified-tool composite dispatch.
     composite_pipeline: Option<AlphaCompositePipeline>,
 
@@ -1175,6 +1270,7 @@ impl GpuBrushEngine {
             warp_apply_pipeline:    None,
             liquify_brush_pipeline: None,
             gradient_fill_pipeline: None,
+            skeleton_skin_pipeline: None,
             composite_pipeline: None,
             readback_srgb_pipeline: None,
             readback_scratch:   None,
@@ -1861,6 +1957,113 @@ impl GpuBrushEngine {
                 display.swap();
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Skeletal skinning (phase 2c)
+    // -----------------------------------------------------------------------
+
+    /// Fill the displacement buffer `disp_id` (created at `w × h`) with the backward skinning
+    /// field for one raster cel. `weight_maps` holds one `w*h` single-channel map per influencing
+    /// bone; `affines` holds two `[f32; 4]` per bone (linear `[a,b,c,d]` then translation
+    /// `[e,f,0,0]`) — the posed→rest cel-space affine. The result feeds `apply_warp` (per-pixel).
+    pub fn compute_skin_displacement(
+        &mut self,
+        device:      &wgpu::Device,
+        queue:       &wgpu::Queue,
+        disp_id:     &Uuid,
+        weight_maps: &[Vec<u8>],
+        affines:     &[[f32; 4]],
+        w:           u32,
+        h:           u32,
+    ) {
+        use wgpu::util::DeviceExt;
+
+        let bone_count = weight_maps.len() as u32;
+        if bone_count == 0 || w == 0 || h == 0 {
+            return;
+        }
+        if !self.displacement_bufs.contains_key(disp_id) {
+            return;
+        }
+
+        // Weight texture array: one r8unorm layer per bone.
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("skin_weight_array"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: bone_count },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let want = (w as usize) * (h as usize);
+        let zeros = vec![0u8; want];
+        for (i, map) in weight_maps.iter().enumerate() {
+            let data = if map.len() == want { map.as_slice() } else { zeros.as_slice() };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+
+        let aff_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label:    Some("skin_affines"),
+            contents: bytemuck::cast_slice(affines),
+            usage:    wgpu::BufferUsages::STORAGE,
+        });
+        let params = SkinParams { dst_w: w, dst_h: h, bone_count, _pad: 0 };
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label:    Some("skin_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage:    wgpu::BufferUsages::UNIFORM,
+        });
+
+        let pipeline = self
+            .skeleton_skin_pipeline
+            .get_or_insert_with(|| SkeletonSkinPipeline::new(device));
+        let Some(db) = self.displacement_bufs.get(disp_id) else { return };
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label:   Some("skeleton_skin_bg"),
+            layout:  &pipeline.bg_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: aff_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: db.buf.as_entire_binding() },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("skeleton_skin_enc"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("skeleton_skin_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        queue.submit(Some(encoder.finish()));
     }
 
     // -----------------------------------------------------------------------

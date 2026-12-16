@@ -1406,7 +1406,26 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         .filter(|(layer_id, _)| *layer_id == rendered_layer.layer_id)
                         .map(|(_, display_id)| display_id);
 
-                    from_tool.or(from_legacy).or(from_warp)
+                    // 3b. Skeletal skinning (phase 2c): a raster layer inside a posed armature with
+                    // painted weights deforms via GPU skinning → its skinned display canvas.
+                    let from_skin = if from_tool.is_none() && from_legacy.is_none() && from_warp.is_none() {
+                        if let Ok(mut gpu_brush) = shared.gpu_brush.lock() {
+                            skin_display_for_layer(
+                                &self.ctx.document,
+                                self.ctx.playback_time,
+                                &mut gpu_brush,
+                                device,
+                                queue,
+                                rendered_layer.layer_id,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    from_tool.or(from_legacy).or(from_warp).or(from_skin)
                 };
 
                 // 4. Raster layer texture cache: for idle raster layers (no active tool canvas).
@@ -3896,6 +3915,116 @@ fn group_subtree_contains(group: &lightningbeam_core::layer::GroupLayer, layer_i
         layer.id() == id || layer.children().iter().any(|ch| contains(ch, id))
     }
     group.children.iter().any(|ch| contains(ch, layer_id))
+}
+
+// Distinct id regions (xor sentinels) for a raster cel's skinning GPU resources, so they don't
+// collide with the cel's own raster/proxy media rows or painting workspace canvases.
+fn skin_anchor_id(kf_id: uuid::Uuid) -> uuid::Uuid {
+    uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_414E_534B_414E_534B_414E_534B_414E) // "SKAN"
+}
+fn skin_display_id(kf_id: uuid::Uuid) -> uuid::Uuid {
+    uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_4453_534B_4453_534B_4453_534B_4453) // "SKDS"
+}
+fn skin_disp_id(kf_id: uuid::Uuid) -> uuid::Uuid {
+    uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_4450_534B_4450_534B_4450_534B_4450) // "SKDP"
+}
+
+/// If `layer_id` is a raster layer inside a **posed** armature (some bone moved from rest) and its
+/// current cel has painted bone weights, run GPU skinning for the cel and return the display-canvas
+/// id holding the deformed result (for the compositor to blit). `None` when no skinning applies.
+///
+/// Per-pixel backward linear-blend skinning: each influencing bone contributes `invM_b =
+/// celAffine⁻¹ · restWorld_b · posedWorld_b⁻¹ · celAffine` (posed→rest in cel space), blended by
+/// the per-pixel weights (see `skeleton_skin.wgsl`), then `apply_warp` resamples the rest pixels.
+///
+/// Phase 2c first cut: skins the cel's own transform space (assumes the armature group's transform
+/// is identity, matching 2a/2b), and re-uploads the rest pixels each frame it deforms (a perf TODO).
+fn skin_display_for_layer(
+    document: &lightningbeam_core::document::Document,
+    playback_time: f64,
+    gpu_brush: &mut crate::gpu_brush::GpuBrushEngine,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layer_id: uuid::Uuid,
+) -> Option<uuid::Uuid> {
+    use lightningbeam_core::layer::AnyLayer;
+
+    // The cel: needs resident pixels and at least one painted weight map.
+    let (kf_id, w, h, cel_affine, kf_pixels) = match document.get_layer(&layer_id) {
+        Some(AnyLayer::Raster(rl)) => {
+            let kf = rl.keyframe_at(playback_time)?;
+            if kf.raw_pixels.is_empty() || kf.bone_weights.is_empty() {
+                return None;
+            }
+            let aff = kf.transform.to_affine_about_center(document.width / 2.0, document.height / 2.0);
+            (kf.id, kf.width, kf.height, aff, kf.raw_pixels.clone())
+        }
+        _ => return None,
+    };
+    let want = (w as usize) * (h as usize);
+
+    // The governing armature group (ancestor with a skeleton) + its posed/rest bone worlds.
+    let (posed, rest, skel_bones, weights_by_bone) = {
+        let mut result = None;
+        for layer in document.all_layers() {
+            if let AnyLayer::Group(g) = layer {
+                if let Some(skel) = &g.skeleton {
+                    if group_subtree_contains(g, layer_id) {
+                        let posed = skel.compute_world(playback_time, &g.layer.animation_data);
+                        let rest = skel.compute_rest_world();
+                        result = Some((posed, rest, skel.bones.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        let (posed, rest, bones) = result?;
+        // Grab the cel's weight maps again (need the borrow fresh).
+        let weights = match document.get_layer(&layer_id) {
+            Some(AnyLayer::Raster(rl)) => rl.keyframe_at(playback_time).map(|kf| kf.bone_weights.clone())?,
+            _ => return None,
+        };
+        (posed, rest, bones, weights)
+    };
+
+    // Build per-bone inputs for bones that actually influence this cel.
+    let mut weight_maps: Vec<Vec<u8>> = Vec::new();
+    let mut affines: Vec<[f32; 4]> = Vec::new();
+    let mut any_deform = false;
+    for bone in &skel_bones {
+        let map = match weights_by_bone.get(&bone.id) {
+            Some(m) if m.len() == want && m.iter().any(|&x| x != 0) => m,
+            _ => continue,
+        };
+        let (Some(pw), Some(rw)) = (posed.get(&bone.id), rest.get(&bone.id)) else { continue };
+        // Deform check: does the posed world differ from rest?
+        let (pc, rc) = (pw.as_coeffs(), rw.as_coeffs());
+        if (0..6).any(|i| (pc[i] - rc[i]).abs() > 1e-4) {
+            any_deform = true;
+        }
+        let inv_m = cel_affine.inverse() * (*rw) * pw.inverse() * cel_affine;
+        let c = inv_m.as_coeffs();
+        affines.push([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]);
+        affines.push([c[4] as f32, c[5] as f32, 0.0, 0.0]);
+        weight_maps.push(map.clone());
+    }
+    if weight_maps.is_empty() || !any_deform {
+        return None; // nothing painted, or skeleton is at rest → no skinning needed
+    }
+
+    // GPU: anchor (rest pixels) → skinning displacement → warp → display canvas.
+    let (anchor_id, display_id, disp_id) = (skin_anchor_id(kf_id), skin_display_id(kf_id), skin_disp_id(kf_id));
+    gpu_brush.ensure_canvas(device, anchor_id, w, h);
+    if let Some(canvas) = gpu_brush.canvases.get(&anchor_id) {
+        canvas.upload(queue, &kf_pixels); // TODO: only re-upload when the cel's pixels change
+    }
+    gpu_brush.ensure_canvas(device, display_id, w, h);
+    if !gpu_brush.displacement_bufs.contains_key(&disp_id) {
+        gpu_brush.create_displacement_buf(device, disp_id, w, h);
+    }
+    gpu_brush.compute_skin_displacement(device, queue, &disp_id, &weight_maps, &affines, w, h);
+    gpu_brush.apply_warp(device, queue, &anchor_id, &disp_id, &display_id, None, 0, 0);
+    Some(display_id)
 }
 
 /// Colour for a bone at hierarchy `depth` (root = 0, then level 1, 2, …). Cycles for deep chains.

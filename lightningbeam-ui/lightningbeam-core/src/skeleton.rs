@@ -137,6 +137,13 @@ impl Skeleton {
         world
     }
 
+    /// Every bone's **rest** (bind-pose) world affine — the pose the weights were painted against.
+    /// Composes `bone.rest` down the parent chain with no animation. 2c skinning uses each bone's
+    /// `delta = posed_world * rest_world.inverse()` to move painted pixels.
+    pub fn compute_rest_world(&self) -> HashMap<Uuid, Affine> {
+        self.compute_world_with(0.0, &AnimationData::new(), &HashMap::new())
+    }
+
     /// The animated local transform of a bone at `time` (its curves, falling back to rest).
     pub fn local_posed(&self, id: Uuid, time: f64, anim: &AnimationData) -> Transform {
         match self.bone(id) {
