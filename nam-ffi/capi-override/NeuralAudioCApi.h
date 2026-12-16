@@ -12,8 +12,14 @@ extern "C" {
 #define NA_EXTERN extern
 #endif
 
-struct NeuralModel;
+// Lightningbeam override of upstream NeuralAudioCApi.h.
+// Differences from upstream:
+//  - No explicit loader object: a single process-wide loader is used internally.
+//  - CreateModelFromFile takes `const char*` on non-Windows (wchar_t* on Windows).
+//  - Returns NULL on load failure instead of a wrapper around a null model.
+//  - Exposes A2 quality scaling.
 
+struct NeuralModel;
 
 #ifdef _WIN32
 NA_EXTERN NeuralModel* CreateModelFromFile(const wchar_t* modelPath);
@@ -42,6 +48,13 @@ NA_EXTERN float GetRecommendedInputDBAdjustment(NeuralModel* model);
 NA_EXTERN float GetRecommendedOutputDBAdjustment(NeuralModel* model);
 
 NA_EXTERN float GetSampleRate(NeuralModel* model);
+
+// Slimmable (NAM A2) models only. 0.0 = fastest, 1.0 = highest quality.
+NA_EXTERN bool HasQualityScaling(NeuralModel* model);
+
+NA_EXTERN float GetQualityScaleFactor(NeuralModel* model);
+
+NA_EXTERN void SetQualityScaleFactor(NeuralModel* model, float scaleFactor);
 
 NA_EXTERN void Process(NeuralModel* model, float* input, float* output, size_t numSamples);
 

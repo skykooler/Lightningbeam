@@ -34,7 +34,12 @@ fn main() {
     let dst = cfg
         .define("CMAKE_BUILD_TYPE", "Release")
         .define("NEURALAUDIO_SOURCE_DIR", clean_canonicalize(&neural_audio_dir))
-        .define("BUILD_NAMCORE", "OFF")
+        // NAM Core is required for non-standard A2 / slimmable models; the
+        // optimized internal implementations are still preferred when they match.
+        .define("BUILD_NAMCORE", "ON")
+        // RTNeural is optional in current NeuralAudio; NAM Core covers LSTM models too, and
+        // skipping it means no extra static library to find and link.
+        .define("BUILD_RTNEURAL", "OFF")
         .define("BUILD_STATIC_RTNEURAL", "OFF")
         .define("BUILD_UTILS", "OFF")
         .define("WAVENET_FRAMES", "64")
@@ -45,16 +50,14 @@ fn main() {
 
     let build_dir = dst.join("build");
 
-    // The wrapper CMakeLists adds NeuralAudio as a subdirectory, so libraries
-    // are nested under build/NeuralAudio/{NeuralAudioCAPI,NeuralAudio}/
-    // Also search Release/ paths for multi-config generator compatibility (Windows)
+    // The wrapper CMakeLists adds NeuralAudio as a subdirectory, so the library is nested under
+    // build/NeuralAudio/NeuralAudioCAPI/. NeuralAudio's own sources are an OBJECT library whose
+    // objects CMake folds into libNeuralAudioCAPI.a, so that single archive is all we link.
+    // Also search Release/ for multi-config generators (Windows).
     println!("cargo:rustc-link-search=native={}", build_dir.join("NeuralAudio").join("NeuralAudioCAPI").display());
     println!("cargo:rustc-link-search=native={}", build_dir.join("NeuralAudio").join("NeuralAudioCAPI").join("Release").display());
-    println!("cargo:rustc-link-search=native={}", build_dir.join("NeuralAudio").join("NeuralAudio").display());
-    println!("cargo:rustc-link-search=native={}", build_dir.join("NeuralAudio").join("NeuralAudio").join("Release").display());
 
     println!("cargo:rustc-link-lib=static=NeuralAudioCAPI");
-    println!("cargo:rustc-link-lib=static=NeuralAudio");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     match target_os.as_str() {
