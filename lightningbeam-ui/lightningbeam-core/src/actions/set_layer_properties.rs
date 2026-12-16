@@ -40,11 +40,9 @@ enum OldValue {
 
 /// Action that sets a property on one or more layers
 pub struct SetLayerPropertiesAction {
-    /// IDs of layers to modify
-    layer_ids: Vec<Uuid>,
-
-    /// Property to set
-    property: LayerProperty,
+    /// Layers to modify, each with the value to set on it. All targets carry the same
+    /// property kind; only the value may differ per layer.
+    targets: Vec<(Uuid, LayerProperty)>,
 
     /// Old values for rollback (stored after first execution)
     old_values: Vec<Option<OldValue>>,
@@ -59,8 +57,7 @@ impl SetLayerPropertiesAction {
     /// * `property` - Property to set
     pub fn new(layer_id: Uuid, property: LayerProperty) -> Self {
         Self {
-            layer_ids: vec![layer_id],
-            property,
+            targets: vec![(layer_id, property)],
             old_values: vec![None],
         }
     }
@@ -72,10 +69,52 @@ impl SetLayerPropertiesAction {
     /// * `layer_ids` - IDs of layers to modify
     /// * `property` - Property to set on all layers
     pub fn new_batch(layer_ids: Vec<Uuid>, property: LayerProperty) -> Self {
-        let old_values = vec![None; layer_ids.len()];
+        Self::new_per_layer(
+            layer_ids.into_iter().map(|id| (id, property.clone())).collect(),
+        )
+    }
+
+    /// Create a new action to set a property on multiple layers, with a different value for
+    /// each (e.g. several volume sliders moved together by the same offset).
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - Layer IDs paired with the value to set; all the same property kind
+    pub fn new_per_layer(targets: Vec<(Uuid, LayerProperty)>) -> Self {
+        let old_values = vec![None; targets.len()];
         Self {
-            layer_ids,
-            property,
+            targets,
+            old_values,
+        }
+    }
+
+    /// Create an action for a change that a live preview has already written to the document
+    /// (e.g. a slider drag), so the values to roll back to can't be read from the document any
+    /// more and are supplied here instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `changes` - `(layer_id, old, new)`: the value each layer had before the preview started
+    ///   and the value it has now
+    pub fn new_previewed(changes: Vec<(Uuid, LayerProperty, LayerProperty)>) -> Self {
+        let mut targets = Vec::with_capacity(changes.len());
+        let mut old_values = Vec::with_capacity(changes.len());
+        for (layer_id, old, new) in changes {
+            targets.push((layer_id, new));
+            old_values.push(Some(match old {
+                LayerProperty::Volume(v) => OldValue::Volume(v),
+                LayerProperty::InputGain(g) => OldValue::InputGain(g),
+                LayerProperty::Muted(m) => OldValue::Muted(m),
+                LayerProperty::Soloed(s) => OldValue::Soloed(s),
+                LayerProperty::Locked(l) => OldValue::Locked(l),
+                LayerProperty::Opacity(o) => OldValue::Opacity(o),
+                LayerProperty::Visible(v) => OldValue::Visible(v),
+                LayerProperty::CameraEnabled(c) => OldValue::CameraEnabled(c),
+                LayerProperty::Name(n) => OldValue::Name(n),
+            }));
+        }
+        Self {
+            targets,
             old_values,
         }
     }
@@ -83,12 +122,12 @@ impl SetLayerPropertiesAction {
 
 impl Action for SetLayerPropertiesAction {
     fn execute(&mut self, document: &mut Document) -> Result<(), String> {
-        for (i, &layer_id) in self.layer_ids.iter().enumerate() {
+        for (i, (layer_id, property)) in self.targets.iter().enumerate() {
             // Find the layer in the document (searches root + inside movie clips)
-            if let Some(layer) = document.get_layer_mut(&layer_id) {
+            if let Some(layer) = document.get_layer_mut(layer_id) {
                 // Store old value if not already stored
                 if self.old_values[i].is_none() {
-                    self.old_values[i] = Some(match &self.property {
+                    self.old_values[i] = Some(match property {
                         LayerProperty::Volume(_) => OldValue::Volume(layer.volume()),
                         LayerProperty::InputGain(_) => OldValue::InputGain(layer.layer().input_gain),
                         LayerProperty::Muted(_) => OldValue::Muted(layer.muted()),
@@ -109,7 +148,7 @@ impl Action for SetLayerPropertiesAction {
                 }
 
                 // Set new value
-                match &self.property {
+                match property {
                     LayerProperty::Volume(v) => layer.set_volume(*v),
                     LayerProperty::InputGain(g) => layer.layer_mut().input_gain = *g,
                     LayerProperty::Muted(m) => layer.set_muted(*m),
@@ -133,9 +172,9 @@ impl Action for SetLayerPropertiesAction {
     }
 
     fn rollback(&mut self, document: &mut Document) -> Result<(), String> {
-        for (i, &layer_id) in self.layer_ids.iter().enumerate() {
+        for (i, (layer_id, _)) in self.targets.iter().enumerate() {
             // Find the layer in the document (searches root + inside movie clips)
-            if let Some(layer) = document.get_layer_mut(&layer_id) {
+            if let Some(layer) = document.get_layer_mut(layer_id) {
                 // Restore old value if we have one
                 if let Some(old_value) = &self.old_values[i] {
                     match old_value {
@@ -172,9 +211,9 @@ impl Action for SetLayerPropertiesAction {
             None => return Ok(()),
         };
 
-        for &layer_id in &self.layer_ids {
-            if let Some(&track_id) = backend.layer_to_track_map.get(&layer_id) {
-                match &self.property {
+        for (layer_id, property) in &self.targets {
+            if let Some(&track_id) = backend.layer_to_track_map.get(layer_id) {
+                match property {
                     LayerProperty::Volume(v) => controller.set_track_volume(track_id, *v as f32),
                     LayerProperty::InputGain(g) => controller.set_input_gain(*g as f32),
                     LayerProperty::Muted(m) => controller.set_track_mute(track_id, *m),
@@ -196,8 +235,8 @@ impl Action for SetLayerPropertiesAction {
             None => return Ok(()),
         };
 
-        for (i, &layer_id) in self.layer_ids.iter().enumerate() {
-            if let Some(&track_id) = backend.layer_to_track_map.get(&layer_id) {
+        for (i, (layer_id, _)) in self.targets.iter().enumerate() {
+            if let Some(&track_id) = backend.layer_to_track_map.get(layer_id) {
                 if let Some(old_value) = &self.old_values[i] {
                     match old_value {
                         OldValue::Volume(v) => controller.set_track_volume(track_id, *v as f32),
@@ -213,22 +252,23 @@ impl Action for SetLayerPropertiesAction {
     }
 
     fn description(&self) -> String {
-        let property_name = match &self.property {
-            LayerProperty::Volume(_) => "volume",
-            LayerProperty::InputGain(_) => "input gain",
-            LayerProperty::Muted(_) => "mute",
-            LayerProperty::Soloed(_) => "solo",
-            LayerProperty::Name(_) => "name",
-            LayerProperty::Locked(_) => "lock",
-            LayerProperty::Opacity(_) => "opacity",
-            LayerProperty::Visible(_) => "visibility",
-            LayerProperty::CameraEnabled(_) => "camera",
+        let property_name = match self.targets.first().map(|(_, property)| property) {
+            Some(LayerProperty::Volume(_)) => "volume",
+            Some(LayerProperty::InputGain(_)) => "input gain",
+            Some(LayerProperty::Muted(_)) => "mute",
+            Some(LayerProperty::Soloed(_)) => "solo",
+            Some(LayerProperty::Name(_)) => "name",
+            Some(LayerProperty::Locked(_)) => "lock",
+            Some(LayerProperty::Opacity(_)) => "opacity",
+            Some(LayerProperty::Visible(_)) => "visibility",
+            Some(LayerProperty::CameraEnabled(_)) => "camera",
+            None => "property",
         };
 
-        if self.layer_ids.len() == 1 {
+        if self.targets.len() == 1 {
             format!("Set layer {}", property_name)
         } else {
-            format!("Set layer {} on {} layers", property_name, self.layer_ids.len())
+            format!("Set layer {} on {} layers", property_name, self.targets.len())
         }
     }
 }
@@ -439,6 +479,55 @@ mod tests {
         // Verify both restored to 1.0
         assert_eq!(document.root.get_child(&id1).unwrap().opacity(), 1.0);
         assert_eq!(document.root.get_child(&id2).unwrap().opacity(), 1.0);
+    }
+
+    #[test]
+    fn test_per_layer_opacity() {
+        let mut document = Document::new("Test");
+        let layer1 = VectorLayer::new("Layer 1");
+        let layer2 = VectorLayer::new("Layer 2");
+        let id1 = document.root_mut().add_child(AnyLayer::Vector(layer1));
+        let id2 = document.root_mut().add_child(AnyLayer::Vector(layer2));
+        document.get_layer_mut(&id2).unwrap().set_opacity(0.5);
+
+        // Set a different opacity on each layer
+        let mut action = SetLayerPropertiesAction::new_per_layer(vec![
+            (id1, LayerProperty::Opacity(0.75)),
+            (id2, LayerProperty::Opacity(0.25)),
+        ]);
+        action.execute(&mut document).unwrap();
+
+        assert_eq!(document.root.get_child(&id1).unwrap().opacity(), 0.75);
+        assert_eq!(document.root.get_child(&id2).unwrap().opacity(), 0.25);
+        assert_eq!(action.description(), "Set layer opacity on 2 layers");
+
+        // Rollback restores each layer's own value
+        action.rollback(&mut document).unwrap();
+
+        assert_eq!(document.root.get_child(&id1).unwrap().opacity(), 1.0);
+        assert_eq!(document.root.get_child(&id2).unwrap().opacity(), 0.5);
+    }
+
+    #[test]
+    fn test_previewed_rolls_back_to_supplied_values() {
+        let mut document = Document::new("Test");
+        let layer = VectorLayer::new("Test Layer");
+        let layer_id = document.root_mut().add_child(AnyLayer::Vector(layer));
+
+        // A live preview already wrote the new value to the document
+        document.get_layer_mut(&layer_id).unwrap().set_opacity(0.25);
+
+        let mut action = SetLayerPropertiesAction::new_previewed(vec![(
+            layer_id,
+            LayerProperty::Opacity(1.0),
+            LayerProperty::Opacity(0.25),
+        )]);
+        action.execute(&mut document).unwrap();
+        assert_eq!(document.root.get_child(&layer_id).unwrap().opacity(), 0.25);
+
+        // Rollback goes to the pre-preview value, not the value found at execute time
+        action.rollback(&mut document).unwrap();
+        assert_eq!(document.root.get_child(&layer_id).unwrap().opacity(), 1.0);
     }
 
     #[test]

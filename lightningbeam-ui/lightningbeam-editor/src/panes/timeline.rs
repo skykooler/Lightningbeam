@@ -39,6 +39,150 @@ fn draw_slider_icon(
     );
 }
 
+/// Map layer volume (0.0-2.0) to volume slider position (0.0-1.0). Nonlinear: 0-100% volume takes
+/// the first 70% of the slider, 100-200% the remaining 30%.
+fn volume_to_slider(volume: f64) -> f32 {
+    let volume = volume as f32;
+    if volume <= 1.0 {
+        volume * 0.7
+    } else {
+        0.7 + (volume - 1.0) * 0.3
+    }
+}
+
+/// Inverse of [`volume_to_slider`].
+fn slider_to_volume(pos: f32) -> f64 {
+    if pos <= 0.7 {
+        (pos / 0.7) as f64
+    } else {
+        (1.0 + (pos - 0.7) / 0.3) as f64
+    }
+}
+
+/// Which sliders a layer's header shows, as `(has_volume, has_opacity)`. Vector and Video layers
+/// can hold movie clips with audio *and* draw pixels, so they get both.
+fn layer_slider_caps(layer: &AnyLayer) -> (bool, bool) {
+    match layer {
+        AnyLayer::Raster(_) | AnyLayer::Text(_) => (false, true),
+        AnyLayer::Audio(_) => (true, false),
+        _ => (true, true),
+    }
+}
+
+/// One of the sliders in a layer header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderSlider {
+    Opacity,
+    Volume,
+    InputGain,
+}
+
+impl HeaderSlider {
+    /// Slider position (0.0-1.0) showing `value`.
+    fn value_to_pos(self, value: f64) -> f32 {
+        match self {
+            HeaderSlider::Opacity => value as f32,
+            HeaderSlider::Volume => volume_to_slider(value),
+            HeaderSlider::InputGain => (value / 4.0) as f32,
+        }
+    }
+
+    /// Property value at slider position `pos` (0.0-1.0).
+    fn pos_to_value(self, pos: f32) -> f64 {
+        match self {
+            HeaderSlider::Opacity => pos as f64,
+            HeaderSlider::Volume => slider_to_volume(pos),
+            HeaderSlider::InputGain => (pos * 4.0) as f64,
+        }
+    }
+
+    fn property(self, value: f64) -> lightningbeam_core::actions::LayerProperty {
+        use lightningbeam_core::actions::LayerProperty;
+        match self {
+            HeaderSlider::Opacity => LayerProperty::Opacity(value),
+            HeaderSlider::Volume => LayerProperty::Volume(value),
+            HeaderSlider::InputGain => LayerProperty::InputGain(value),
+        }
+    }
+}
+
+/// How a header slider drag treats the other selected layers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GangMode {
+    /// Only the dragged layer changes.
+    Single,
+    /// Shift: every selected layer takes the dragged slider's value.
+    Absolute,
+    /// Ctrl: every selected layer moves by the same slider distance as the dragged one.
+    Relative,
+}
+
+/// Another selected layer that would move with a header slider if it is gang-dragged.
+struct GangCandidate {
+    layer_id: uuid::Uuid,
+    value: f64,
+    /// Volume automation node, when the layer's volume lives in a t=0 automation keyframe.
+    auto_node: Option<u32>,
+}
+
+struct SliderDragMember {
+    layer_id: uuid::Uuid,
+    /// Slider position (0.0-1.0) when the drag started
+    start_pos: f32,
+    /// Property value when the drag started
+    start_value: f64,
+    /// Last previewed property value
+    value: f64,
+    auto_node: Option<u32>,
+}
+
+/// An in-progress layer header slider drag. Values are previewed live and committed as a single
+/// undo action when the drag ends.
+struct HeaderSliderDrag {
+    slider: HeaderSlider,
+    mode: GangMode,
+    /// The layer whose slider is being dragged
+    primary: uuid::Uuid,
+    /// Every layer that moves with the drag; the primary is first
+    members: Vec<SliderDragMember>,
+}
+
+/// Slider position for a gang member, given where the dragged slider started and is now.
+fn gang_position(mode: GangMode, primary_start: f32, primary_now: f32, member_start: f32) -> f32 {
+    match mode {
+        GangMode::Single | GangMode::Absolute => primary_now,
+        GangMode::Relative => (member_start + primary_now - primary_start).clamp(0.0, 1.0),
+    }
+}
+
+/// Draw the other selected layers' knobs on a header slider, smaller than the slider's own knob.
+fn draw_ghost_knobs(
+    ui: &egui::Ui,
+    theme: &crate::theme::Theme,
+    slider_rect: egui::Rect,
+    positions: &[f32],
+) {
+    // Same knob travel as egui::Slider, so a ghost at the slider's value sits on its knob.
+    let handle_radius = slider_rect.height() / 2.5;
+    let x_range = slider_rect.x_range().shrink(handle_radius);
+    let fill = theme.bg_color(
+        &["#timeline", ".slider-ghost-knob"],
+        ui.ctx(),
+        egui::Color32::from_gray(210),
+    );
+    for &pos in positions {
+        ui.painter().circle(
+            egui::pos2(egui::lerp(x_range, pos.clamp(0.0, 1.0)), slider_rect.center().y),
+            handle_radius * 0.6,
+            fill,
+            egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+        );
+    }
+}
+
+/// Appended to a header slider's tooltip when other selected layers can move with it.
+const GANG_SLIDER_HINT: &str = "\nShift-drag: set all selected layers\nCtrl-drag: move all selected layers together";
+
 const RULER_HEIGHT: f32 = 30.0;
 const LAYER_HEIGHT: f32 = 60.0;
 const LAYER_HEADER_WIDTH: f32 = 200.0;
@@ -407,6 +551,15 @@ pub struct TimelinePane {
 
     /// BPM value captured when a drag/focus-in starts (for single-undo-action on commit)
     bpm_drag_start: Option<f64>,
+
+    /// Layer header slider (opacity/volume/gain) drag in progress
+    slider_drag: Option<HeaderSliderDrag>,
+    /// Whether the dragged slider's row was drawn this frame
+    slider_drag_seen: bool,
+    /// Ended slider drags, waiting to be committed as one undo action each
+    finished_slider_drags: Vec<HeaderSliderDrag>,
+    /// Live-preview values from slider drags, written to the document after render
+    pending_slider_preview: Vec<(uuid::Uuid, lightningbeam_core::actions::LayerProperty)>,
 
     /// Whether to show the master track row in the timeline
     pub show_master_track: bool,
@@ -809,6 +962,10 @@ impl TimelinePane {
             pending_recording_start: None,
             renaming_layer: None,
             bpm_drag_start: None,
+            slider_drag: None,
+            slider_drag_seen: false,
+            finished_slider_drags: Vec::new(),
+            pending_slider_preview: Vec::new(),
             show_master_track: false,
         }
     }
@@ -2307,6 +2464,234 @@ impl TimelinePane {
     }
 
     /// Render layer header column (left side with track names and controls)
+    /// What drives a layer's volume slider: `(automation node, current volume, is_automated)`.
+    ///
+    /// With no Volume automation lane the layer's own volume is used. A lane holding only the
+    /// default t=0 keyframe is edited through that keyframe. Once the lane has more keyframes the
+    /// slider is read-only (`is_automated`) and shows the curve value at the playhead.
+    fn volume_control_state(
+        &self,
+        layer: &AnyLayer,
+        document: &lightningbeam_core::document::Document,
+        playback_time: f64,
+    ) -> (Option<u32>, f64, bool) {
+        let lane = self.automation_cache.get(&layer.id())
+            .and_then(|lanes| lanes.iter().find(|l| l.name == "Volume"));
+        match lane {
+            None => (None, layer.volume(), false),
+            Some(lane) if lane.keyframes.len() == 1 && (lane.keyframes[0].time - 0.0).abs() < 0.001 => {
+                (Some(lane.node_id), lane.keyframes[0].value as f64, false)
+            }
+            Some(lane) => {
+                let playback_beats = document.tempo_map().inverse_transform(playback_time);
+                let v = crate::curve_editor::evaluate_curve(&lane.keyframes, playback_beats);
+                (Some(lane.node_id), v as f64, true)
+            }
+        }
+    }
+
+    /// Set a layer's volume through its Volume automation lane's t=0 keyframe.
+    fn push_automation_volume(&mut self, layer_id: uuid::Uuid, node_id: u32, new_volume: f32) {
+        // Ensure range is 0–2 so the curve editor shows the correct y-axis
+        let needs_range_update = self.automation_cache.get(&layer_id)
+            .and_then(|lanes| lanes.iter().find(|l| l.node_id == node_id))
+            .map(|l| (l.value_min - 0.0).abs() > 0.01 || (l.value_max - 2.0).abs() > 0.01)
+            .unwrap_or(true);
+        if needs_range_update {
+            self.pending_automation_actions.push(AutomationLaneAction::SetRange {
+                layer_id, node_id, min: 0.0, max: 2.0,
+            });
+        }
+        self.pending_automation_actions.push(AutomationLaneAction::AddKeyframe {
+            layer_id,
+            node_id,
+            time: 0.0,
+            value: new_volume,
+        });
+        // Optimistic cache update so slider feels immediate
+        if let Some(lanes) = self.automation_cache.get_mut(&layer_id) {
+            if let Some(lane) = lanes.iter_mut().find(|l| l.node_id == node_id) {
+                lane.value_min = 0.0;
+                lane.value_max = 2.0;
+                if let Some(kf) = lane.keyframes.iter_mut().find(|k| k.time < 0.001) {
+                    kf.value = new_volume;
+                }
+            }
+        }
+    }
+
+    /// Drive a layer header slider: track the drag, preview its value live, and queue a single
+    /// undo action when it ends.
+    ///
+    /// `current` is the layer's value before this frame's change (and its volume automation
+    /// node, if any); `new_pos` is the slider position after it. `candidates` are the other
+    /// selected layers, which join the drag when it starts with Shift or Ctrl held.
+    fn header_slider_interaction(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        slider: HeaderSlider,
+        layer_id: uuid::Uuid,
+        current: (f64, Option<u32>),
+        new_pos: f32,
+        candidates: &[GangCandidate],
+    ) {
+        // Block layer selection/drag while interacting with the slider
+        let pointer_down_on = response.is_pointer_button_down_on();
+        if response.dragged() || response.has_focus() || response.changed() || pointer_down_on {
+            self.layer_control_clicked = true;
+        }
+
+        let is_ours = |d: &HeaderSliderDrag| d.slider == slider && d.primary == layer_id;
+
+        // `changed()` is a fallback in case neither start event fired before the first change.
+        let starting = response.drag_started() || response.gained_focus() || response.changed();
+        // A pointer drag always starts fresh, so the modifiers held now decide its mode even if
+        // the slider already had keyboard focus.
+        if starting && (response.drag_started() || !self.slider_drag.as_ref().is_some_and(is_ours)) {
+            // Commit whatever was in progress (e.g. focus moved straight here, or keyboard edits)
+            self.finished_slider_drags.extend(self.slider_drag.take());
+
+            // Modifiers only gang a pointer drag; Shift+Tab focusing the slider shouldn't.
+            let modifiers = ui.input(|i| i.modifiers);
+            let mode = if candidates.is_empty() || !(response.drag_started() || pointer_down_on) {
+                GangMode::Single
+            } else if modifiers.shift {
+                GangMode::Absolute
+            } else if modifiers.ctrl || modifiers.command {
+                GangMode::Relative
+            } else {
+                GangMode::Single
+            };
+
+            let (value, auto_node) = current;
+            let mut members = vec![SliderDragMember {
+                layer_id,
+                start_pos: slider.value_to_pos(value),
+                start_value: value,
+                value,
+                auto_node,
+            }];
+            if mode != GangMode::Single {
+                members.extend(candidates.iter().map(|c| SliderDragMember {
+                    layer_id: c.layer_id,
+                    start_pos: slider.value_to_pos(c.value),
+                    start_value: c.value,
+                    value: c.value,
+                    auto_node: c.auto_node,
+                }));
+            }
+            self.slider_drag = Some(HeaderSliderDrag { slider, mode, primary: layer_id, members });
+        }
+
+        if self.slider_drag.as_ref().is_some_and(is_ours) {
+            self.slider_drag_seen = true;
+        }
+
+        if response.changed() {
+            let mut automation_updates = Vec::new();
+            if let Some(drag) = self.slider_drag.as_mut().filter(|d| is_ours(d)) {
+                let primary_start = drag.members[0].start_pos;
+                for member in &mut drag.members {
+                    let pos = gang_position(drag.mode, primary_start, new_pos, member.start_pos);
+                    member.value = slider.pos_to_value(pos);
+                    match member.auto_node {
+                        // Automated volume isn't a layer property; it goes to the t=0 keyframe.
+                        Some(node_id) => {
+                            automation_updates.push((member.layer_id, node_id, member.value as f32));
+                        }
+                        None => {
+                            self.pending_slider_preview
+                                .push((member.layer_id, slider.property(member.value)));
+                        }
+                    }
+                }
+            }
+            for (member_id, node_id, volume) in automation_updates {
+                self.push_automation_volume(member_id, node_id, volume);
+            }
+        }
+
+        if (response.drag_stopped() || response.lost_focus())
+            && self.slider_drag.as_ref().is_some_and(is_ours)
+        {
+            self.finished_slider_drags.extend(self.slider_drag.take());
+        }
+    }
+
+    /// Draw the other selected layers' knobs on a header slider: while it is being gang-dragged,
+    /// or as a preview when it is hovered with Shift or Ctrl held.
+    fn draw_slider_gang(
+        &self,
+        ui: &egui::Ui,
+        theme: &crate::theme::Theme,
+        response: &egui::Response,
+        slider: HeaderSlider,
+        layer_id: uuid::Uuid,
+        candidates: &[GangCandidate],
+    ) {
+        let positions: Vec<f32> = match &self.slider_drag {
+            Some(drag) if drag.slider == slider && drag.primary == layer_id => {
+                drag.members[1..].iter().map(|m| slider.value_to_pos(m.value)).collect()
+            }
+            _ => {
+                let modifiers = ui.input(|i| i.modifiers);
+                let gang_key = modifiers.shift || modifiers.ctrl || modifiers.command;
+                if !(gang_key && response.hovered()) {
+                    return;
+                }
+                candidates.iter().map(|c| slider.value_to_pos(c.value)).collect()
+            }
+        };
+        draw_ghost_knobs(ui, theme, response.rect, &positions);
+    }
+
+    /// Write this frame's slider previews to the document (and audio engine), and turn finished
+    /// slider drags into one undo action each.
+    fn apply_header_slider_edits(&mut self, shared: &mut SharedPaneState) {
+        use lightningbeam_core::actions::{LayerProperty, SetLayerPropertiesAction};
+
+        if !self.pending_slider_preview.is_empty() {
+            let document = shared.action_executor.document_mut();
+            for (layer_id, property) in &self.pending_slider_preview {
+                if let Some(layer) = document.get_layer_mut(layer_id) {
+                    match property {
+                        LayerProperty::Opacity(o) => layer.set_opacity(*o),
+                        LayerProperty::Volume(v) => layer.set_volume(*v),
+                        LayerProperty::InputGain(g) => layer.layer_mut().input_gain = *g,
+                        _ => {}
+                    }
+                }
+            }
+            // Keep the audio engine in step so the change is audible while dragging
+            if let Some(controller_arc) = shared.audio_controller {
+                let mut controller = controller_arc.lock().unwrap();
+                for (layer_id, property) in &self.pending_slider_preview {
+                    if let Some(&track_id) = shared.layer_to_track_map.get(layer_id) {
+                        match property {
+                            LayerProperty::Volume(v) => controller.set_track_volume(track_id, *v as f32),
+                            LayerProperty::InputGain(g) => controller.set_input_gain(*g as f32),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            self.pending_slider_preview.clear();
+        }
+
+        for drag in self.finished_slider_drags.drain(..) {
+            // The document already holds the new values from the live preview, so the action is
+            // told the drag-start values to undo to. Automated volume is not a layer property.
+            let changes: Vec<_> = drag.members.iter()
+                .filter(|m| m.auto_node.is_none() && (m.value - m.start_value).abs() > 1e-6)
+                .map(|m| (m.layer_id, drag.slider.property(m.start_value), drag.slider.property(m.value)))
+                .collect();
+            if !changes.is_empty() {
+                shared.pending_actions.push(Box::new(SetLayerPropertiesAction::new_previewed(changes)));
+            }
+        }
+    }
+
     fn render_layer_headers(
         &mut self,
         ui: &mut egui::Ui,
@@ -2347,6 +2732,8 @@ impl TimelinePane {
 
         // Build virtual row list (accounts for group expansion)
         let all_rows = build_timeline_rows(context_layers);
+
+        self.slider_drag_seen = false;
 
         // When dragging layers, filter them out and compute gap-adjusted positions
         let drag_layer_ids: Vec<uuid::Uuid> = self.layer_drag.as_ref()
@@ -2658,13 +3045,21 @@ impl TimelinePane {
                 egui::vec2(slider_width, slider_height),
             );
 
-            // Which controls apply to this layer. Vector and Video layers can hold movie clips
-            // with audio *and* draw pixels, so they get both.
-            let (has_volume, has_opacity) = match layer_for_controls {
-                lightningbeam_core::layer::AnyLayer::Raster(_)
-                | lightningbeam_core::layer::AnyLayer::Text(_) => (false, true),
-                lightningbeam_core::layer::AnyLayer::Audio(_) => (true, false),
-                _ => (true, true),
+            // Which controls apply to this layer.
+            let (has_volume, has_opacity) = layer_slider_caps(layer_for_controls);
+
+            // The other selected layers, when this one is part of a multi-selection. Their
+            // sliders can be moved together with this layer's (Shift/Ctrl-drag).
+            let gang_layers: Vec<&AnyLayer> = match focus {
+                lightningbeam_core::selection::FocusSelection::Layers(ids)
+                    if ids.len() >= 2 && ids.contains(&layer_id) =>
+                {
+                    ids.iter()
+                        .filter(|id| **id != layer_id)
+                        .filter_map(|id| document.get_layer(id))
+                        .collect()
+                }
+                _ => Vec::new(),
             };
             let is_video_layer =
                 matches!(layer_for_controls, lightningbeam_core::layer::AnyLayer::Video(_));
@@ -2689,27 +3084,9 @@ impl TimelinePane {
             let visibility_button_rect = has_opacity.then(&mut next_button_rect);
 
             // Get layer ID and current property values from the layer we already have
-            // Check if there's a Volume automation lane; use it to drive the slider
-            let volume_auto_info = self.automation_cache.get(&layer_id)
-                .and_then(|lanes| lanes.iter().find(|l| l.name == "Volume"))
-                .map(|l| (l.node_id, l.keyframes.clone()));
-
-            // Classify the volume automation state
-            let (volume_auto_node_id, volume_auto_value, volume_is_automated) =
-                match &volume_auto_info {
-                    None => (None, None, false),
-                    Some((nid, kfs)) if kfs.len() == 1 && (kfs[0].time - 0.0).abs() < 0.001 => {
-                        (Some(*nid), Some(kfs[0].value as f64), false)
-                    }
-                    Some((nid, kfs)) => {
-                        // Multiple keyframes — slider is read-only; show the curve value at playback pos
-                        let playback_beats = document.tempo_map().inverse_transform(playback_time);
-                        let v = crate::curve_editor::evaluate_curve(kfs, playback_beats);
-                        (Some(*nid), Some(v as f64), true)
-                    }
-                };
-
-            let current_volume = volume_auto_value.unwrap_or_else(|| layer_for_controls.volume());
+            // If there's a Volume automation lane, it drives the slider
+            let (volume_auto_node_id, current_volume, volume_is_automated) =
+                self.volume_control_state(layer_for_controls, document, playback_time);
             let is_muted = layer_for_controls.muted();
             let is_soloed = layer_for_controls.soloed();
             let is_locked = layer_for_controls.locked();
@@ -2847,8 +3224,16 @@ impl TimelinePane {
             // Opacity slider.
             if has_opacity {
                 draw_slider_icon(ui, theme, opacity_slider_rect, icons::BLEND);
-                let current_opacity = layer_for_controls.opacity() as f32;
-                let mut new_opacity = current_opacity;
+                let current_opacity = layer_for_controls.opacity();
+                let mut new_opacity = current_opacity as f32;
+                let candidates: Vec<GangCandidate> = gang_layers.iter()
+                    .filter(|l| layer_slider_caps(l).1)
+                    .map(|l| GangCandidate { layer_id: l.id(), value: l.opacity(), auto_node: None })
+                    .collect();
+                let mut hover_text = format!("Opacity: {:.0}%", current_opacity * 100.0);
+                if !candidates.is_empty() {
+                    hover_text.push_str(GANG_SLIDER_HINT);
+                }
                 let opacity_response = ui.scope_builder(
                     egui::UiBuilder::new().max_rect(opacity_slider_rect),
                     |ui| {
@@ -2856,103 +3241,66 @@ impl TimelinePane {
                         ui.add(egui::Slider::new(&mut new_opacity, 0.0..=1.0).show_value(false))
                     },
                 ).inner
-                    .on_hover_text(format!("Opacity: {:.0}%", current_opacity * 100.0));
+                    .on_hover_text(hover_text);
 
-                // Block layer drag while interacting with the slider
-                if opacity_response.dragged() || opacity_response.has_focus() {
-                    self.layer_control_clicked = true;
-                }
-                if opacity_response.changed() {
-                    self.layer_control_clicked = true;
-                    pending_actions.push(Box::new(
-                        lightningbeam_core::actions::SetLayerPropertiesAction::new(
-                            layer_id,
-                            lightningbeam_core::actions::LayerProperty::Opacity(new_opacity as f64),
-                        )
-                    ));
-                }
+                self.header_slider_interaction(
+                    ui,
+                    &opacity_response,
+                    HeaderSlider::Opacity,
+                    layer_id,
+                    (current_opacity, None),
+                    new_opacity,
+                    &candidates,
+                );
+                self.draw_slider_gang(ui, theme, &opacity_response, HeaderSlider::Opacity, layer_id, &candidates);
             }
 
             // Volume slider (nonlinear: 0-70% slider = 0-100% volume, 70-100% slider = 100-200% volume)
             // Disabled when the user has edited the Volume automation curve beyond the default single keyframe
             if has_volume {
             draw_slider_icon(ui, theme, volume_slider_rect, icons::VOLUME_2);
-            let mut volume_response = ui.scope_builder(egui::UiBuilder::new().max_rect(volume_slider_rect), |ui| {
-                ui.spacing_mut().slider_width = slider_width;
-                // Map volume (0.0-2.0) to slider position (0.0-1.0)
-                let slider_value = if current_volume <= 1.0 {
-                    // 0.0-1.0 volume maps to 0.0-0.7 slider (70%)
-                    current_volume * 0.7
-                } else {
-                    // 1.0-2.0 volume maps to 0.7-1.0 slider (30%)
-                    0.7 + (current_volume - 1.0) * 0.3
-                };
-
-                let mut temp_slider_value = slider_value as f32;
-                let slider = egui::Slider::new(&mut temp_slider_value, 0.0..=1.0)
-                    .show_value(false);
-
-                let response = ui.add_enabled(!volume_is_automated, slider);
-                (response, temp_slider_value)
-            }).inner;
-
-            volume_response.0 = volume_response.0.on_hover_text(if volume_is_automated {
+            // Layers whose volume slider is read-only (automated) stay out of the gang.
+            let candidates: Vec<GangCandidate> = if volume_is_automated {
+                Vec::new()
+            } else {
+                gang_layers.iter()
+                    .filter(|l| layer_slider_caps(l).0)
+                    .filter_map(|l| {
+                        let (auto_node, value, is_automated) =
+                            self.volume_control_state(l, document, playback_time);
+                        (!is_automated).then(|| GangCandidate { layer_id: l.id(), value, auto_node })
+                    })
+                    .collect()
+            };
+            let mut hover_text = if volume_is_automated {
                 format!("Volume: {:.0}% (automated)", current_volume * 100.0)
             } else {
                 format!("Volume: {:.0}%", current_volume * 100.0)
-            });
-
-            // Block layer drag while interacting with the slider
-            if volume_response.0.dragged() || volume_response.0.has_focus() {
-                self.layer_control_clicked = true;
+            };
+            if !candidates.is_empty() {
+                hover_text.push_str(GANG_SLIDER_HINT);
             }
-            if volume_response.0.changed() && !volume_is_automated {
-                self.layer_control_clicked = true;
-                // Map slider position (0.0-1.0) back to volume (0.0-2.0)
-                let new_volume = if volume_response.1 <= 0.7 {
-                    // 0.0-0.7 slider maps to 0.0-1.0 volume
-                    volume_response.1 / 0.7
-                } else {
-                    // 0.7-1.0 slider maps to 1.0-2.0 volume
-                    1.0 + (volume_response.1 - 0.7) / 0.3
-                };
 
-                if let Some(node_id) = volume_auto_node_id {
-                    // Route through automation: update the t=0 keyframe
-                    // Ensure range is 0–2 so the curve editor shows the correct y-axis
-                    let needs_range_update = self.automation_cache.get(&layer_id)
-                        .and_then(|lanes| lanes.iter().find(|l| l.node_id == node_id))
-                        .map(|l| (l.value_min - 0.0).abs() > 0.01 || (l.value_max - 2.0).abs() > 0.01)
-                        .unwrap_or(true);
-                    if needs_range_update {
-                        self.pending_automation_actions.push(AutomationLaneAction::SetRange {
-                            layer_id, node_id, min: 0.0, max: 2.0,
-                        });
-                    }
-                    self.pending_automation_actions.push(AutomationLaneAction::AddKeyframe {
-                        layer_id,
-                        node_id,
-                        time: 0.0,
-                        value: new_volume,
-                    });
-                    // Optimistic cache update so slider feels immediate
-                    if let Some(lanes) = self.automation_cache.get_mut(&layer_id) {
-                        if let Some(lane) = lanes.iter_mut().find(|l| l.node_id == node_id) {
-                            lane.value_min = 0.0;
-                            lane.value_max = 2.0;
-                            if let Some(kf) = lane.keyframes.iter_mut().find(|k| k.time < 0.001) {
-                                kf.value = new_volume;
-                            }
-                        }
-                    }
-                } else {
-                    pending_actions.push(Box::new(
-                        lightningbeam_core::actions::SetLayerPropertiesAction::new(
-                            layer_id,
-                            lightningbeam_core::actions::LayerProperty::Volume(new_volume as f64),
-                        )
-                    ));
-                }
+            let mut new_slider_pos = volume_to_slider(current_volume);
+            let volume_response = ui.scope_builder(egui::UiBuilder::new().max_rect(volume_slider_rect), |ui| {
+                ui.spacing_mut().slider_width = slider_width;
+                let slider = egui::Slider::new(&mut new_slider_pos, 0.0..=1.0)
+                    .show_value(false);
+                ui.add_enabled(!volume_is_automated, slider)
+            }).inner
+                .on_hover_text(hover_text);
+
+            if !volume_is_automated {
+                self.header_slider_interaction(
+                    ui,
+                    &volume_response,
+                    HeaderSlider::Volume,
+                    layer_id,
+                    (current_volume, volume_auto_node_id),
+                    new_slider_pos,
+                    &candidates,
+                );
+                self.draw_slider_gang(ui, theme, &volume_response, HeaderSlider::Volume, layer_id, &candidates);
             }
 
             // Input gain slider for sampled audio layers. Audio layers have no opacity, so this
@@ -2970,20 +3318,15 @@ impl TimelinePane {
                         ui.add(slider)
                     }).inner;
 
-                    // Block layer drag while interacting with the slider
-                    if gain_response.dragged() || gain_response.has_focus() {
-                        self.layer_control_clicked = true;
-                    }
-                    if gain_response.changed() {
-                        self.layer_control_clicked = true;
-                        let new_gain = (slider_val * 4.0) as f64;
-                        pending_actions.push(Box::new(
-                            lightningbeam_core::actions::SetLayerPropertiesAction::new(
-                                layer_id,
-                                lightningbeam_core::actions::LayerProperty::InputGain(new_gain),
-                            )
-                        ));
-                    }
+                    self.header_slider_interaction(
+                        ui,
+                        &gain_response,
+                        HeaderSlider::InputGain,
+                        layer_id,
+                        (current_gain, None),
+                        slider_val,
+                        &[],
+                    );
 
                     // Label
                     let label_rect = egui::Rect::from_min_size(
@@ -3148,6 +3491,12 @@ impl TimelinePane {
                     }
                 }
             }
+        }
+
+        // A slider drag whose row wasn't drawn (scrolled out of view, layer gone) can't see its
+        // own end event, so end it here.
+        if !self.slider_drag_seen {
+            self.finished_slider_drags.extend(self.slider_drag.take());
         }
 
         // Draw floating dragged layer headers at mouse position with drop shadow
@@ -7352,6 +7701,8 @@ impl PaneRenderer for TimelinePane {
                 }
             }
         }
+
+        self.apply_header_slider_edits(shared);
     }
 
     fn name(&self) -> &str {
