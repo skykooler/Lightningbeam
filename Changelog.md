@@ -1,3 +1,23 @@
+# 1.0.11-alpha:
+Changes:
+- Layers can be animated: use the Transform tool to move, rotate and scale any layer (raster, vector or group), and Add Motion Tween to keyframe it and tween between keyframes
+- Raster layers keep a separate transform on each keyframe, so moving a layer at one keyframe no longer moves the others. A motion tween slides, rotates and scales the drawing smoothly between keyframes (the Transform tool locks inside a tween so you edit at the keyframes)
+- New Keyframe on a raster layer now copies the previous keyframe's drawing (and position) instead of inserting a blank one; New Blank Keyframe inserts a blank one
+- The Transform tool shows an open hand, a closed hand while dragging, and resize and rotate cursors
+- Raster layers inside groups now get the same GPU rendering as top-level ones, including layer opacity
+- Amp simulation now supports Neural Amp Modeler A2 models (better sounding and more efficient than A1); slimmable A2 models get a new Quality control to trade quality for CPU
+- Browse and load amp captures from TONE3000 inside the editor: sign in with your own TONE3000 account, browse Trending / Latest / Favorites / Downloaded, and download the model you pick straight into an amp node (desktop; the mobile layout is untested)
+- Amp models are now saved inside your project, so a project keeps working even if the original file moves or TONE3000 changes or disappears; the creator and license travel with the model
+- Presets can include the amp models you loaded yourself (new checkbox in Save Preset). Models downloaded from TONE3000 are never included in presets, instrument bundles or exports, because TONE3000's terms don't allow redistributing them
+- Amp models you load from a file are no longer lost when the file is moved or deleted
+- File ▸ "Save a Copy Without TONE3000 Models…" (shown only while the project contains TONE3000 models) writes a copy that is safe to share: the models are removed but kept as references, so whoever opens it is offered a download. Your open project is not changed
+
+Bugfixes:
+- A vector layer at 50% opacity rendered at 25% (and 12.5% in software rendering): its opacity was applied more than once
+- Saving or autosaving a project that contained animation keyframes could fail with a "key must be a string" error; existing projects still open
+- Ctrl+O and the other file shortcuts (Ctrl+N, Ctrl+Q, Settings) did nothing on the start screen
+- Long amp model names overflowed the model list; they are now cut off with an ellipsis and the full name shows on hover
+
 # 1.0.10-alpha:
 Changes:
 - Cycle recording: highlight a range on the timeline ruler (the cycle strip, shown when looping is armed) and the transport loops it. Recording round the loop turns each pass into a separate take you can choose between afterwards, and recording again over the same region adds more takes rather than stacking a second clip on top. Starting playback from outside the region jumps to its start
@@ -21,14 +41,6 @@ Bugfixes:
 - The toolbar could not be scrolled when the pane was too short to show every tool
 
 # 1.0.9-alpha:
-Changes:
-- Amp simulation now supports Neural Amp Modeler A2 models (better sounding and more efficient than A1); slimmable A2 models get a new Quality control to trade quality for CPU
-- Browse and load amp captures from TONE3000 inside the editor: sign in with your own TONE3000 account, browse Trending / Latest / Favorites / Downloaded, and download the model you pick straight into an amp node (desktop; the mobile layout is untested)
-- Amp models are now saved inside your project, so a project keeps working even if the original file moves or TONE3000 changes or disappears; the creator and license travel with the model
-- Presets can include the amp models you loaded yourself (new checkbox in Save Preset). Models downloaded from TONE3000 are never included in presets, instrument bundles or exports, because TONE3000's terms don't allow redistributing them
-- Amp models you load from a file are no longer lost when the file is moved or deleted
-- File ▸ "Save a Copy Without TONE3000 Models…" (shown only while the project contains TONE3000 models) writes a copy that is safe to share: the models are removed but kept as references, so whoever opens it is offered a download. Your open project is not changed
-
 Bugfixes:
 - Fix audio recording placement: a second recording landed at the wrong spot (and clicking/dragging clips was similarly off) at any tempo other than 60 BPM — recordings now start exactly at the playhead at any tempo
 - While recording a second audio clip, the live bar showed as a zero-length clip until you stopped; it now grows as you record
