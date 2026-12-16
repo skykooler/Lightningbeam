@@ -9,6 +9,17 @@ pub use dropdown_list::{list_item, scrollable_list};
 
 use eframe::egui;
 
+/// Ellipsize a string to fit within a maximum character count (moved here from the asset library
+/// so other panes can share it). Counts characters, not bytes, so non-ASCII text is never split.
+pub fn ellipsize(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", truncated)
+    }
+}
+
 /// True if the pointer (hovering, or where the current press began) is over a window, popup or
 /// other layer drawn above `ui`'s layer.
 ///
@@ -30,6 +41,18 @@ pub fn pointer_over_other_layer(ui: &egui::Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipsize_counts_characters_and_marks_the_cut() {
+        assert_eq!(ellipsize("short", 28), "short");
+        assert_eq!(ellipsize("exactly ten", 11), "exactly ten");
+        let long = "Marshall Silver Jubilee 2555 1987 - Drive";
+        let cut = ellipsize(long, 28);
+        assert_eq!(cut.chars().count(), 28);
+        assert!(cut.ends_with("...") && long.starts_with(&cut[..cut.len() - 3]));
+        // Multi-byte characters are never split.
+        assert_eq!(ellipsize("ÄÖÜÄÖÜÄÖÜ", 6), "ÄÖÜ...");
+    }
 
     const SCREEN: egui::Vec2 = egui::vec2(800.0, 600.0);
 

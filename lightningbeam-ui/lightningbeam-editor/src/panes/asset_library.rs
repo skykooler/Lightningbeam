@@ -540,16 +540,7 @@ fn generate_effect_thumbnail() -> Vec<u8> {
     rgba
 }
 
-/// Ellipsize a string to fit within a maximum character count
-#[allow(dead_code)]
-fn ellipsize(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{}...", truncated)
-    }
-}
+use crate::widgets::ellipsize;
 
 /// Asset category for filtering
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

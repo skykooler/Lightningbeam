@@ -1514,6 +1514,10 @@ impl NodeGraphPane {
         self.node_id_map.clear();
         self.backend_to_frontend_map.clear();
 
+        // Loading a project can restore TONE3000 models into the model store behind our back, so
+        // make the lookups below (and the picker's downloaded list) re-read it.
+        crate::t3k::refresh_model_store_view();
+
         // Create nodes in frontend
         self.pending_script_resolutions.clear();
         self.user_state.pending_automation_name_queries.clear();
@@ -1546,6 +1550,19 @@ impl NodeGraphPane {
             if node.node_type == "AutomationInput" {
                 if let Some(fid) = frontend_id {
                     self.user_state.pending_automation_name_queries.push((fid, node.id));
+                }
+            }
+
+            // For AmpSim nodes: only the model's path survives in the backend, so restore the
+            // label (and the TONE3000 reference behind the mark and tooltip) from it. Without this
+            // a reopened node editor shows "Select Model..." for every amp.
+            if node.node_type == "AmpSim" {
+                if let (Some(fid), Some(path)) = (frontend_id, node.nam_model_path.as_deref()) {
+                    let (name, reference) = crate::t3k::model_display(path);
+                    if let Some(n) = self.state.graph.nodes.get_mut(fid) {
+                        n.user_data.nam_model_name = Some(name);
+                        n.user_data.nam_model_ref = reference;
+                    }
                 }
             }
         }

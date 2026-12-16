@@ -1479,7 +1479,10 @@ impl NodeDataTrait for NodeData {
                 .map(|r| (r.to_string(), crate::t3k::model_status(r)));
             let t3k_missing = matches!(&t3k, Some((_, s)) if !s.present);
             let model_name = self.nam_model_name.as_deref().unwrap_or("Select Model...");
-            let button_text = if t3k_missing { format!("⚠ {model_name}") } else { model_name.to_string() };
+            let full_label = if t3k_missing { format!("⚠ {model_name}") } else { model_name.to_string() };
+            // Long amp names would make the node enormous; cut them off and show the rest on hover.
+            let button_text = widgets::ellipsize(&full_label, 28);
+            let shortened = button_text != full_label;
 
             let button = ui
                 .horizontal(|ui| {
@@ -1513,6 +1516,9 @@ impl NodeDataTrait for NodeData {
                     }
                     ui.label(egui::RichText::new(tone3000::branding::CREDIT_TEXT).small().weak());
                 });
+            }
+            if shortened && t3k.is_none() {
+                button.clone().on_hover_text(&full_label);
             }
             if button.clicked() {
                 user_state.nam_search_text.clear();

@@ -124,6 +124,36 @@ impl CachedModel {
     }
 }
 
+/// Make UI lookups of the model store (`model_status`, `list_cached`) re-read it. Call after
+/// something outside the UI changed the store, e.g. the backend restoring models from a project.
+pub fn refresh_model_store_view() {
+    bump_generation();
+}
+
+/// Label and TONE3000 reference for an amp node's saved model path (`bundled:<name>`,
+/// `tone3000:<tone>/<model>` or a file path). The node editor uses this to restore a node's
+/// display when it is rebuilt from backend state (e.g. reopening the editor), since only the path
+/// survives in the backend.
+pub fn model_display(path: &str) -> (String, Option<String>) {
+    if let Some(name) = path.strip_prefix("bundled:") {
+        return (name.to_string(), None);
+    }
+    if let Some((tone, _)) = nam_cache::parse_ref(path) {
+        let name = model_status(path)
+            .info
+            .as_ref()
+            .map(display_name)
+            .unwrap_or_else(|| format!("TONE3000 #{tone}"));
+        return (name, Some(path.to_string()));
+    }
+    let name = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string());
+    (name, None)
+}
+
 /// Name shown for a model: the tone title (the model name only if there is no title).
 pub fn display_name(info: &CachedModelInfo) -> String {
     if info.tone_title.is_empty() { info.model_name.clone() } else { info.tone_title.clone() }
@@ -212,6 +242,40 @@ pub fn delete_downloads() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_display_restores_a_label_for_every_kind_of_saved_path() {
+        // Bundled and file models: the name, no TONE3000 reference.
+        assert_eq!(model_display("bundled:BossSD1"), ("BossSD1".to_string(), None));
+        assert_eq!(model_display("/home/me/amps/My Amp.nam"), ("My Amp".to_string(), None));
+        assert_eq!(model_display("relative.nam"), ("relative".to_string(), None));
+
+        // TONE3000: the reference is kept (it is what drives the mark and tooltip)...
+        let reference = nam_cache::make_ref("424242", "7");
+        let (name, kept) = model_display(&reference);
+        assert_eq!(kept.as_deref(), Some(reference.as_str()));
+        // ...and with nothing known about it yet the label is still meaningful.
+        assert_eq!(name, "TONE3000 #424242");
+
+        // With attribution in the store, the tone's title is used.
+        let dir = nam_cache::cache_dir().join("424242");
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = CachedModelInfo {
+            tone_id: 424242,
+            model_id: 7,
+            tone_title: "Marshall Silver Jubilee 2555 1987 - Drive".into(),
+            model_name: "standard".into(),
+            creator: "someone".into(),
+            license: "CC BY".into(),
+            tone_url: None,
+            architecture_version: Some("2".into()),
+        };
+        std::fs::write(nam_cache::info_path("424242", "7"), serde_json::to_string(&info).unwrap()).unwrap();
+        refresh_model_store_view(); // the memoized lookup above predates the file
+        assert_eq!(model_display(&reference).0, "Marshall Silver Jubilee 2555 1987 - Drive");
+        let _ = std::fs::remove_dir_all(dir);
+        refresh_model_store_view();
+    }
 
     #[test]
     fn display_name_prefers_tone_title() {
