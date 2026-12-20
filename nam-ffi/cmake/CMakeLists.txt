@@ -13,4 +13,9 @@ macro(add_library name)
     endif()
 endmacro()
 
+# NeuralAudio calls source_group() with a stray directory argument, which CMake 4.5+ rejects as a
+# hard error. It only organizes files in IDE projects, so make it a no-op for this build.
+macro(source_group)
+endmacro()
+
 add_subdirectory(${NEURALAUDIO_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/NeuralAudio)
