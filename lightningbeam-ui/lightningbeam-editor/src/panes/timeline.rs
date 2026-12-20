@@ -39,12 +39,73 @@ fn draw_slider_icon(
     );
 }
 
+/// Spacing to aim for between labelled ruler ticks
+const RULER_TARGET_PX: f64 = 75.0;
+
+/// Seconds between labelled ruler ticks, and how many minor divisions to split that into.
+fn ruler_interval(pixels_per_second: f32) -> (f64, u32) {
+    const INTERVALS: [(f64, u32); 17] = [
+        (0.1, 5), (0.2, 4), (0.5, 5), (1.0, 5), (2.0, 4), (5.0, 5), (10.0, 5), (20.0, 4), (30.0, 3),
+        (60.0, 4), (120.0, 4), (300.0, 5), (600.0, 5), (1200.0, 4), (1800.0, 3),
+        (3600.0, 4), (7200.0, 4),
+    ];
+    let target = RULER_TARGET_PX / pixels_per_second as f64;
+    INTERVALS
+        .into_iter()
+        .min_by(|a, b| (a.0 - target).abs().total_cmp(&(b.0 - target).abs()))
+        .unwrap_or((1.0, 5))
+}
+
+/// Label for a ruler tick, in the unit that suits the tick spacing: seconds, minutes or hours.
+fn ruler_label(time: f64, interval: f64) -> String {
+    if interval < 60.0 {
+        return format!("{:.1}s", time);
+    }
+    let minutes = (time / 60.0).round() as i64;
+    match (minutes / 60, minutes % 60) {
+        (h, 0) if h > 0 || interval >= 3600.0 => format!("{h}h"),
+        (0, m) => format!("{m}m"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// Frames between labelled ruler ticks: 1, 2, 5, 10, 20, 50, ...
+fn ruler_interval_frames(pixels_per_second: f32, framerate: f64) -> i64 {
+    let target = (RULER_TARGET_PX * framerate / pixels_per_second as f64).round() as i64;
+    (0..7)
+        .flat_map(|power| [1, 2, 5].map(|n| n * 10i64.pow(power)))
+        .min_by_key(|interval| (interval - target).abs())
+        .unwrap_or(1)
+}
+
+/// The labelled frame at or before `start_frame`, so that the minor ticks between the edge of the
+/// view and the first visible label get drawn too. Frames are numbered from 1 on screen, and labels
+/// fall on multiples of `interval` (5, 10, 15...).
+fn first_ruler_frame(start_frame: i64, interval: i64) -> i64 {
+    (start_frame + 1) / interval * interval - 1
+}
+
+/// How densely to draw the measures ruler: `(beats between ticks, measures between labels)`.
+/// Drops to whole measures, then every 4th, 16th..., so that zooming far out neither fills the
+/// ruler solid nor draws hundreds of thousands of lines.
+fn measure_ruler_steps(px_per_beat: f32, beats_per_measure: u32) -> (usize, u32) {
+    let beats_per_measure = beats_per_measure.max(1);
+    let measure_px = (px_per_beat * beats_per_measure as f32).max(1e-4);
+    let measures_at_least = |min_px: f32| {
+        let mut n = 1u32;
+        while measure_px * (n as f32) < min_px { n *= 4; }
+        n
+    };
+    let beats = if px_per_beat >= 4.0 { 1 } else { measures_at_least(8.0) * beats_per_measure };
+    (beats as usize, measures_at_least(60.0))
+}
+
 const RULER_HEIGHT: f32 = 30.0;
 const LAYER_HEIGHT: f32 = 60.0;
 const LAYER_HEADER_WIDTH: f32 = 200.0;
 /// On mobile the header collapses to a minimal color swatch with a 1:2 width:height aspect.
 const MOBILE_LAYER_HEADER_WIDTH: f32 = LAYER_HEIGHT * 0.5;
-const MIN_PIXELS_PER_SECOND: f32 = 1.0;  // Allow zooming out to see 10+ minutes
+const MIN_PIXELS_PER_SECOND: f32 = 0.02; // About 14 hours in 1000 px
 const MAX_PIXELS_PER_SECOND: f32 = 500.0;
 const EDGE_DETECTION_PIXELS: f32 = 8.0; // Distance from edge to detect trim handles
 /// Height of the cycle lane carved off the *bottom* of the ruler. Dragging here edits the cycle
@@ -1966,34 +2027,6 @@ impl TimelinePane {
         (start + self.snapped_move_offset(tempo_map, time_sig, framerate)).max(Beats::ZERO)
     }
 
-    /// Calculate appropriate interval for time ruler based on zoom level
-    fn calculate_ruler_interval(&self) -> f64 {
-        // Target: 50-100px between major ticks
-        let target_px = 75.0;
-        let target_seconds = target_px / self.pixels_per_second;
-
-        // Standard intervals: 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100...
-        let intervals = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
-
-        // Find the interval closest to our target
-        intervals.iter()
-            .min_by_key(|&&interval| ((interval - target_seconds as f64).abs() * 1000.0) as i32)
-            .copied()
-            .unwrap_or(1.0)
-    }
-
-    /// Calculate appropriate interval for frames ruler based on zoom level
-    fn calculate_ruler_interval_frames(&self, framerate: f64) -> i64 {
-        let target_px = 75.0;
-        let px_per_frame = self.pixels_per_second / framerate as f32;
-        let target_frames = (target_px / px_per_frame).round() as i64;
-        let intervals = [1i64, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
-        intervals.iter()
-            .min_by_key(|&&i| (i - target_frames).abs())
-            .copied()
-            .unwrap_or(1)
-    }
-
     /// Render the time ruler at the top
     fn render_ruler(&self, ui: &mut egui::Ui, rect: egui::Rect, theme: &crate::theme::Theme,
                     tempo_map: &daw_backend::TempoMap, time_sig: &lightningbeam_core::document::TimeSignature, framerate: f64,
@@ -2016,7 +2049,7 @@ impl TimelinePane {
 
         match self.time_display_format {
             TimelineMode::Seconds => {
-                let interval = self.calculate_ruler_interval();
+                let (interval, divisions) = ruler_interval(self.pixels_per_second);
                 let start_time = (self.viewport_start_time / interval).floor() * interval;
                 let end_time = self.x_to_time(rect.width());
 
@@ -2031,11 +2064,11 @@ impl TimelinePane {
                         );
                         painter.text(
                             rect.min + egui::vec2(x + 2.0, 5.0), egui::Align2::LEFT_TOP,
-                            format!("{:.1}s", time), egui::FontId::proportional(12.0), text_color,
+                            ruler_label(time, interval), egui::FontId::proportional(12.0), text_color,
                         );
                     }
-                    let minor_interval = interval / 5.0;
-                    for i in 1..5 {
+                    let minor_interval = interval / divisions as f64;
+                    for i in 1..divisions {
                         let minor_x = self.time_to_x(time + minor_interval * i as f64);
                         if minor_x >= 0.0 && minor_x <= rect.width() {
                             painter.line_segment(
@@ -2060,11 +2093,10 @@ impl TimelinePane {
                 let ref_beat = start_beat.max(0) as f64;
                 let px_per_beat = (self.time_to_x(tempo_map.transform(ref_beat + 1.0))
                     - self.time_to_x(tempo_map.transform(ref_beat))).abs();
-                let measure_px = px_per_beat * bpm_count as f32;
-                let label_every = if measure_px > 60.0 { 1u32 } else if measure_px > 20.0 { 4 } else { 16 };
+                let (beat_step, label_every) = measure_ruler_steps(px_per_beat, bpm_count);
+                let start_beat = start_beat.max(0) / beat_step as i64 * beat_step as i64;
 
-                for beat_idx in start_beat..=end_beat {
-                    if beat_idx < 0 { continue; }
+                for beat_idx in (start_beat..=end_beat).step_by(beat_step) {
                     let x = self.time_to_x(tempo_map.transform(beat_idx as f64));
                     if x < 0.0 || x > rect.width() { continue; }
 
@@ -2104,11 +2136,10 @@ impl TimelinePane {
                 }
             }
             TimelineMode::Frames => {
-                let interval = self.calculate_ruler_interval_frames(framerate);
+                let interval = ruler_interval_frames(self.pixels_per_second, framerate);
                 let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                 let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
-                // Align so labels fall on display multiples of interval (5, 10, 15...)
-                let start_frame = ((start_frame + interval) / interval) * interval - 1;
+                let start_frame = first_ruler_frame(start_frame, interval);
 
                 let mut frame = start_frame;
                 while frame <= end_frame {
@@ -3356,7 +3387,7 @@ impl TimelinePane {
             // Grid lines matching ruler
             match self.time_display_format {
                 TimelineMode::Seconds => {
-                    let interval = self.calculate_ruler_interval();
+                    let (interval, _) = ruler_interval(self.pixels_per_second);
                     let start_time = (self.viewport_start_time / interval).floor() * interval;
                     let end_time = self.x_to_time(rect.width());
                     let mut time = start_time;
@@ -3378,8 +3409,13 @@ impl TimelinePane {
                     let viewport_end_secs = self.viewport_start_time + (rect.width() / self.pixels_per_second) as f64;
                     let start_beat = tm.inverse_transform(self.viewport_start_time.max(0.0)).floor() as i64;
                     let end_beat = tm.inverse_transform(viewport_end_secs).ceil() as i64 + 1;
-                    for beat_idx in start_beat..=end_beat {
-                        if beat_idx < 0 { continue; }
+                    // Same density as the ruler
+                    let ref_beat = start_beat.max(0) as f64;
+                    let px_per_beat = (self.time_to_x(tm.transform(ref_beat + 1.0))
+                        - self.time_to_x(tm.transform(ref_beat))).abs();
+                    let (beat_step, _) = measure_ruler_steps(px_per_beat, bpm_count);
+                    let start_beat = start_beat.max(0) / beat_step as i64 * beat_step as i64;
+                    for beat_idx in (start_beat..=end_beat).step_by(beat_step) {
                         let x = self.time_to_x(tm.transform(beat_idx as f64));
                         if x < 0.0 || x > rect.width() { continue; }
                         let is_measure_boundary = (beat_idx as u32) % bpm_count == 0;
@@ -3421,7 +3457,7 @@ impl TimelinePane {
                     }
 
                     // Grid lines at ruler interval
-                    let interval = self.calculate_ruler_interval_frames(framerate);
+                    let interval = ruler_interval_frames(self.pixels_per_second, framerate);
                     let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                     let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
                     // Align so grid lines fall on display multiples of interval (5, 10, 15...)
@@ -6029,7 +6065,11 @@ impl PaneRenderer for TimelinePane {
             ui.separator();
 
             // Zoom display
-            ui.colored_label(text_color, format!("Zoom: {:.0}px/s", self.pixels_per_second));
+            ui.colored_label(text_color, if self.pixels_per_second < 10.0 {
+                format!("Zoom: {:.2}px/s", self.pixels_per_second)
+            } else {
+                format!("Zoom: {:.0}px/s", self.pixels_per_second)
+            });
 
             ui.separator();
 
@@ -7321,5 +7361,63 @@ impl PaneRenderer for TimelinePane {
 
     fn name(&self) -> &str {
         "Timeline"
+    }
+}
+
+#[cfg(test)]
+mod ruler_tests {
+    use super::*;
+
+    /// Every zoom level the timeline allows, in small steps
+    fn zoom_levels() -> impl Iterator<Item = f32> {
+        std::iter::successors(Some(MIN_PIXELS_PER_SECOND), |z| Some(z * 1.05))
+            .take_while(|&z| z <= MAX_PIXELS_PER_SECOND)
+    }
+
+    #[test]
+    fn labels_use_seconds_then_minutes_then_hours() {
+        assert_eq!(ruler_label(50.0, 10.0), "50.0s");
+        assert_eq!(ruler_label(0.0, 60.0), "0m");
+        assert_eq!(ruler_label(300.0, 60.0), "5m");
+        assert_eq!(ruler_label(3600.0, 300.0), "1h");
+        assert_eq!(ruler_label(3900.0, 300.0), "1h 5m");
+        assert_eq!(ruler_label(0.0, 3600.0), "0h");
+        assert_eq!(ruler_label(7200.0, 3600.0), "2h");
+        // The old ruler's 50 s and 100 s steps, and the new furthest zoom
+        assert_eq!(ruler_interval(1.5).0, 60.0);
+        assert_eq!(ruler_interval(0.75).0, 120.0);
+        assert_eq!(ruler_interval(MIN_PIXELS_PER_SECOND).0, 3600.0);
+    }
+
+    #[test]
+    fn frames_ruler_starts_at_or_before_the_view() {
+        for interval in [1, 2, 5, 10, 50] {
+            for start in 0..200 {
+                let first = first_ruler_frame(start, interval);
+                assert!(first <= start && start < first + interval, "{first} for {start} by {interval}");
+                assert_eq!((first + 1) % interval, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_stay_readable_at_every_zoom() {
+        for zoom in zoom_levels() {
+            let spacing = ruler_interval(zoom).0 * zoom as f64;
+            assert!((40.0..=120.0).contains(&spacing), "seconds: {spacing} px at {zoom}");
+
+            let spacing = ruler_interval_frames(zoom, 60.0) as f64 * zoom as f64 / 60.0;
+            assert!(spacing >= 40.0 && (spacing <= 120.0 || zoom > 60.0), "frames: {spacing} px at {zoom}");
+
+            // 120 BPM in 4/4 and 7/8
+            for beats in [4, 7] {
+                let px_per_beat = zoom * 0.5;
+                let (step, label_every) = measure_ruler_steps(px_per_beat, beats);
+                assert!(step as f32 * px_per_beat >= 4.0, "measures: {step} beats at {zoom}");
+                assert!(label_every as f32 * beats as f32 * px_per_beat >= 60.0);
+                // Labels are only drawn on ticks
+                assert_eq!((label_every * beats) as usize % step, 0);
+            }
+        }
     }
 }
