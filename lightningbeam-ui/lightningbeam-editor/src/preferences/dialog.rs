@@ -60,6 +60,7 @@ struct PreferencesState {
     restore_layout_from_file: bool,
     debug: bool,
     waveform_stereo: bool,
+    skin_quality: u8,
     theme_mode: ThemeMode,
     large_media_default: LargeMediaMode,
     tablet_button_lower: TabletButtonAction,
@@ -80,6 +81,7 @@ impl From<(&AppConfig, &Theme)> for PreferencesState {
             restore_layout_from_file: config.restore_layout_from_file,
             debug: config.debug,
             waveform_stereo: config.waveform_stereo,
+            skin_quality: config.skin_quality,
             theme_mode: theme.mode(),
             large_media_default: config.large_media_default,
             tablet_button_lower: config.tablet_button_lower,
@@ -102,6 +104,7 @@ impl Default for PreferencesState {
             restore_layout_from_file: true,
             debug: false,
             waveform_stereo: false,
+            skin_quality: lightningbeam_core::skinning::DEFAULT_QUALITY,
             theme_mode: ThemeMode::System,
             large_media_default: LargeMediaMode::default(),
             tablet_button_lower: TabletButtonAction::Pan,
@@ -225,7 +228,7 @@ impl PreferencesDialog {
 
         // Error message
         if let Some(error) = &self.error_message {
-            ui.colored_label(egui::Color32::from_rgb(255, 100, 100), error);
+            ui.colored_label(crate::theme::color(ui.ctx(), "error-text"), error);
             ui.add_space(8.0);
         }
 
@@ -320,7 +323,7 @@ impl PreferencesDialog {
         let conflicts = self.detect_conflicts();
         if !conflicts.is_empty() {
             ui.horizontal(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(255, 180, 50),
+                ui.colored_label(crate::theme::color(ui.ctx(), "warning-text"),
                     format!("{} conflict(s) detected", conflicts.len()));
             });
             ui.add_space(4.0);
@@ -395,9 +398,9 @@ impl PreferencesDialog {
             };
 
             let button_color = if is_rebinding {
-                egui::Color32::from_rgb(100, 150, 255)
+                crate::theme::color(ui.ctx(), "info-text")
             } else if has_conflict {
-                egui::Color32::from_rgb(255, 180, 50)
+                crate::theme::color(ui.ctx(), "warning-text")
             } else {
                 ui.visuals().widgets.inactive.text_color()
             };
@@ -680,6 +683,21 @@ impl PreferencesDialog {
                     "Show waveforms as stacked stereo",
                 );
                 ui.horizontal(|ui| {
+                    use lightningbeam_core::skinning::{quality_label, QUALITY_LEVELS};
+                    ui.label("Bone deformation detail:");
+                    ui.add(
+                        egui::Slider::new(&mut self.working_prefs.skin_quality, 1..=QUALITY_LEVELS)
+                            .custom_formatter(|v, _| quality_label(v as u8).to_string())
+                            .custom_parser(|s| {
+                                (1..=QUALITY_LEVELS).find(|l| quality_label(*l).eq_ignore_ascii_case(s.trim())).map(f64::from)
+                            }),
+                    )
+                    .on_hover_text(
+                        "How closely art follows bone weights where they change quickly. \
+                         Lower is faster on slower machines; higher gives smoother bends.",
+                    );
+                });
+                ui.horizontal(|ui| {
                     let threshold_gb = lightningbeam_core::beam_archive::LARGE_MEDIA_THRESHOLD
                         as f64
                         / (1024.0 * 1024.0 * 1024.0);
@@ -725,6 +743,7 @@ impl PreferencesDialog {
         temp_config.restore_layout_from_file = self.working_prefs.restore_layout_from_file;
         temp_config.debug = self.working_prefs.debug;
         temp_config.waveform_stereo = self.working_prefs.waveform_stereo;
+        temp_config.skin_quality = self.working_prefs.skin_quality;
         temp_config.theme_mode = self.working_prefs.theme_mode.to_string_lower();
         temp_config.tablet_button_lower = self.working_prefs.tablet_button_lower;
         temp_config.tablet_button_upper = self.working_prefs.tablet_button_upper;
@@ -762,6 +781,7 @@ impl PreferencesDialog {
         config.restore_layout_from_file = self.working_prefs.restore_layout_from_file;
         config.debug = self.working_prefs.debug;
         config.waveform_stereo = self.working_prefs.waveform_stereo;
+        config.skin_quality = self.working_prefs.skin_quality;
         config.theme_mode = self.working_prefs.theme_mode.to_string_lower();
         config.large_media_default = self.working_prefs.large_media_default;
         config.tablet_button_lower = self.working_prefs.tablet_button_lower;
@@ -770,6 +790,7 @@ impl PreferencesDialog {
 
         // Apply theme immediately
         theme.set_mode(self.working_prefs.theme_mode);
+        crate::gpu_brush::set_skin_quality(self.working_prefs.skin_quality);
         crate::tablet::set_button_actions(
             self.working_prefs.tablet_button_lower,
             self.working_prefs.tablet_button_upper,

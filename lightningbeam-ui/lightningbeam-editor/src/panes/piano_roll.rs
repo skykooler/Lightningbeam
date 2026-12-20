@@ -13,7 +13,7 @@ use uuid::Uuid;
 use lightningbeam_core::clip::AudioClipType;
 use lightningbeam_core::layer::{AnyLayer, AudioLayerType};
 
-use super::{NodePath, PaneRenderer, SharedPaneState};
+use super::{ClipboardOp, NodePath, PaneRenderer, SharedPaneState};
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -23,7 +23,7 @@ const MIN_NOTE: u8 = 21;  // A0
 const MAX_NOTE: u8 = 108; // C8
 const DEFAULT_PPS: f32 = 100.0; // pixels per second
 const NOTE_RESIZE_ZONE: f32 = 8.0; // pixels from right edge to trigger resize
-const MIN_NOTE_DURATION: f64 = 0.05; // 50ms minimum note length
+const MIN_NOTE_DURATION: f64 = 0.05; // beats
 const DEFAULT_VELOCITY: u8 = 100;
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -117,9 +117,12 @@ struct ResolvedNote {
 // ── PianoRollPane ────────────────────────────────────────────────────────────
 
 pub struct PianoRollPane {
-    // Time axis
+    // Time axis. It runs in seconds, like the playhead; notes and clips are in beats, so go
+    // through `beat_to_x`/`x_to_beat` for those.
     pixels_per_second: f32,
     viewport_start_time: f64,
+    /// The document's tempo map, refreshed every frame
+    tempo_map: daw_backend::TempoMap,
 
     // Vertical axis
     note_height: f32,
@@ -129,7 +132,7 @@ pub struct PianoRollPane {
     // Interaction
     drag_mode: Option<DragMode>,
     drag_start_screen: Option<egui::Pos2>,
-    drag_start_time: f64,
+    drag_start_beat: f64,
     drag_start_note: u8,
     creating_note: Option<TempNote>,
     selection_rect: Option<(egui::Pos2, egui::Pos2)>,
@@ -150,6 +153,8 @@ pub struct PianoRollPane {
     // Auto-scroll
     auto_scroll_enabled: bool,
     user_scrolled_since_play: bool,
+    /// An Alt+drag that started on empty grid (on a note, Alt+drag bends its pitch)
+    alt_panning: bool,
 
     // Resolved note cache — tracks when to invalidate
     cached_clip_id: Option<u32>,
@@ -191,12 +196,13 @@ impl PianoRollPane {
         Self {
             pixels_per_second: DEFAULT_PPS,
             viewport_start_time: 0.0,
+            tempo_map: daw_backend::TempoMap::constant(120.0),
             note_height: DEFAULT_NOTE_HEIGHT,
             scroll_y: 0.0,
             initial_scroll_set: false,
             drag_mode: None,
             drag_start_screen: None,
-            drag_start_time: 0.0,
+            drag_start_beat: 0.0,
             drag_start_note: 60,
             creating_note: None,
             selection_rect: None,
@@ -211,6 +217,7 @@ impl PianoRollPane {
             preview_start_time: 0.0,
             auto_scroll_enabled: true,
             user_scrolled_since_play: false,
+            alt_panning: false,
             cached_clip_id: None,
             spectrogram_gamma: 0.8,
             header_vel: 100.0,
@@ -239,12 +246,71 @@ impl PianoRollPane {
         self.viewport_start_time + ((x - grid_rect.min.x) / self.pixels_per_second) as f64
     }
 
+    fn beat_to_x(&self, beat: f64, grid_rect: Rect) -> f32 {
+        self.time_to_x(self.tempo_map.transform(beat), grid_rect)
+    }
+
+    fn x_to_beat(&self, x: f32, grid_rect: Rect) -> f64 {
+        self.tempo_map.inverse_transform(self.x_to_time(x, grid_rect))
+    }
+
+    /// Where a note is drawn, given its position on the timeline in beats
+    fn note_rect(&self, start: f64, duration: f64, note: u8, grid_rect: Rect) -> Rect {
+        let x = self.beat_to_x(start, grid_rect);
+        let w = (self.beat_to_x(start + duration, grid_rect) - x).max(2.0);
+        Rect::from_min_size(pos2(x, self.note_to_y(note, grid_rect)), vec2(w, self.note_height - 2.0))
+    }
+
     fn apply_zoom_at_point(&mut self, zoom_delta: f32, mouse_x: f32, grid_rect: Rect) {
         let time_at_mouse = self.x_to_time(mouse_x, grid_rect);
         self.pixels_per_second = (self.pixels_per_second * (1.0 + zoom_delta)).clamp(20.0, 2000.0);
         let new_mouse_x = self.time_to_x(time_at_mouse, grid_rect);
         let time_delta = (new_mouse_x - mouse_x) / self.pixels_per_second;
         self.viewport_start_time = (self.viewport_start_time + time_delta as f64).max(0.0);
+    }
+
+    fn show_scrollbars(
+        &mut self,
+        ui: &egui::Ui,
+        scrollbars: &crate::widgets::CanvasScrollbars,
+        path: &NodePath,
+        view: Rect,
+        content_end: f64,
+    ) {
+        use crate::widgets::ScrollAxis;
+        // Leave half a view past the last clip
+        let visible_time = (view.width() / self.pixels_per_second) as f64;
+        let (new_time, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((path, "piano_roll")),
+            view,
+            ScrollAxis {
+                content: (0.0, content_end + visible_time / 2.0),
+                start: self.viewport_start_time,
+                visible: visible_time,
+            },
+            ScrollAxis {
+                content: (0.0, ((MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height) as f64),
+                start: self.scroll_y as f64,
+                visible: view.height() as f64,
+            },
+        );
+        if let Some(time) = new_time {
+            self.viewport_start_time = time;
+            self.user_scrolled_since_play = true;
+        }
+        if let Some(y) = new_y {
+            self.scroll_y = y as f32;
+        }
+    }
+
+    /// Move the view with the pointer during a pan drag
+    fn pan_by(&mut self, delta: egui::Vec2, view_height: f32) {
+        self.viewport_start_time =
+            (self.viewport_start_time - (delta.x / self.pixels_per_second) as f64).max(0.0);
+        let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_height;
+        self.scroll_y = (self.scroll_y - delta.y).clamp(0.0, max_scroll.max(0.0));
+        self.user_scrolled_since_play = true;
     }
 
     fn note_to_y(&self, note: u8, rect: Rect) -> f32 {
@@ -307,31 +373,32 @@ impl PianoRollPane {
 
     // ── Ruler interval calculation ───────────────────────────────────────
 
-    fn ruler_interval(&self, tempo_map: &daw_backend::TempoMap, time_sig: &lightningbeam_core::document::TimeSignature) -> f64 {
-        let min_pixel_gap = 80.0;
-        let min_seconds = (min_pixel_gap / self.pixels_per_second) as f64;
+    /// The beats in view to draw grid lines at
+    fn grid_beats(&self, grid_rect: Rect, time_sig: &lightningbeam_core::document::TimeSignature) -> Vec<f64> {
+        const MIN_PIXEL_GAP: f64 = 80.0;
+        let first = self.x_to_beat(grid_rect.min.x, grid_rect);
+        let last = self.x_to_beat(grid_rect.max.x, grid_rect);
+        let pixels_per_beat =
+            lightningbeam_core::beat_time::beat_duration(first, &self.tempo_map) * self.pixels_per_second as f64;
+        let measure = time_sig.numerator as f64;
+        let interval = [0.25, 0.5, 1.0, 2.0, measure, measure * 2.0]
+            .into_iter()
+            .find(|interval| interval * pixels_per_beat >= MIN_PIXEL_GAP)
+            .unwrap_or(measure * 4.0);
 
-        // Use beat-aligned intervals
-        let beat_dur = lightningbeam_core::beat_time::beat_duration(0.0, tempo_map);
-        let measure_dur = lightningbeam_core::beat_time::measure_duration(0.0, tempo_map, time_sig);
-        let beat_intervals = [
-            beat_dur / 4.0, beat_dur / 2.0, beat_dur, beat_dur * 2.0,
-            measure_dur, measure_dur * 2.0, measure_dur * 4.0,
-        ];
-        for &interval in &beat_intervals {
-            if interval >= min_seconds {
-                return interval;
-            }
-        }
-        measure_dur * 4.0
+        ((first / interval).floor() as i64..=(last / interval).ceil() as i64)
+            .map(|i| i as f64 * interval)
+            .filter(|&beat| grid_rect.x_range().contains(self.beat_to_x(beat, grid_rect)))
+            .collect()
     }
 
     // ── MIDI mode rendering ──────────────────────────────────────────────
 
 } // end impl PianoRollPane (snap helpers follow as free functions)
 
-fn snap_to_value(t: f64, snap: SnapValue, tempo_map: &daw_backend::TempoMap) -> f64 {
-    let beat = lightningbeam_core::beat_time::beat_duration(0.0, tempo_map);
+/// Snap a position in beats
+fn snap_to_value(t: f64, snap: SnapValue) -> f64 {
+    let beat = 1.0;
     match snap {
         SnapValue::None                => t,
         SnapValue::Whole               => round_to_grid(t, beat * 4.0),
@@ -351,6 +418,20 @@ fn snap_to_value(t: f64, snap: SnapValue, tempo_map: &daw_backend::TempoMap) -> 
     }
 }
 
+/// How far into a clip to paste, in beats: at the playhead, or at the start if it's elsewhere,
+/// since notes outside the clip would be neither seen nor heard
+fn paste_offset(playhead: f64, clip_start: f64, clip_duration: f64) -> f64 {
+    let offset = playhead - clip_start;
+    if (0.0..clip_duration).contains(&offset) { offset } else { 0.0 }
+}
+
+fn indices_of_notes(resolved: &[ResolvedNote], notes: &[(f64, u8)]) -> HashSet<usize> {
+    resolved.iter().enumerate()
+        .filter(|(_, n)| notes.iter().any(|&(start, note)| n.note == note && (n.start_time - start).abs() < 1e-9))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn round_to_grid(t: f64, interval: f64) -> f64 {
     (t / interval).round() * interval
 }
@@ -362,7 +443,7 @@ fn snap_swing(t: f64, cell: f64, ratio: f64) -> f64 {
     *cands.iter().min_by(|&&a, &&b| (a - t).abs().partial_cmp(&(b - t).abs()).unwrap()).unwrap()
 }
 
-fn detect_snap(notes: &[&ResolvedNote], tempo_map: &daw_backend::TempoMap) -> SnapValue {
+fn detect_snap(notes: &[&ResolvedNote]) -> SnapValue {
     const EPS: f64 = 0.002;
     if notes.is_empty() { return SnapValue::None; }
     let order = [
@@ -374,7 +455,7 @@ fn detect_snap(notes: &[&ResolvedNote], tempo_map: &daw_backend::TempoMap) -> Sn
         SnapValue::SixteenthTriplet, SnapValue::ThirtySecondTriplet,
     ];
     for &sv in &order {
-        if notes.iter().all(|n| (snap_to_value(n.start_time, sv, tempo_map) - n.start_time).abs() < EPS) {
+        if notes.iter().all(|n| (snap_to_value(n.start_time, sv) - n.start_time).abs() < EPS) {
             return sv;
         }
     }
@@ -387,6 +468,7 @@ impl PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
         // Landscape mobile: a Keys/Notes toggle bar switches this pane between the full keyboard and
@@ -404,6 +486,7 @@ impl PianoRollPane {
                 return;
             }
         }
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
 
         let keyboard_rect = Rect::from_min_size(rect.min, vec2(KEYBOARD_WIDTH, rect.height()));
         let grid_rect = Rect::from_min_max(
@@ -440,7 +523,7 @@ impl PianoRollPane {
 
         // Collect clip data using the engine snapshot (source of truth), which reflects
         // recorded clips immediately. Falls back to document if snapshot is empty/absent.
-        let mut clip_data: Vec<(u32, f64, f64, f64, Uuid)> = Vec::new(); // (midi_clip_id, timeline_start, trim_start, duration, instance_id)
+        let mut clip_data: Vec<(u32, f64, f64, f64, Uuid)> = Vec::new(); // (midi_clip_id, timeline_start, trim_start, duration, instance_id), in beats
 
         let snapshot_clips: Option<Vec<daw_backend::audio::midi::MidiClipInstance>> =
             shared.clip_snapshot.as_ref().and_then(|arc| {
@@ -469,8 +552,7 @@ impl PianoRollPane {
                         // whichever take it's actually playing.
                         if let Some(midi_clip_id) = instance.resolved_midi_clip_id(clip) {
                             let duration = instance.effective_duration(clip.content_duration(), document.tempo_map());
-                            // A MIDI clip's content time IS beats, which is what the piano roll's
-                            // x-axis uses.
+                            // A MIDI clip's content time is beats.
                             clip_data.push((midi_clip_id, instance.timeline_start.beats_to_f64(), instance.trim_start.raw(), duration.beats_to_f64(), instance.id));
                         }
                     }
@@ -478,10 +560,18 @@ impl PianoRollPane {
             }
         }
 
-        // Auto-select first clip if none selected
-        if self.selected_clip_id.is_none() {
-            if let Some(&(clip_id, ..)) = clip_data.first() {
+        // Select the first clip if none of this layer's is
+        if let Some(&(clip_id, ..)) = clip_data.first() {
+            if !clip_data.iter().any(|c| Some(c.0) == self.selected_clip_id) {
                 self.selected_clip_id = Some(clip_id);
+                self.selected_note_indices.clear();
+            }
+        }
+
+        // Cut/Copy/Paste/Delete, unless they were meant for a text field
+        if let Some(op) = shared.pending_note_clipboard.take() {
+            if !ui.ctx().wants_keyboard_input() {
+                self.run_clipboard_op(op, shared, &clip_data);
             }
         }
 
@@ -498,8 +588,7 @@ impl PianoRollPane {
             self.snap_user_changed = false;
             if self.snap_value != SnapValue::None && !self.selected_note_indices.is_empty() {
                 if let Some(clip_id) = self.selected_clip_id {
-                    let tempo_map = shared.action_executor.document().tempo_map().clone();
-                    self.quantize_selected_notes(clip_id, &tempo_map, shared);
+                    self.quantize_selected_notes(clip_id, shared);
                 }
             }
         }
@@ -526,11 +615,7 @@ impl PianoRollPane {
 
         // Render grid (clipped to grid area)
         let grid_painter = ui.painter_at(grid_rect);
-        let (grid_tempo_map, grid_time_sig) = {
-            let doc = shared.action_executor.document();
-            (doc.tempo_map().clone(), doc.time_signature.clone())
-        };
-        self.render_grid(&grid_painter, grid_rect, &grid_tempo_map, &grid_time_sig);
+        self.render_grid(&grid_painter, grid_rect, &shared.action_executor.document().time_signature);
 
         // Render clip boundaries and notes
         for &(midi_clip_id, timeline_start, trim_start, duration, _instance_id) in &clip_data {
@@ -538,8 +623,8 @@ impl PianoRollPane {
             let opacity = if is_selected { 1.0 } else { 0.3 };
 
             // Clip boundary
-            let clip_x_start = self.time_to_x(timeline_start, grid_rect);
-            let clip_x_end = self.time_to_x(timeline_start + duration, grid_rect);
+            let clip_x_start = self.beat_to_x(timeline_start, grid_rect);
+            let clip_x_end = self.beat_to_x(timeline_start + duration, grid_rect);
 
             if clip_x_end >= grid_rect.min.x && clip_x_start <= grid_rect.max.x {
                 // Clip background tint
@@ -577,13 +662,11 @@ impl PianoRollPane {
             if let Some(selected_clip) = clip_data.iter().find(|c| Some(c.0) == self.selected_clip_id) {
                 let timeline_start = selected_clip.1;
                 let trim_start = selected_clip.2;
-                let x = self.time_to_x(timeline_start + (temp.start_time - trim_start), grid_rect);
-                let y = self.note_to_y(temp.note, grid_rect);
-                let w = (temp.duration as f32 * self.pixels_per_second).max(2.0);
-                let note_rect = Rect::from_min_size(pos2(x, y), vec2(w, self.note_height - 2.0));
+                let note_rect = self.note_rect(
+                    timeline_start + (temp.start_time - trim_start), temp.duration, temp.note, grid_rect);
 
                 grid_painter.rect_filled(note_rect, 1.0, Color32::from_rgba_unmultiplied(180, 255, 180, 180));
-                grid_painter.rect_stroke(note_rect, 1.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)), StrokeKind::Middle);
+                grid_painter.rect_stroke(note_rect, 1.0, Stroke::new(1.0, crate::theme::color(ui.ctx(), "indicator")), StrokeKind::Middle);
             }
         }
 
@@ -602,6 +685,9 @@ impl PianoRollPane {
 
         // Render keyboard on top (so it overlaps grid content at boundary)
         self.render_keyboard(&painter, keyboard_rect);
+
+        let content_end = self.tempo_map.transform(clip_data.iter().map(|c| c.1 + c.3).fold(0.0, f64::max));
+        self.show_scrollbars(ui, &scrollbars, path, grid_rect, content_end);
     }
 
     /// Portrait mobile "Synthesia" view — ONE unified instrument surface: an instrument header on
@@ -688,7 +774,7 @@ impl PianoRollPane {
                         Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                     );
                 } else {
-                    painter.line_segment([pos2(x, roll_rect.min.y), pos2(x, roll_rect.max.y)], Stroke::new(1.0, Color32::from_gray(55)));
+                    painter.line_segment([pos2(x, roll_rect.min.y), pos2(x, roll_rect.max.y)], Stroke::new(1.0, crate::theme::color(ui.ctx(), "piano-roll-column")));
                 }
             }
 
@@ -847,7 +933,7 @@ impl PianoRollPane {
                                 } else {
                                     let onset_sec = playhead + ((now_y - pos.y) / pps) as f64;
                                     let onset_beats = tempo_map.inverse_transform(onset_sec).max(0.0);
-                                    let onset_local = snap_to_value((trim_start + (onset_beats - timeline_start)).max(0.0), self.snap_value, &tempo_map);
+                                    let onset_local = snap_to_value((trim_start + (onset_beats - timeline_start)).max(0.0), self.snap_value);
                                     self.editing_index = None;
                                     self.creating_note = Some(TempNote { note: pitch, start_time: onset_local, duration: 0.5, velocity: DEFAULT_VELOCITY });
                                 }
@@ -896,7 +982,7 @@ impl PianoRollPane {
         painter.rect_filled(rect, 0.0, hdr);
         painter.line_segment(
             [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
 
         let name = shared
@@ -909,17 +995,17 @@ impl PianoRollPane {
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            Color32::from_gray(220),
+            crate::theme::color(ui.ctx(), "control-text"),
         );
 
         // REC (rightmost).
         let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
         let rec_resp = ui.interact(rec, ui.id().with("pr_rec"), egui::Sense::click());
         let recording = *shared.is_recording;
-        let rec_bg = if recording { Color32::from_rgb(0xe0, 0x3a, 0x3a) } else { Color32::from_gray(66) };
+        let rec_bg = if recording { Color32::from_rgb(0xe0, 0x3a, 0x3a) } else { crate::theme::color(ui.ctx(), "control-bg-hover") };
         painter.rect_filled(rec, 6.0, rec_bg);
         painter.circle_filled(pos2(rec.left() + 13.0, rec.center().y), 4.0, Color32::from_rgb(255, 96, 96));
-        painter.text(pos2(rec.left() + 23.0, rec.center().y), egui::Align2::LEFT_CENTER, "REC", egui::FontId::proportional(12.0), Color32::WHITE);
+        painter.text(pos2(rec.left() + 23.0, rec.center().y), egui::Align2::LEFT_CENTER, "REC", egui::FontId::proportional(12.0), if recording { Color32::WHITE } else { crate::theme::color(ui.ctx(), "control-text") });
         if rec_resp.clicked() {
             *shared.pending_record_toggle = true;
         }
@@ -927,8 +1013,8 @@ impl PianoRollPane {
         // Presets (left of REC).
         let pre = Rect::from_min_max(pos2(rec.left() - 84.0, rect.top() + 4.0), pos2(rec.left() - 8.0, rect.bottom() - 4.0));
         let pre_resp = ui.interact(pre, ui.id().with("pr_presets"), egui::Sense::click());
-        painter.rect_filled(pre, 6.0, if pre_resp.hovered() { Color32::from_gray(56) } else { Color32::from_gray(42) });
-        painter.text(pre.center(), egui::Align2::CENTER_CENTER, "Presets", egui::FontId::proportional(12.0), Color32::from_gray(220));
+        painter.rect_filled(pre, 6.0, if pre_resp.hovered() { crate::theme::color(ui.ctx(), "control-bg-hover") } else { crate::theme::color(ui.ctx(), "control-bg") });
+        painter.text(pre.center(), egui::Align2::CENTER_CENTER, "Presets", egui::FontId::proportional(12.0), crate::theme::color(ui.ctx(), "control-text"));
         if pre_resp.clicked() {
             *shared.open_instrument_browser = true;
         }
@@ -941,7 +1027,7 @@ impl PianoRollPane {
         painter.rect_filled(bar, 0.0, bg);
         painter.line_segment(
             [pos2(bar.left(), bar.bottom()), pos2(bar.right(), bar.bottom())],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
 
         let seg_w = 74.0;
@@ -959,20 +1045,20 @@ impl PianoRollPane {
             (keys_rect, "Keys", self.landscape_keys),
             (notes_rect, "Notes", !self.landscape_keys),
         ] {
-            painter.rect_filled(r, 6.0, if on { accent } else { Color32::from_gray(46) });
+            painter.rect_filled(r, 6.0, if on { accent } else { crate::theme::color(ui.ctx(), "control-bg") });
             painter.text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(13.0),
-                if on { Color32::WHITE } else { Color32::from_gray(200) },
+                if on { Color32::WHITE } else { crate::theme::color(ui.ctx(), "control-text") },
             );
         }
     }
 
     fn render_keyboard(&self, painter: &egui::Painter, rect: Rect) {
         // Background
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(40, 40, 45));
+        painter.rect_filled(rect, 0.0, crate::theme::color(painter.ctx(), "piano-roll-keyboard-bg"));
 
         for note in MIN_NOTE..=MAX_NOTE {
             let y = self.note_to_y(note, rect);
@@ -1024,12 +1110,12 @@ impl PianoRollPane {
         // Right border
         painter.line_segment(
             [pos2(rect.max.x, rect.min.y), pos2(rect.max.x, rect.max.y)],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(painter.ctx(), "divider")),
         );
     }
 
     fn render_grid(&self, painter: &egui::Painter, grid_rect: Rect,
-                   tempo_map: &daw_backend::TempoMap, time_sig: &lightningbeam_core::document::TimeSignature) {
+                   time_sig: &lightningbeam_core::document::TimeSignature) {
         // Horizontal lines (note separators)
         for note in MIN_NOTE..=MAX_NOTE {
             let y = self.note_to_y(note, grid_rect);
@@ -1051,55 +1137,44 @@ impl PianoRollPane {
             let alpha = if note % 12 == 0 { 60 } else { 20 };
             painter.line_segment(
                 [pos2(grid_rect.min.x, y), pos2(grid_rect.max.x, y)],
-                Stroke::new(1.0, Color32::from_white_alpha(alpha)),
+                Stroke::new(1.0, grid_ink(painter, alpha)),
             );
         }
 
         // Vertical lines (beat-aligned time grid)
-        let interval = self.ruler_interval(tempo_map, time_sig);
-        let beat_dur = lightningbeam_core::beat_time::beat_duration(0.0, tempo_map);
-        let measure_dur = lightningbeam_core::beat_time::measure_duration(0.0, tempo_map, time_sig);
+        let measure = time_sig.numerator as f64;
+        let pixels_per_beat = self.beat_to_x(1.0, grid_rect) - self.beat_to_x(0.0, grid_rect);
 
-        let start = (self.viewport_start_time / interval).floor() as i64;
-        let end_time = self.viewport_start_time + (grid_rect.width() / self.pixels_per_second) as f64;
-        let end = (end_time / interval).ceil() as i64;
-
-        for i in start..=end {
-            let time = i as f64 * interval;
-            let x = self.time_to_x(time, grid_rect);
-            if x < grid_rect.min.x || x > grid_rect.max.x {
-                continue;
-            }
+        for beat in self.grid_beats(grid_rect, time_sig) {
+            let x = self.beat_to_x(beat, grid_rect);
 
             // Determine tick importance: measure boundary > beat > subdivision
-            let is_measure = (time / measure_dur).fract().abs() < 1e-9 || (time / measure_dur).fract() > 1.0 - 1e-9;
-            let is_beat = (time / beat_dur).fract().abs() < 1e-9 || (time / beat_dur).fract() > 1.0 - 1e-9;
+            let is_measure = beat % measure == 0.0;
+            let is_beat = beat.fract() == 0.0;
             let alpha = if is_measure { 60 } else if is_beat { 35 } else { 20 };
 
             painter.line_segment(
                 [pos2(x, grid_rect.min.y), pos2(x, grid_rect.max.y)],
-                Stroke::new(1.0, Color32::from_white_alpha(alpha)),
+                Stroke::new(1.0, grid_ink(painter, alpha)),
             );
 
             // Labels at measure boundaries
             if is_measure && x > grid_rect.min.x + 20.0 {
-                let pos = lightningbeam_core::beat_time::time_to_measure(time, tempo_map, time_sig);
                 painter.text(
                     pos2(x + 2.0, grid_rect.min.y + 2.0),
                     Align2::LEFT_TOP,
-                    format!("{}", pos.measure),
+                    format!("{}", (beat / measure) as u32 + 1),
                     FontId::proportional(9.0),
-                    Color32::from_white_alpha(80),
+                    grid_ink(painter, 80),
                 );
             } else if is_beat && !is_measure && x > grid_rect.min.x + 20.0
-                && beat_dur as f32 * self.pixels_per_second > 40.0 {
-                let pos = lightningbeam_core::beat_time::time_to_measure(time, tempo_map, time_sig);
+                && pixels_per_beat > 40.0 {
                 painter.text(
                     pos2(x + 2.0, grid_rect.min.y + 2.0),
                     Align2::LEFT_TOP,
-                    format!("{}.{}", pos.measure, pos.beat),
+                    format!("{}.{}", (beat / measure) as u32 + 1, (beat % measure) as u32 + 1),
                     FontId::proportional(9.0),
-                    Color32::from_white_alpha(50),
+                    grid_ink(painter, 50),
                 );
             }
         }
@@ -1258,10 +1333,8 @@ impl PianoRollPane {
                 note.duration
             };
 
-            let x = self.time_to_x(display_time, grid_rect);
-            let y = self.note_to_y(display_note, grid_rect);
-            let w = (display_duration as f32 * self.pixels_per_second).max(2.0);
-            let h = self.note_height - 2.0;
+            let note_rect = self.note_rect(display_time, display_duration, display_note, grid_rect);
+            let (x, y, w, h) = (note_rect.min.x, note_rect.min.y, note_rect.width(), note_rect.height());
 
             // Skip off-screen
             if x + w < grid_rect.min.x || x > grid_rect.max.x {
@@ -1284,7 +1357,6 @@ impl PianoRollPane {
             let alpha = (opacity * 255.0) as u8;
             let color = Color32::from_rgba_unmultiplied(r, g, b, alpha);
 
-            let note_rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
             let clipped = note_rect.intersect(grid_rect);
             if clipped.is_positive() {
                 painter.rect_filled(clipped, 1.0, color);
@@ -1406,22 +1478,11 @@ impl PianoRollPane {
     }
 
     fn render_dot_grid(&self, painter: &egui::Painter, grid_rect: Rect,
-                       tempo_map: &daw_backend::TempoMap, time_sig: &lightningbeam_core::document::TimeSignature) {
+                       time_sig: &lightningbeam_core::document::TimeSignature) {
         // Collect visible time grid positions
-        let interval = self.ruler_interval(tempo_map, time_sig);
-        let start = (self.viewport_start_time / interval).floor() as i64;
-        let end_time = self.viewport_start_time + (grid_rect.width() / self.pixels_per_second) as f64;
-        let end = (end_time / interval).ceil() as i64;
-
-        let time_xs: Vec<f32> = (start..=end)
-            .filter_map(|i| {
-                let x = self.time_to_x(i as f64 * interval, grid_rect);
-                if x >= grid_rect.min.x && x <= grid_rect.max.x {
-                    Some(x)
-                } else {
-                    None
-                }
-            })
+        let time_xs: Vec<f32> = self.grid_beats(grid_rect, time_sig)
+            .into_iter()
+            .map(|beat| self.beat_to_x(beat, grid_rect))
             .collect();
 
         // Draw dots at grid intersections (note boundary x time line)
@@ -1434,7 +1495,7 @@ impl PianoRollPane {
             let is_c = note % 12 == 0;
             let alpha = if is_c { 50 } else { 20 };
             let radius = if is_c { 1.5 } else { 1.0 };
-            let color = Color32::from_white_alpha(alpha);
+            let color = grid_ink(painter, alpha);
 
             for &x in &time_xs {
                 painter.circle_filled(pos2(x, y), radius, color);
@@ -1455,7 +1516,7 @@ impl PianoRollPane {
         let full_rect = Rect::from_min_max(keyboard_rect.min, grid_rect.max);
         let response = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let alt_held = ui.input(|i| i.modifiers.alt);
         let now = ui.input(|i| i.time);
 
@@ -1478,53 +1539,21 @@ impl PianoRollPane {
 
         // Scroll/zoom handling
         if let Some(hover_pos) = response.hover_pos() {
-            let mut zoom_handled = false;
-
-            // Check raw mouse wheel events to distinguish mouse wheel from trackpad
-            let raw_wheel = ui.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
-                        Some((*unit, *delta, *modifiers))
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some((unit, delta, modifiers)) = raw_wheel {
-                match unit {
-                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                        // Mouse wheel: always zoom horizontally
-                        let zoom_delta = delta.y * 0.005;
-                        self.apply_zoom_at_point(zoom_delta, hover_pos.x, grid_rect);
-                        self.user_scrolled_since_play = true;
-                        zoom_handled = true;
-                    }
-                    egui::MouseWheelUnit::Point => {
-                        if ctrl_held || modifiers.ctrl {
-                            // Trackpad + Ctrl: zoom
-                            let zoom_delta = delta.y * 0.005;
-                            self.apply_zoom_at_point(zoom_delta, hover_pos.x, grid_rect);
-                            self.user_scrolled_since_play = true;
-                            zoom_handled = true;
-                        }
-                    }
-                }
+            let zoom_factor = super::scroll_zoom_factor(ui);
+            if zoom_factor != 1.0 {
+                self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, grid_rect);
+                self.user_scrolled_since_play = true;
             }
 
-            // Trackpad panning (smooth scroll without Ctrl)
-            if !zoom_handled {
-                let scroll = ui.input(|i| i.smooth_scroll_delta);
-                if scroll.x.abs() > 0.0 {
-                    self.viewport_start_time -= (scroll.x / self.pixels_per_second) as f64;
-                    self.viewport_start_time = self.viewport_start_time.max(0.0);
-                    self.user_scrolled_since_play = true;
-                }
-                if scroll.y.abs() > 0.0 {
-                    self.scroll_y -= scroll.y;
-                    let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - grid_rect.height();
-                    self.scroll_y = self.scroll_y.clamp(0.0, max_scroll.max(0.0));
-                }
+            let scroll = super::scroll_pan_delta(ui);
+            if scroll.x != 0.0 {
+                self.viewport_start_time =
+                    (self.viewport_start_time - (scroll.x / self.pixels_per_second) as f64).max(0.0);
+                self.user_scrolled_since_play = true;
+            }
+            if scroll.y != 0.0 {
+                let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - grid_rect.height();
+                self.scroll_y = (self.scroll_y - scroll.y).clamp(0.0, max_scroll.max(0.0));
             }
         }
 
@@ -1533,49 +1562,6 @@ impl PianoRollPane {
         if delete_pressed && !self.selected_note_indices.is_empty() {
             if let Some(clip_id) = self.selected_clip_id {
                 self.delete_selected_notes(clip_id, shared, clip_data);
-            }
-        }
-
-        // Copy/Cut/Paste — winit converts Ctrl+C/X/V to Event::Copy/Cut/Paste
-        let (has_copy, has_cut, has_paste) = ui.input(|i| {
-            let mut copy = false;
-            let mut cut = false;
-            let mut paste = false;
-            for event in &i.events {
-                match event {
-                    egui::Event::Copy => copy = true,
-                    egui::Event::Cut => cut = true,
-                    egui::Event::Paste(_) => paste = true,
-                    _ => {}
-                }
-            }
-            (copy, cut, paste)
-        });
-
-        if has_copy && !self.selected_note_indices.is_empty() {
-            if let Some(clip_id) = self.selected_clip_id {
-                self.copy_selected_notes(clip_id, shared);
-                *shared.clipboard_consumed = true;
-            }
-        }
-
-        if has_cut && !self.selected_note_indices.is_empty() {
-            if let Some(clip_id) = self.selected_clip_id {
-                self.copy_selected_notes(clip_id, shared);
-                self.delete_selected_notes(clip_id, shared, clip_data);
-                *shared.clipboard_consumed = true;
-            }
-        }
-
-        if has_paste {
-            if let Some(clip_id) = self.selected_clip_id {
-                // Only consume if clipboard has MIDI notes
-                if shared.clipboard_manager.has_content() {
-                    if let Some(lightningbeam_core::clipboard::ClipboardContent::MidiNotes { .. }) = shared.clipboard_manager.paste() {
-                        self.paste_notes(clip_id, shared, clip_data);
-                        *shared.clipboard_consumed = true;
-                    }
-                }
             }
         }
 
@@ -1588,7 +1574,9 @@ impl PianoRollPane {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if full_rect.contains(pos) {
                     let in_grid = pos.x >= grid_rect.min.x;
-                    if in_grid {
+                    if in_grid && alt_held && self.hit_test_note(pos, grid_rect, shared, clip_data).is_none() {
+                        self.alt_panning = true;
+                    } else if in_grid {
                         self.on_grid_press(pos, grid_rect, shift_held, ctrl_held, alt_held, now, shared, clip_data);
                     } else {
                         // Keyboard click - preview note (hold until mouse-up)
@@ -1599,8 +1587,15 @@ impl PianoRollPane {
             }
         }
 
+        let panning = self.alt_panning || ui.input(|i| i.pointer.middle_down());
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.alt_panning = false;
+        }
+
         // Ongoing drag (uses egui's movement threshold)
-        if let Some(pos) = response.interact_pointer_pos() {
+        if panning && response.dragged() {
+            self.pan_by(ui.input(|i| i.pointer.delta()), grid_rect.height());
+        } else if let Some(pos) = response.interact_pointer_pos() {
             if response.dragged() {
                 self.on_grid_drag(pos, grid_rect, now, shared, clip_data);
             }
@@ -1612,7 +1607,9 @@ impl PianoRollPane {
         }
 
         // Update cursor
-        if matches!(self.drag_mode, Some(DragMode::PitchBend { .. })) {
+        if panning && response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if matches!(self.drag_mode, Some(DragMode::PitchBend { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if let Some(hover_pos) = response.hover_pos() {
             if hover_pos.x >= grid_rect.min.x {
@@ -1645,11 +1642,16 @@ impl PianoRollPane {
         shared: &mut SharedPaneState,
         clip_data: &[(u32, f64, f64, f64, Uuid)],
     ) {
-        let time = self.x_to_time(pos.x, grid_rect);
+        let beat = self.x_to_beat(pos.x, grid_rect);
         let note = self.y_to_note(pos.y, grid_rect);
         self.drag_start_screen = Some(pos);
-        self.drag_start_time = time;
+        self.drag_start_beat = beat;
         self.drag_start_note = note;
+
+        // From a note's time within the selected clip to its place on the timeline
+        let clip_offset = clip_data.iter()
+            .find(|c| Some(c.0) == self.selected_clip_id)
+            .map_or(0.0, |c| c.1 - c.2);
 
         // Alt+click on a note: start pitch bend drag
         if alt_held {
@@ -1660,9 +1662,8 @@ impl PianoRollPane {
                         if note_idx < resolved.len() {
                             let n = &resolved[note_idx];
                             // Determine zone from X position within note rect
-                            let note_x = self.time_to_x(n.start_time, grid_rect);
-                            let note_w = (n.duration as f32 * self.pixels_per_second).max(2.0);
-                            let zone = Self::pitch_bend_zone_from_x(pos.x, note_x, note_x + note_w);
+                            let note_rect = self.note_rect(clip_offset + n.start_time, n.duration, n.note, grid_rect);
+                            let zone = Self::pitch_bend_zone_from_x(pos.x, note_rect.min.x, note_rect.max.x);
                             self.drag_mode = Some(DragMode::PitchBend {
                                 note_index: note_idx,
                                 zone,
@@ -1719,7 +1720,9 @@ impl PianoRollPane {
                     if note_idx < resolved.len() {
                         let n = &resolved[note_idx];
                         self.preview_base_note = Some(n.note);
-                        self.preview_note_on(n.note, n.velocity, Some(n.duration), now, shared);
+                        let start = clip_offset + n.start_time;
+                        let seconds = self.tempo_map.transform(start + n.duration) - self.tempo_map.transform(start);
+                        self.preview_note_on(n.note, n.velocity, Some(seconds), now, shared);
                     }
                 }
             }
@@ -1728,7 +1731,7 @@ impl PianoRollPane {
 
         // Empty space — check which clip we're in
         for &(midi_clip_id, timeline_start, _trim_start, duration, _) in clip_data {
-            if time >= timeline_start && time <= timeline_start + duration {
+            if beat >= timeline_start && beat <= timeline_start + duration {
                 if self.selected_clip_id != Some(midi_clip_id) {
                     self.selected_clip_id = Some(midi_clip_id);
                     self.selected_note_indices.clear();
@@ -1743,10 +1746,9 @@ impl PianoRollPane {
             if let Some(selected_clip) = clip_data.iter().find(|c| Some(c.0) == self.selected_clip_id) {
                 let clip_start = selected_clip.1;
                 let trim_start = selected_clip.2;
-                let tempo_map = shared.action_executor.document().tempo_map();
                 let clip_local_time = snap_to_value(
-                    (time - clip_start).max(0.0) + trim_start,
-                    self.snap_value, tempo_map,
+                    (beat - clip_start).max(0.0) + trim_start,
+                    self.snap_value,
                 );
                 self.creating_note = Some(TempNote {
                     note,
@@ -1764,8 +1766,7 @@ impl PianoRollPane {
             self.selection_rect = Some((pos, pos));
             self.drag_mode = Some(DragMode::SelectRect);
 
-            let tempo_map = shared.action_executor.document().tempo_map();
-            let seek_time = snap_to_value(time.max(0.0), self.snap_value, tempo_map);
+            let seek_time = self.tempo_map.transform(snap_to_value(beat, self.snap_value));
             *shared.playback_time = seek_time;
             if let Some(ctrl) = shared.audio_controller.as_ref() {
                 if let Ok(mut c) = ctrl.lock() { c.seek(Seconds(seek_time)); }
@@ -1781,7 +1782,7 @@ impl PianoRollPane {
         shared: &mut SharedPaneState,
         clip_data: &[(u32, f64, f64, f64, Uuid)],
     ) {
-        let time = self.x_to_time(pos.x, grid_rect);
+        let beat = self.x_to_beat(pos.x, grid_rect);
         let note = self.y_to_note(pos.y, grid_rect);
 
         match self.drag_mode {
@@ -1790,13 +1791,13 @@ impl PianoRollPane {
                     if let Some(selected_clip) = clip_data.iter().find(|c| Some(c.0) == self.selected_clip_id) {
                         let clip_start = selected_clip.1;
                         let trim_start = selected_clip.2;
-                        let clip_local_time = (time - clip_start).max(0.0) + trim_start;
+                        let clip_local_time = (beat - clip_start).max(0.0) + trim_start;
                         temp.duration = (clip_local_time - temp.start_time).max(MIN_NOTE_DURATION);
                     }
                 }
             }
             Some(DragMode::MoveNotes { .. }) => {
-                let dt = time - self.drag_start_time;
+                let dt = beat - self.drag_start_beat;
                 let dn = note as i32 - self.drag_start_note as i32;
                 self.drag_note_offsets = Some((dt, dn));
 
@@ -1811,7 +1812,7 @@ impl PianoRollPane {
                 }
             }
             Some(DragMode::ResizeNote { .. }) => {
-                let dt = time - self.drag_start_time;
+                let dt = beat - self.drag_start_beat;
                 self.drag_note_offsets = Some((dt, 0));
             }
             Some(DragMode::SelectRect) => {
@@ -1983,10 +1984,8 @@ impl PianoRollPane {
             if note.start_time + note.duration <= trim_start || note.start_time >= trim_start + clip_duration {
                 continue;
             }
-            let x = self.time_to_x(timeline_start + (note.start_time - trim_start), grid_rect);
-            let y = self.note_to_y(note.note, grid_rect);
-            let w = (note.duration as f32 * self.pixels_per_second).max(2.0);
-            let note_rect = Rect::from_min_size(pos2(x, y), vec2(w, self.note_height - 2.0));
+            let note_rect = self.note_rect(
+                timeline_start + (note.start_time - trim_start), note.duration, note.note, grid_rect);
 
             if note_rect.contains(pos) {
                 return Some(i);
@@ -2015,10 +2014,8 @@ impl PianoRollPane {
             if note.start_time + note.duration <= trim_start || note.start_time >= trim_start + clip_duration {
                 continue;
             }
-            let x = self.time_to_x(timeline_start + (note.start_time - trim_start), grid_rect);
-            let y = self.note_to_y(note.note, grid_rect);
-            let w = (note.duration as f32 * self.pixels_per_second).max(2.0);
-            let note_rect = Rect::from_min_size(pos2(x, y), vec2(w, self.note_height - 2.0));
+            let note_rect = self.note_rect(
+                timeline_start + (note.start_time - trim_start), note.duration, note.note, grid_rect);
 
             if note_rect.contains(pos) {
                 let edge_x = note_rect.max.x;
@@ -2078,10 +2075,8 @@ impl PianoRollPane {
             if note.start_time + note.duration <= trim_start || note.start_time >= trim_start + clip_duration {
                 continue;
             }
-            let x = self.time_to_x(timeline_start + (note.start_time - trim_start), grid_rect);
-            let y = self.note_to_y(note.note, grid_rect);
-            let w = (note.duration as f32 * self.pixels_per_second).max(2.0);
-            let note_rect = Rect::from_min_size(pos2(x, y), vec2(w, self.note_height - 2.0));
+            let note_rect = self.note_rect(
+                timeline_start + (note.start_time - trim_start), note.duration, note.note, grid_rect);
 
             if sel_rect.intersects(note_rect) {
                 self.selected_note_indices.insert(i);
@@ -2152,19 +2147,21 @@ impl PianoRollPane {
         let resolved = Self::resolve_notes(events);
         let old_notes = Self::notes_to_backend_format(&resolved);
 
-        let tempo_map = shared.action_executor.document().tempo_map();
         let mut new_resolved = resolved.clone();
+        let mut moved = Vec::new();
         for &idx in &self.selected_note_indices {
             if idx < new_resolved.len() {
                 let raw_time = (new_resolved[idx].start_time + dt).max(0.0);
-                new_resolved[idx].start_time = snap_to_value(raw_time, self.snap_value, tempo_map);
+                new_resolved[idx].start_time = snap_to_value(raw_time, self.snap_value);
                 new_resolved[idx].note = (new_resolved[idx].note as i32 + dn).clamp(0, 127) as u8;
+                moved.push((new_resolved[idx].start_time, new_resolved[idx].note));
             }
         }
         let new_notes = Self::notes_to_backend_format(&new_resolved);
 
         Self::update_cache_from_resolved(clip_id, &new_resolved, shared);
         self.push_update_action("Move notes", clip_id, old_notes, new_notes, shared, clip_data);
+        self.select_notes_at(&moved, clip_id, shared);
         self.cached_clip_id = None;
     }
 
@@ -2218,7 +2215,41 @@ impl PianoRollPane {
         Self::update_cache_from_resolved(clip_id, &new_resolved, shared);
         self.push_update_action("Delete notes", clip_id, old_notes, new_notes, shared, clip_data);
         self.selected_note_indices.clear();
+        // Notes keep the focus: the same key press also reaches the Delete menu command, which
+        // would otherwise go on to delete the selected clip
+        if let Some(layer_id) = *shared.active_layer_id {
+            *shared.focus = lightningbeam_core::selection::FocusSelection::Notes {
+                layer_id, midi_clip_id: clip_id, indices: Vec::new(),
+            };
+        }
         self.cached_clip_id = None;
+    }
+
+    fn run_clipboard_op(
+        &mut self,
+        op: ClipboardOp,
+        shared: &mut SharedPaneState,
+        clip_data: &[(u32, f64, f64, f64, Uuid)],
+    ) {
+        let Some(clip_id) = self.selected_clip_id else { return };
+        if op == ClipboardOp::Paste {
+            self.paste_notes(clip_id, shared, clip_data);
+        } else if !self.selected_note_indices.is_empty() {
+            if op != ClipboardOp::Delete {
+                self.copy_selected_notes(clip_id, shared);
+            }
+            if op != ClipboardOp::Copy {
+                self.delete_selected_notes(clip_id, shared, clip_data);
+            }
+        }
+    }
+
+    /// Select the notes with these start times and pitches. Edits reorder notes, so indices from
+    /// before one don't hold after it.
+    fn select_notes_at(&mut self, notes: &[(f64, u8)], clip_id: u32, shared: &mut SharedPaneState) {
+        let Some(events) = shared.midi_event_cache.get(&clip_id) else { return };
+        self.selected_note_indices = indices_of_notes(&Self::resolve_notes(events), notes);
+        self.update_focus(shared);
     }
 
     fn copy_selected_notes(&self, clip_id: u32, shared: &mut SharedPaneState) {
@@ -2275,8 +2306,8 @@ impl PianoRollPane {
         let clip_start = clip_info.1;
         let trim_start = clip_info.2;
 
-        // Place pasted notes at current playhead position (clip-local time)
-        let paste_time = (*shared.playback_time - clip_start).max(0.0) + trim_start;
+        let playhead = self.tempo_map.inverse_transform(*shared.playback_time);
+        let paste_time = trim_start + paste_offset(playhead, clip_start, clip_info.3);
 
         let events = match shared.midi_event_cache.get(&clip_id) {
             Some(e) => e,
@@ -2285,7 +2316,7 @@ impl PianoRollPane {
         let mut resolved = Self::resolve_notes(events);
         let old_notes = Self::notes_to_backend_format(&resolved);
 
-        let paste_start_index = resolved.len();
+        let mut pasted = Vec::new();
         for &(rel_time, note, velocity, duration) in &notes_to_paste {
             resolved.push(ResolvedNote {
                 note,
@@ -2294,17 +2325,14 @@ impl PianoRollPane {
                 duration,
                 velocity,
             });
+            pasted.push((paste_time + rel_time, note));
         }
         let new_notes = Self::notes_to_backend_format(&resolved);
 
         Self::update_cache_from_resolved(clip_id, &resolved, shared);
         self.push_update_action("Paste notes", clip_id, old_notes, new_notes, shared, clip_data);
 
-        // Select the pasted notes
-        self.selected_note_indices.clear();
-        for i in paste_start_index..resolved.len() {
-            self.selected_note_indices.insert(i);
-        }
+        self.select_notes_at(&pasted, clip_id, shared);
         self.cached_clip_id = None;
     }
 
@@ -2333,7 +2361,7 @@ impl PianoRollPane {
         shared.pending_actions.push(Box::new(action));
     }
 
-    fn quantize_selected_notes(&mut self, clip_id: u32, tempo_map: &daw_backend::TempoMap, shared: &mut SharedPaneState) {
+    fn quantize_selected_notes(&mut self, clip_id: u32, shared: &mut SharedPaneState) {
         let events = match shared.midi_event_cache.get(&clip_id) { Some(e) => e, None => return };
         let resolved = Self::resolve_notes(events);
         let old_notes = Self::notes_to_backend_format(&resolved);
@@ -2341,7 +2369,7 @@ impl PianoRollPane {
         for &idx in &self.selected_note_indices {
             if idx < new_resolved.len() {
                 new_resolved[idx].start_time =
-                    snap_to_value(new_resolved[idx].start_time, self.snap_value, tempo_map).max(0.0);
+                    snap_to_value(new_resolved[idx].start_time, self.snap_value).max(0.0);
             }
         }
         let new_notes = Self::notes_to_backend_format(&new_resolved);
@@ -2416,8 +2444,10 @@ impl PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
         let keyboard_rect = Rect::from_min_size(rect.min, vec2(KEYBOARD_WIDTH, rect.height()));
         let view_rect = Rect::from_min_max(
             pos2(rect.min.x + KEYBOARD_WIDTH, rect.min.y),
@@ -2439,13 +2469,7 @@ impl PianoRollPane {
 
         // Dot grid background (visible where the spectrogram doesn't draw)
         let grid_painter = ui.painter_at(view_rect);
-        {
-            let (dot_tempo_map, dot_ts) = {
-                let doc = shared.action_executor.document();
-                (doc.tempo_map().clone(), doc.time_signature.clone())
-            };
-            self.render_dot_grid(&grid_painter, view_rect, &dot_tempo_map, &dot_ts);
-        }
+        self.render_dot_grid(&grid_painter, view_rect, &shared.action_executor.document().time_signature);
 
         // Find audio pool index for the active layer's clips
         let layer_id = match *shared.active_layer_id {
@@ -2454,21 +2478,21 @@ impl PianoRollPane {
         };
 
         let document = shared.action_executor.document();
-        let mut clip_infos: Vec<(usize, f64, f64, f64, u32)> = Vec::new(); // (pool_index, timeline_start, trim_start, duration, sample_rate)
+        let mut clip_infos: Vec<(usize, f64, f64, f64, u32)> = Vec::new(); // (pool_index, timeline_start, trim_start, duration, sample_rate), in seconds
         if let Some(AnyLayer::Audio(audio_layer)) = document.get_layer(&layer_id) {
             for instance in &audio_layer.clip_instances {
                 if let Some(clip) = document.audio_clips.get(&instance.clip_id) {
                     if let AudioClipType::Sampled { audio_pool_index } = clip.clip_type {
-                        // Duration in beats: explicit timeline_duration, else the clip's content
-                        // length converted to beats at the clip's start.
-                        let duration = instance.timeline_duration.unwrap_or_else(|| {
-                            let tmap = document.tempo_map();
-                            tmap.seconds_to_beats(tmap.beats_to_seconds(instance.timeline_start) + clip.content_duration().to_seconds(tmap)) - instance.timeline_start
-                        });
+                        let tmap = document.tempo_map();
+                        let start = tmap.beats_to_seconds(instance.timeline_start);
+                        let duration = match instance.timeline_duration {
+                            Some(beats) => tmap.beats_to_seconds(instance.timeline_start + beats) - start,
+                            None => clip.content_duration().to_seconds(tmap),
+                        };
                         // Get sample rate from raw_audio_cache
                         if let Some((_samples, sr, _ch)) = shared.raw_audio_cache.get(&audio_pool_index) {
                             // A sampled clip's content time is seconds.
-                            clip_infos.push((audio_pool_index, instance.timeline_start.beats_to_f64(), instance.trim_start.raw(), duration.beats_to_f64(), *sr));
+                            clip_infos.push((audio_pool_index, start.seconds_to_f64(), instance.trim_start.raw(), duration.seconds_to_f64(), *sr));
                         }
                     }
                 }
@@ -2538,51 +2562,26 @@ impl PianoRollPane {
 
         // Handle scroll/zoom
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        if response.dragged() && super::pan_drag_held(ui) {
+            self.pan_by(ui.input(|i| i.pointer.delta()), view_rect.height());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         if let Some(hover_pos) = response.hover_pos() {
-            let ctrl_held = ui.input(|i| i.modifiers.ctrl);
-            let mut zoom_handled = false;
-
-            let raw_wheel = ui.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
-                        Some((*unit, *delta, *modifiers))
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some((unit, delta, modifiers)) = raw_wheel {
-                match unit {
-                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                        let zoom_delta = delta.y * 0.005;
-                        self.apply_zoom_at_point(zoom_delta, hover_pos.x, view_rect);
-                        self.user_scrolled_since_play = true;
-                        zoom_handled = true;
-                    }
-                    egui::MouseWheelUnit::Point => {
-                        if ctrl_held || modifiers.ctrl {
-                            let zoom_delta = delta.y * 0.005;
-                            self.apply_zoom_at_point(zoom_delta, hover_pos.x, view_rect);
-                            self.user_scrolled_since_play = true;
-                            zoom_handled = true;
-                        }
-                    }
-                }
+            let zoom_factor = super::scroll_zoom_factor(ui);
+            if zoom_factor != 1.0 {
+                self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, view_rect);
+                self.user_scrolled_since_play = true;
             }
 
-            if !zoom_handled {
-                let scroll = ui.input(|i| i.smooth_scroll_delta);
-                if scroll.x.abs() > 0.0 {
-                    self.viewport_start_time -= (scroll.x / self.pixels_per_second) as f64;
-                    self.viewport_start_time = self.viewport_start_time.max(0.0);
-                    self.user_scrolled_since_play = true;
-                }
-                if scroll.y.abs() > 0.0 {
-                    self.scroll_y -= scroll.y;
-                    let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_rect.height();
-                    self.scroll_y = self.scroll_y.clamp(0.0, max_scroll.max(0.0));
-                }
+            let scroll = super::scroll_pan_delta(ui);
+            if scroll.x != 0.0 {
+                self.viewport_start_time =
+                    (self.viewport_start_time - (scroll.x / self.pixels_per_second) as f64).max(0.0);
+                self.user_scrolled_since_play = true;
+            }
+            if scroll.y != 0.0 {
+                let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_rect.height();
+                self.scroll_y = (self.scroll_y - scroll.y).clamp(0.0, max_scroll.max(0.0));
             }
         }
 
@@ -2592,6 +2591,9 @@ impl PianoRollPane {
 
         // Keyboard on top (same as MIDI mode)
         self.render_keyboard(&painter, keyboard_rect);
+
+        let content_end = clip_infos.iter().map(|c| c.1 + c.3).fold(0.0, f64::max);
+        self.show_scrollbars(ui, &scrollbars, path, view_rect, content_end);
 
         // Auto-scroll during playback: pin playhead to center of viewport
         if *shared.is_playing && self.auto_scroll_enabled && !self.user_scrolled_since_play {
@@ -2610,15 +2612,21 @@ impl PianoRollPane {
 
     fn render_empty_state(&self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(30, 30, 35));
+        painter.rect_filled(rect, 0.0, crate::theme::color(painter.ctx(), "piano-roll-empty-bg"));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "Select a MIDI or audio layer to view",
             FontId::proportional(14.0),
-            Color32::from_gray(100),
+            crate::theme::color(painter.ctx(), "text-faint"),
         );
     }
+}
+
+/// Grid lines and labels: white over a dark background, black over a light one
+fn grid_ink(painter: &egui::Painter, alpha: u8) -> Color32 {
+    let ink = crate::theme::color(painter.ctx(), "piano-roll-ink");
+    Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha)
 }
 
 impl PaneRenderer for PianoRollPane {
@@ -2782,7 +2790,6 @@ impl PaneRenderer for PianoRollPane {
             // Snap-to dropdown — only in Measures mode
             let doc = shared.action_executor.document();
             let is_measures = doc.timeline_mode == lightningbeam_core::document::TimelineMode::Measures;
-            let tempo_map = doc.tempo_map();
             let _ = doc;
 
             if is_measures {
@@ -2795,7 +2802,7 @@ impl PaneRenderer for PianoRollPane {
                                 let sel: Vec<&ResolvedNote> = self.selected_note_indices.iter()
                                     .filter_map(|&i| resolved.get(i))
                                     .collect();
-                                self.snap_value = detect_snap(&sel, tempo_map);
+                                self.snap_value = detect_snap(&sel);
                             }
                         }
                     }
@@ -2826,11 +2833,12 @@ impl PaneRenderer for PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
-        _path: &NodePath,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
         // Determine mode based on active layer type
         let layer_id = *shared.active_layer_id;
+        self.tempo_map = shared.action_executor.document().tempo_map().clone();
 
         let mode = layer_id.and_then(|id| {
             let document = shared.action_executor.document();
@@ -2841,13 +2849,67 @@ impl PaneRenderer for PianoRollPane {
         });
 
         match mode {
-            Some(AudioLayerType::Midi) => self.render_midi_mode(ui, rect, shared),
-            Some(AudioLayerType::Sampled) => self.render_spectrogram_mode(ui, rect, shared),
+            Some(AudioLayerType::Midi) => self.render_midi_mode(ui, rect, path, shared),
+            Some(AudioLayerType::Sampled) => self.render_spectrogram_mode(ui, rect, path, shared),
             None => self.render_empty_state(ui, rect),
         }
     }
 
     fn name(&self) -> &str {
         "Piano Roll"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRID: Rect = Rect { min: pos2(60.0, 0.0), max: pos2(1060.0, 400.0) };
+
+    fn pane(tempo_map: daw_backend::TempoMap) -> PianoRollPane {
+        PianoRollPane { tempo_map, viewport_start_time: 1.0, ..PianoRollPane::new() }
+    }
+
+    #[test]
+    fn notes_line_up_with_the_playhead_at_any_tempo() {
+        // 90 BPM, then 180 from beat 6 (4 s)
+        let pane = pane(daw_backend::TempoMap::from_keyframes(&[(0.0, 90.0), (6.0, 180.0)]));
+        for (beat, seconds) in [(3.0, 2.0), (6.0, 4.0), (12.0, 6.0)] {
+            let playhead = pane.time_to_x(seconds, GRID);
+            assert!((pane.note_rect(beat, 1.0, 60, GRID).min.x - playhead).abs() < 0.01);
+            assert!((pane.x_to_beat(playhead, GRID) - beat).abs() < 1e-4);
+        }
+        // Beat 5 to 9 spans the tempo change: 2/3 s, then 1 s
+        assert!((pane.note_rect(5.0, 4.0, 60, GRID).width() - 500.0 / 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn grid_lines_fall_on_beats() {
+        let pane = pane(daw_backend::TempoMap::constant(90.0));
+        let time_sig = lightningbeam_core::document::TimeSignature { numerator: 4, denominator: 4 };
+        // 66.7 px per beat is too tight, so every other beat; the view is seconds 1 to 11
+        let expected: Vec<f64> = (1..=8).map(|i| i as f64 * 2.0).collect();
+        assert_eq!(pane.grid_beats(GRID, &time_sig), expected);
+    }
+
+    #[test]
+    fn snapping_is_in_beats() {
+        assert_eq!(snap_to_value(2.9, SnapValue::Quarter), 3.0);
+        assert_eq!(snap_to_value(2.9, SnapValue::Half), 2.0);
+        assert_eq!(snap_to_value(0.3, SnapValue::Sixteenth), 0.25);
+    }
+
+    #[test]
+    fn pasting_lands_inside_the_clip() {
+        assert_eq!(paste_offset(10.0, 8.0, 4.0), 2.0);
+        assert_eq!(paste_offset(5.0, 8.0, 4.0), 0.0, "before the clip");
+        assert_eq!(paste_offset(12.0, 8.0, 4.0), 0.0, "after the clip");
+    }
+
+    #[test]
+    fn pasted_notes_are_found_among_later_ones() {
+        let note = |start_time, note| ResolvedNote { note, channel: 0, start_time, duration: 1.0, velocity: 100 };
+        let resolved = [note(0.0, 60), note(1.0, 62), note(1.0, 64), note(3.0, 62)];
+        assert_eq!(indices_of_notes(&resolved, &[(1.0, 62), (3.0, 62)]), HashSet::from([1, 3]));
     }
 }

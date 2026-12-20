@@ -14,7 +14,7 @@
 :root {
   /* Semantic text colors */
   --text-primary: #0f0f0f;
-  --text-secondary: #666;
+  --text-secondary: #4d4d4d;
   --text-tertiary: #999;
   --text-disabled: #bbb;
   --text-on-accent: #fff;
@@ -51,8 +51,8 @@
   --accent-active: #2a5cc8;
 
   /* Grid */
-  --grid-bg: #555;
-  --grid-hover: #666;
+  --grid-bg: #f4f4f4;
+  --grid-hover: #ffffff;
 
   /* Layer type colors */
   --layer-vector: #ffb464;
@@ -81,14 +81,139 @@
   --piano-sustain-off: #808080;
 
   /* Toolbar */
-  --tool-selected-bg: #466496;
-  --tool-unselected-bg: #999;
-  --tool-hover-border: #b4b4b4;
+  --tool-selected-bg: #a9c1ee;
+  --tool-unselected-bg: #e8e8e8;
+  --tool-hover-border: #777;
   --tool-selected-border: #6496ff;
-  --tool-arrow-color: #c8c8c8;
+  --tool-arrow-color: #333;
   --color-swatch-border: #555;
   --checkerboard-light: #b4b4b4;
   --checkerboard-dark: #787878;
+
+  /* Text that should recede */
+  --text-faint: #484848;
+  --error-text: #b3201f;
+  --warning-text: #8a5a00;
+  --info-text: #2456b8;
+
+  /* Custom-drawn controls */
+  --control-bg: #dddddd;
+  --control-bg-hover: #eeeeee;
+  --control-text: #1e1e1e;
+  --control-hover-border: #777777;
+  --icon-inactive: #666666;
+  --indicator: #000000;
+  --divider: #999999;
+  --divider-hover: #666666;
+  --slider-rail: #999999;
+  --slider-ghost-knob: #f0f0f0;
+  --input-bg: #ffffff;
+  --input-bg-focus: #ffffff;
+  --input-border: #999999;
+  --input-border-focus: #396cd8;
+  --input-placeholder: #777777;
+
+  /* Start screen */
+  --card-bg: #eceef1;
+  --card-bg-hover: #ffffff;
+  --card-border: #8a909a;
+  --card-icon: #444444;
+  --card-title: #0f0f0f;
+  --list-item-bg: #eceef1;
+  --list-item-bg-hover: #ffffff;
+
+  /* Pane chrome */
+  --pane-chrome-bg: #dddddd;
+  --pane-border: #999999;
+  --pane-separator: #bbbbbb;
+  --pane-button-bg: #f2f2f2c8;
+  --tab-strip-bg: #f2f2f2c8;
+  --tab-active-bg: #a9c1eee6;
+  --tab-active-divider: #6f93e0b4;
+  --tab-divider: #bbbbbb;
+  --tab-hover-overlay: #396cd830;
+
+  /* Timeline */
+  --timeline-tick: #555555;
+  --timeline-tick-minor: #777777;
+  --ruler-tick-measure: #222222;
+  --ruler-tick-beat: #555555;
+  --ruler-tick-minor: #777777;
+  --timeline-separator: #888888;
+  --timeline-grid-line: #c4c4c4;
+  --timeline-grid-beat: #d0d0d0;
+  --timeline-grid-measure: #a0a0a0;
+  --frame-shade: #0000000c;
+  --timeline-button-bg: #eeeeee;
+  --timeline-control-text: #444444;
+  --timeline-triangle: #333333;
+  --cycle-lane: #999999;
+  --cycle-active: #8a6200;
+  --metronome-active: #1f5fb8;
+  --vu-meter-bg: #777777;
+  --group-gutter: #8cc8c8;
+  --group-bar-text: #003c3c;
+  --group-bar-text-selected: #002222;
+  --automation-lane-bg: #d4d4d8;
+  --automation-lane-indent: #bbbbc0;
+  --automation-lane-separator: #aaaaaa;
+  --curve-bg: #f0f0f2e6;
+  --curve-zero-line: #00000050;
+
+  /* Asset library */
+  --asset-bg: #eeeeee;
+  --asset-header-bg: #dddddd;
+  --asset-tabs-bg: #cccccc;
+  --asset-tab-selected: #f2f2f2;
+  --asset-item-bg: #ffffff;
+  --asset-item-bg-hover: #e3eaf9;
+  --asset-item-bg-selected: #bfd1f5;
+  --asset-item-bg-dragging: #a9c1ee;
+  --asset-folder-bg-hover: #e3eaf9;
+  --asset-folder-bg-drop: #a9c1ee;
+  --asset-folder-border-drop: #396cd8;
+  --asset-toggle-hover: #eeeeee;
+  --asset-toggle-selected: #a9c1ee;
+  --asset-toggle-text-selected: #0f0f0f;
+  --asset-label: #3c3c3c;
+  --asset-search-label: #333333;
+  --asset-link-hover: #2456b8;
+  --asset-breadcrumb-separator: #888888;
+  --drag-preview-bg: #f8f8f8dc;
+  --thumbnail-bg: #dcdcdcc8;
+  --thumbnail-content: #2e8b2e;
+
+  /* Piano roll */
+  --piano-roll-bg: #f6f6f6;
+  --piano-roll-empty-bg: #f6f6f6;
+  --piano-roll-keyboard-bg: #999999;
+  --piano-roll-ink: #000000;
+  --piano-roll-column: #cccccc;
+
+  /* Node editor and other panes */
+  --node-graph-bg: #e4e4e4;
+  --node-graph-grid: #cccccc;
+  --node-graph-border: #999999;
+  --minimap-bg: #ffffffa0;
+  --shader-editor-bg: #f6f6f6;
+  --outliner-bg: #f6f6f6;
+
+  /* Scopes and step grids on nodes. Scripts draw their own colors, expecting a dark canvas. */
+  --display-bg: #f4f4f4;
+  --display-line: #d0d0d0;
+  --display-grid: #c8c8c8;
+  --display-grid-strong: #888888;
+  --display-label: #555555;
+  --script-canvas-bg: #1a1a1a;
+
+  /* Brush presets. Their previews are pale strokes, darkened by the tint on a light background. */
+  --preset-bg: #ffffff;
+  --preset-bg-hover: #e3eaf9;
+  --preset-bg-selected: #bfd1f5;
+  --preset-border-selected: #396cd8;
+  --preset-text: #444444;
+  --preset-text-selected: #1f4a9c;
+  --preset-preview-tint: #3a4456;
 
   /* Dimensions */
   --header-height: 40px;
@@ -176,6 +301,131 @@
     --color-swatch-border: #505050;
     --checkerboard-light: #b4b4b4;
     --checkerboard-dark: #787878;
+
+    /* Text that should recede */
+    --text-faint: #787878;
+    --error-text: #ff6464;
+    --warning-text: #ffb432;
+    --info-text: #6496ff;
+
+    /* Custom-drawn controls */
+    --control-bg: #2a2a2a;
+    --control-bg-hover: #424242;
+    --control-text: #dcdcdc;
+    --control-hover-border: #b4b4b4;
+    --icon-inactive: #8c8c8c;
+    --indicator: #ffffff;
+    --divider: #3c3c3c;
+    --divider-hover: #787878;
+    --slider-rail: #5a5a5a;
+    --slider-ghost-knob: #d2d2d2;
+    --input-bg: #28282d;
+    --input-bg-focus: #323237;
+    --input-border: #3c3c41;
+    --input-border-focus: #6496ff;
+    --input-placeholder: #646464;
+
+    /* Start screen */
+    --card-bg: #2d323a;
+    --card-bg-hover: #373c46;
+    --card-border: #50555f;
+    --card-icon: #c8c8c8;
+    --card-title: #ffffff;
+    --list-item-bg: #373c46;
+    --list-item-bg-hover: #464b55;
+
+    /* Pane chrome */
+    --pane-chrome-bg: #232323;
+    --pane-border: #505050;
+    --pane-separator: #323232;
+    --pane-button-bg: #323232c8;
+    --tab-strip-bg: #404040c8;
+    --tab-active-bg: #4364a6e6;
+    --tab-active-divider: #719cf1b4;
+    --tab-divider: #464646;
+    --tab-hover-overlay: #636363b4;
+
+    /* Timeline */
+    --timeline-tick: #646464;
+    --timeline-tick-minor: #3c3c3c;
+    --ruler-tick-measure: #8c8c8c;
+    --ruler-tick-beat: #505050;
+    --ruler-tick-minor: #323232;
+    --timeline-separator: #141414;
+    --timeline-grid-line: #1e1e1e;
+    --timeline-grid-beat: #191919;
+    --timeline-grid-measure: #2d2d2d;
+    --frame-shade: #ffffff08;
+    --timeline-button-bg: #282828;
+    --timeline-control-text: #8c8c8c;
+    --timeline-triangle: #b4b4b4;
+    --cycle-lane: #303030;
+    --cycle-active: #e6be3c;
+    --metronome-active: #64b4ff;
+    --vu-meter-bg: #1e1e1e;
+    --group-gutter: #003232;
+    --group-bar-text: #64dcdc;
+    --group-bar-text-selected: #96ffff;
+    --automation-lane-bg: #19191e;
+    --automation-lane-indent: #0f0f14;
+    --automation-lane-separator: #1e1e1e;
+    --curve-bg: #16161ce6;
+    --curve-zero-line: #aaaaaa78;
+
+    /* Asset library */
+    --asset-bg: #191919;
+    --asset-header-bg: #1e1e1e;
+    --asset-tabs-bg: #282828;
+    --asset-tab-selected: #3c3c3c;
+    --asset-item-bg: #232323;
+    --asset-item-bg-hover: #2d2d2d;
+    --asset-item-bg-selected: #3c5064;
+    --asset-item-bg-dragging: #506478;
+    --asset-folder-bg-hover: #323232;
+    --asset-folder-bg-drop: #3c648c;
+    --asset-folder-border-drop: #64b4ff;
+    --asset-toggle-hover: #323232;
+    --asset-toggle-selected: #465a6e;
+    --asset-toggle-text-selected: #ffffff;
+    --asset-label: #969696;
+    --asset-search-label: #b4b4b4;
+    --asset-link-hover: #6496ff;
+    --asset-breadcrumb-separator: #646464;
+    --drag-preview-bg: #3c3c3cdc;
+    --thumbnail-bg: #282828c8;
+    --thumbnail-content: #64c864;
+
+    /* Piano roll */
+    --piano-roll-bg: #1e1e23;
+    --piano-roll-empty-bg: #1e1e23;
+    --piano-roll-keyboard-bg: #28282d;
+    --piano-roll-ink: #ffffff;
+    --piano-roll-column: #373737;
+
+    /* Node editor and other panes */
+    --node-graph-bg: #2d2d2d;
+    --node-graph-grid: #373737;
+    --node-graph-border: #4d4d4d;
+    --minimap-bg: #00000078;
+    --shader-editor-bg: #19191e;
+    --outliner-bg: #283219;
+
+    /* Scopes and step grids on nodes. Scripts draw their own colors, expecting a dark canvas. */
+    --display-bg: #1a1a1a;
+    --display-line: #2a2a2a;
+    --display-grid: #333333;
+    --display-grid-strong: #555555;
+    --display-label: #999999;
+    --script-canvas-bg: #1a1a1a;
+
+    /* Brush presets. Their previews are pale strokes, darkened by the tint on a light background. */
+    --preset-bg: #20242c;
+    --preset-bg-hover: #2d323e;
+    --preset-bg-selected: #2d415f;
+    --preset-border-selected: #508cdc;
+    --preset-text: #a0a0a0;
+    --preset-text-selected: #8cbeff;
+    --preset-preview-tint: #ffffff;
   }
 }
 
@@ -233,20 +483,20 @@
 }
 
 #node-editor {
-  background-color: #2d2d2d;
-  border-color: #4d4d4d;
+  background-color: var(--node-graph-bg);
+  border-color: var(--node-graph-border);
 }
 
 #shader-editor {
-  background-color: #19191e;
+  background-color: var(--shader-editor-bg);
 }
 
 #outliner {
-  background-color: #283219;
+  background-color: var(--outliner-bg);
 }
 
 #piano-roll {
-  background-color: #1e1e23;
+  background-color: var(--piano-roll-bg);
 }
 
 /* ============================================
@@ -286,8 +536,124 @@
   background-color: var(--foreground-color);
 }
 
-.timeline-note {
+.timeline-note,
+.timeline-midi-note {
   background-color: #000000;
+}
+
+#timeline .ruler-tick {
+  color: var(--timeline-tick);
+}
+
+#timeline .ruler-tick-minor {
+  color: var(--timeline-tick-minor);
+}
+
+#timeline .separator {
+  border-color: var(--timeline-separator);
+}
+
+#timeline .grid-line {
+  border-color: var(--timeline-grid-line);
+}
+
+#timeline .grid-line.beat {
+  border-color: var(--timeline-grid-beat);
+}
+
+#timeline .grid-line.measure {
+  border-color: var(--timeline-grid-measure);
+}
+
+#timeline .slider-icon,
+#timeline .gain-label {
+  color: var(--timeline-control-text);
+}
+
+/* Where the other selected layers' sliders sit, shown while gang-dragging a header slider. */
+#timeline .slider-ghost-knob {
+  background-color: var(--slider-ghost-knob);
+}
+
+#timeline .collapse-triangle {
+  color: var(--timeline-triangle);
+}
+
+#timeline .cycle-lane {
+  background-color: var(--cycle-lane);
+}
+
+#timeline .cycle-region {
+  background-color: #e6be3c;
+}
+
+#timeline .btn-toggle {
+  background-color: var(--timeline-button-bg);
+}
+
+#timeline .btn-hidden.active {
+  background-color: #78787864;
+}
+
+#timeline .btn-toggle.active,
+#timeline .btn-solo.active {
+  background-color: #64c86464;
+}
+
+#timeline .btn-mute.active {
+  background-color: #ff646464;
+}
+
+#timeline .btn-lock.active {
+  background-color: #c8966464;
+}
+
+#timeline .vu-meter-bg {
+  background-color: var(--vu-meter-bg);
+}
+
+#timeline .vu-meter.normal {
+  background-color: #32c850;
+}
+
+#timeline .vu-meter.warn {
+  background-color: #dcc832;
+}
+
+#timeline .vu-meter.clip {
+  background-color: #dc3232;
+}
+
+#timeline .group-gutter {
+  background-color: var(--group-gutter);
+}
+
+#timeline .group-accent {
+  background-color: var(--layer-group);
+}
+
+#timeline .group-bar {
+  background-color: #009696;
+  color: var(--group-bar-text);
+}
+
+#timeline .group-bar.selected {
+  background-color: #1ebebe;
+  color: var(--group-bar-text-selected);
+}
+
+#timeline .keyframe-diamond {
+  background-color: #ffdc64;
+  border-color: #b49632;
+}
+
+#timeline .take-badge {
+  background-color: #00000096;
+  color: #ffffff;
+}
+
+#timeline .take-badge:hover {
+  background-color: #000000d2;
 }
 
 /* Layer type badges */
@@ -320,6 +686,97 @@
 }
 
 /* ============================================
+   ASSET LIBRARY
+   ============================================ */
+
+.panel-header {
+  background-color: var(--asset-header-bg);
+}
+
+.panel-content {
+  background-color: var(--asset-bg);
+}
+
+.category-tabs {
+  background-color: var(--asset-tabs-bg);
+}
+
+#asset-library .item,
+#asset-library .folder-item {
+  background-color: var(--asset-item-bg);
+}
+
+#asset-library .item.hover {
+  background-color: var(--asset-item-bg-hover);
+}
+
+#asset-library .item.selected {
+  background-color: var(--asset-item-bg-selected);
+}
+
+#asset-library .item.dragging {
+  background-color: var(--asset-item-bg-dragging);
+}
+
+#asset-library .folder-item.hover {
+  background-color: var(--asset-folder-bg-hover);
+}
+
+#asset-library .folder-item.drop-target {
+  background-color: var(--asset-folder-bg-drop);
+  border-color: var(--asset-folder-border-drop);
+}
+
+#asset-library .folder-item .name {
+  color: var(--text-primary);
+}
+
+#asset-library .folder-item .count {
+  color: var(--asset-label);
+}
+
+#asset-library .view-toggle {
+  color: var(--asset-label);
+}
+
+#asset-library .view-toggle.hover {
+  background-color: var(--asset-toggle-hover);
+}
+
+#asset-library .view-toggle.selected {
+  background-color: var(--asset-toggle-selected);
+  color: var(--asset-toggle-text-selected);
+}
+
+#asset-library .category-tab {
+  color: var(--asset-label);
+}
+
+#asset-library .category-tab.selected {
+  background-color: var(--asset-tab-selected);
+}
+
+#asset-library .search-label {
+  color: var(--asset-search-label);
+}
+
+#asset-library .breadcrumb {
+  color: var(--asset-label);
+}
+
+#asset-library .breadcrumb.hover {
+  color: var(--asset-link-hover);
+}
+
+#asset-library .breadcrumb.active {
+  color: var(--text-primary);
+}
+
+#asset-library .breadcrumb-separator {
+  color: var(--asset-breadcrumb-separator);
+}
+
+/* ============================================
    BUTTONS
    ============================================ */
 
@@ -341,10 +798,12 @@
 /* Tool buttons */
 .tool-button {
   background-color: var(--tool-unselected-bg);
+  color: var(--control-text);
 }
 
 .tool-button.selected {
   background-color: var(--tool-selected-bg);
+  border-color: var(--tool-selected-border);
 }
 
 .tool-button.hover {
@@ -388,24 +847,29 @@
    ============================================ */
 
 .pane-chrome {
-  background-color: #232323;
-  border-color: #505050;
+  background-color: var(--pane-chrome-bg);
+  border-color: var(--pane-border);
 }
 
 .pane-chrome-separator {
-  border-color: #323232;
+  border-color: var(--pane-separator);
 }
 
 .pane-icon-button {
-  background-color: #323232c8;
+  background-color: var(--pane-button-bg);
 }
 
 /* ============================================
    NODE EDITOR
    ============================================ */
 
-#node-editor .grid {
-  background-color: #373737;
+#node-editor .grid,
+.node-graph-grid {
+  background-color: var(--node-graph-grid);
+}
+
+.node-graph-background {
+  background-color: var(--node-graph-bg);
 }
 
 /* ============================================

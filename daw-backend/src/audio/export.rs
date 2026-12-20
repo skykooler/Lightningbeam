@@ -17,6 +17,8 @@ pub enum ExportFormat {
     Flac,
     Mp3,
     Aac,
+    /// Always encoded at 48 kHz, whatever `sample_rate` says
+    Opus,
 }
 
 impl ExportFormat {
@@ -27,6 +29,7 @@ impl ExportFormat {
             ExportFormat::Flac => "flac",
             ExportFormat::Mp3 => "mp3",
             ExportFormat::Aac => "m4a",
+            ExportFormat::Opus => "opus",
         }
     }
 }
@@ -148,7 +151,11 @@ pub fn export_audio<P: AsRef<Path>>(
             export_mp3(project, pool, settings, output_path, event_tx)
         }
         ExportFormat::Aac => {
-            export_aac(project, pool, settings, output_path, event_tx)
+            export_float_codec(project, pool, settings, output_path, event_tx, FloatCodec::Aac)
+        }
+        ExportFormat::Opus => {
+            let settings = ExportSettings { sample_rate: 48000, ..settings.clone() };
+            export_float_codec(project, pool, &settings, output_path, event_tx, FloatCodec::Opus)
         }
     };
 
@@ -640,20 +647,36 @@ fn export_mp3<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Export audio as AAC using FFmpeg (streaming - render and encode simultaneously)
-fn export_aac<P: AsRef<Path>>(
-    project: &mut Project,
-    pool: &AudioPool,
+/// Codecs fed with floating-point samples
+#[derive(Debug, Clone, Copy)]
+enum FloatCodec {
+    Aac,
+    Opus,
+}
+
+/// Create the output file and an opened encoder for it, with the header already written
+fn open_float_codec<P: AsRef<Path>>(
     settings: &ExportSettings,
     output_path: P,
-    mut event_tx: Option<&mut rtrb::Producer<AudioEvent>>,
-) -> Result<(), String> {
-    // Initialize FFmpeg
+    codec: FloatCodec,
+) -> Result<(ffmpeg_next::encoder::Audio, ffmpeg_next::format::context::Output), String> {
+    use ffmpeg_next::format::{sample::Type, Sample};
+
     ffmpeg_next::init().map_err(|e| format!("Failed to initialize FFmpeg: {}", e))?;
 
-    // Set up FFmpeg encoder
-    let encoder_codec = ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::AAC)
-        .ok_or("AAC encoder not found")?;
+    let (encoder_codec, sample_format, max_kbps) = match codec {
+        FloatCodec::Aac => (
+            ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::AAC).ok_or("AAC encoder not found")?,
+            Sample::F32(Type::Planar),
+            u32::MAX,
+        ),
+        // By name: FFmpeg's own "opus" encoder is experimental and refuses to open by default
+        FloatCodec::Opus => (
+            ffmpeg_next::encoder::find_by_name("libopus").ok_or("Opus encoder (libopus) not found")?,
+            Sample::F32(Type::Packed),
+            256 * settings.channels, // libopus rejects anything higher
+        ),
+    };
 
     let mut output = ffmpeg_next::format::output(&output_path)
         .map_err(|e| format!("Failed to create output file: {}", e))?;
@@ -663,20 +686,14 @@ fn export_aac<P: AsRef<Path>>(
         .audio()
         .map_err(|e| format!("Failed to create encoder: {}", e))?;
 
-    let channel_layout = match settings.channels {
-        1 => ffmpeg_next::channel_layout::ChannelLayout::MONO,
-        2 => ffmpeg_next::channel_layout::ChannelLayout::STEREO,
-        _ => return Err(format!("Unsupported channel count: {}", settings.channels)),
-    };
-
     encoder.set_rate(settings.sample_rate as i32);
-    encoder.set_channel_layout(channel_layout);
-    encoder.set_format(ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Planar));
-    encoder.set_bit_rate((settings.mp3_bitrate * 1000) as usize);
+    encoder.set_channel_layout(channel_layout(settings.channels)?);
+    encoder.set_format(sample_format);
+    encoder.set_bit_rate((settings.mp3_bitrate.min(max_kbps) * 1000) as usize);
     encoder.set_time_base(ffmpeg_next::Rational(1, settings.sample_rate as i32));
 
-    let mut encoder = encoder.open_as(encoder_codec)
-        .map_err(|e| format!("Failed to open AAC encoder: {}", e))?;
+    let encoder = encoder.open_as(encoder_codec)
+        .map_err(|e| format!("Failed to open {:?} encoder: {}", codec, e))?;
 
     {
         let mut stream = output.add_stream(encoder_codec)
@@ -687,6 +704,29 @@ fn export_aac<P: AsRef<Path>>(
     apply_metadata(&mut output, &settings.metadata);
     output.write_header()
         .map_err(|e| format!("Failed to write header: {}", e))?;
+
+    Ok((encoder, output))
+}
+
+fn channel_layout(channels: u32) -> Result<ffmpeg_next::channel_layout::ChannelLayout, String> {
+    match channels {
+        1 => Ok(ffmpeg_next::channel_layout::ChannelLayout::MONO),
+        2 => Ok(ffmpeg_next::channel_layout::ChannelLayout::STEREO),
+        _ => Err(format!("Unsupported channel count: {}", channels)),
+    }
+}
+
+/// Export audio as AAC or Opus using FFmpeg (streaming - render and encode simultaneously)
+fn export_float_codec<P: AsRef<Path>>(
+    project: &mut Project,
+    pool: &AudioPool,
+    settings: &ExportSettings,
+    output_path: P,
+    mut event_tx: Option<&mut rtrb::Producer<AudioEvent>>,
+    codec: FloatCodec,
+) -> Result<(), String> {
+    let channel_layout = channel_layout(settings.channels)?;
+    let (mut encoder, mut output) = open_float_codec(settings, output_path, codec)?;
 
     // Calculate rendering parameters
     let duration = settings.end_time - settings.start_time;
@@ -704,7 +744,7 @@ fn export_aac<P: AsRef<Path>>(
     let encoder_frame_size = if encoder_frame_size > 0 {
         encoder_frame_size
     } else {
-        1024 // Default AAC frame size
+        1024 // Default AAC frame size (Opus always reports one)
     };
 
     // Sample buffer to accumulate samples until we have complete frames
@@ -754,7 +794,7 @@ fn export_aac<P: AsRef<Path>>(
             let planar_f32 = convert_chunk_to_planar_f32(&frame_samples, settings.channels);
 
             // Encode this frame
-            encode_complete_frame_aac(
+            encode_complete_frame_float(
                 &mut encoder,
                 &mut output,
                 &planar_f32,
@@ -784,7 +824,7 @@ fn export_aac<P: AsRef<Path>>(
         let planar_f32 = convert_chunk_to_planar_f32(&sample_buffer, settings.channels);
         let final_frame_size = sample_buffer.len() / settings.channels as usize;
 
-        encode_complete_frame_aac(
+        encode_complete_frame_float(
             &mut encoder,
             &mut output,
             &planar_f32,
@@ -912,8 +952,8 @@ fn encode_complete_frame_mp3(
     Ok(())
 }
 
-/// Encode a single complete frame of planar f32 samples to AAC
-fn encode_complete_frame_aac(
+/// Encode a single complete frame of f32 samples (given as planes) to AAC or Opus
+fn encode_complete_frame_float(
     encoder: &mut ffmpeg_next::encoder::Audio,
     output: &mut ffmpeg_next::format::context::Output,
     planar_samples: &[Vec<f32>],
@@ -930,7 +970,7 @@ fn encode_complete_frame_aac(
 
     // Create audio frame
     let mut frame = ffmpeg_next::frame::Audio::new(
-        ffmpeg_next::format::Sample::F32(ffmpeg_next::format::sample::Type::Planar),
+        encoder.format(),
         num_frames,
         channel_layout,
     );
@@ -946,9 +986,20 @@ fn encode_complete_frame_aac(
     // Use plane_mut::<f32> instead of data_mut — data_mut(ch) is buggy for planar audio:
     // FFmpeg only sets linesize[0], so data_mut returns 0-length slices for ch > 0.
     // plane_mut uses self.samples() for the length, which is correct for all planes.
-    for ch in 0..channels {
-        let plane = frame.plane_mut::<f32>(ch);
-        plane.copy_from_slice(&planar_samples[ch]);
+    if frame.is_packed() {
+        // Interleaved (Opus)
+        let data = frame.data_mut(0);
+        for (ch, samples) in planar_samples.iter().enumerate() {
+            for (i, sample) in samples.iter().enumerate() {
+                let at = (i * channels + ch) * 4;
+                data[at..at + 4].copy_from_slice(&sample.to_ne_bytes());
+            }
+        }
+    } else {
+        for ch in 0..channels {
+            let plane = frame.plane_mut::<f32>(ch);
+            plane.copy_from_slice(&planar_samples[ch]);
+        }
     }
 
     encoder.send_frame(&frame)
@@ -965,9 +1016,13 @@ fn receive_and_write_packets(
     output: &mut ffmpeg_next::format::context::Output,
 ) -> Result<(), String> {
     let mut encoded = ffmpeg_next::Packet::empty();
+    let encoder_tb = encoder.time_base();
+    let stream_tb = output.stream(0).ok_or("No output stream")?.time_base();
 
     while encoder.receive_packet(&mut encoded).is_ok() {
         encoded.set_stream(0);
+        // The container picks its own time base (e.g. 1/1000 for WebM)
+        encoded.rescale_ts(encoder_tb, stream_tb);
         encoded.write_interleaved(output)
             .map_err(|e| format!("Failed to write packet: {}", e))?;
     }
@@ -1027,6 +1082,59 @@ mod tests {
         assert!(s.contains("Test Title"), "title tag missing from FLAC");
         assert!(s.contains("Test Artist"), "artist tag missing from FLAC");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// AAC wants planar samples and Opus interleaved, so feed a tone to the left channel only and
+    /// check that it comes back there, at full length and level.
+    #[test]
+    fn float_codecs_keep_channels_and_length() {
+        for (codec, ext) in [(FloatCodec::Aac, "m4a"), (FloatCodec::Opus, "webm")] {
+            let mut settings = tagged_settings(ExportFormat::Aac);
+            settings.mp3_bitrate = 320;
+            let path = std::env::temp_dir().join(format!("lb_be_float_{}.{ext}", std::process::id()));
+            let (mut encoder, mut output) = open_float_codec(&settings, &path, codec).unwrap();
+            let frame = encoder.frame_size() as usize;
+            let frames = 48000 / frame;
+            for n in 0..frames {
+                let tone = (0..frame)
+                    .map(|i| ((n * frame + i) as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 0.5)
+                    .collect();
+                encode_complete_frame_float(
+                    &mut encoder, &mut output, &[tone, vec![0.0; frame]], frame, 48000,
+                    channel_layout(2).unwrap(), (n * frame) as i64,
+                ).unwrap();
+            }
+            encoder.send_eof().unwrap();
+            receive_and_write_packets(&mut encoder, &mut output).unwrap();
+            output.write_trailer().unwrap();
+            drop(output);
+
+            let mut input = ffmpeg_next::format::input(&path).unwrap();
+            let params = input.streams().best(ffmpeg_next::media::Type::Audio).unwrap().parameters();
+            let mut dec = ffmpeg_next::codec::Context::from_parameters(params).unwrap().decoder().audio().unwrap();
+            let mut decoded = ffmpeg_next::frame::Audio::empty();
+            let (mut count, mut energy) = (0usize, [0f64; 2]);
+            let mut take = |f: &ffmpeg_next::frame::Audio| {
+                assert!(f.is_planar(), "{codec:?}: decoder output should be planar");
+                for ch in 0..2 {
+                    energy[ch] += f.plane::<f32>(ch).iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
+                }
+                count += f.samples();
+            };
+            for (_, packet) in input.packets() {
+                dec.send_packet(&packet).unwrap();
+                while dec.receive_frame(&mut decoded).is_ok() { take(&decoded); }
+            }
+            dec.send_eof().unwrap();
+            while dec.receive_frame(&mut decoded).is_ok() { take(&decoded); }
+            std::fs::remove_file(&path).ok();
+
+            let rms = energy.map(|e| (e / count as f64).sqrt());
+            println!("{codec:?}: {count} samples, rms {rms:?}");
+            assert!(count.abs_diff(frames * frame) <= 2048, "{codec:?}: {count} samples");
+            assert!((rms[0] - 0.354).abs() < 0.03, "{codec:?}: left channel rms {}", rms[0]);
+            assert!(rms[1] < 0.01, "{codec:?}: tone leaked into the right channel, rms {}", rms[1]);
+        }
     }
 
     /// WAV export keeps a valid RIFF container and gains a LIST/INFO tag chunk with a fixed-up size.

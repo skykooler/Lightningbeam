@@ -16,6 +16,8 @@ pub mod bezpath_editing;
 pub mod object;
 pub mod layer;
 pub mod layer_tree;
+pub mod skeleton;
+pub mod skinning;
 pub mod clip;
 pub mod asset_folder;
 pub mod instance_group;

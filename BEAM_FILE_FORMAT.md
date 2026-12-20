@@ -290,6 +290,23 @@ not serialized; they are rebuilt on load.
 | `is_video_audio`| `bool`                     | If set, the entry is the audio track of a video. Referenced when the video is external; when the video is **packed**, `media_id` points at the video's `Video` row and the audio streams from that same blob. `#[serde(default, skip_if=false)]`. |
 | `waveform_blob` | (transient)                | `#[serde(skip)]`; carries waveform bytes in memory only. |
 
+### 8.5.1 Amp models in DSP graph presets
+
+Track DSP graphs are stored as presets (`*_graph_preset`), and an `AmpSim` node's entry
+may carry the Neural Amp Modeler model itself so the project does not depend on any
+external file or service:
+
+| Field (on the serialized node) | Type | Role |
+|--------------------------------|------|------|
+| `nam_model_path`               | `Option<string>` | `bundled:<name>` (ships with the app), `tone3000:<tone_id>/<model_id>` (a TONE3000 model), or a file path. |
+| `nam_model_data`               | `Option<{ data_base64, info? }>` | The `.nam` file, base64-encoded, plus opaque attribution JSON (creator, license, source). Absent for bundled models. |
+
+On load, `nam_model_data` takes precedence over `nam_model_path`. Project saves embed every
+non-bundled model; presets saved for sharing embed only the user's own models and never
+TONE3000 ones (see `NamEmbed`), and `.lbins` bundles never embed TONE3000 models. A project
+saved with File ▸ "Save a Copy Without TONE3000 Models" has `nam_model_data` removed from every
+`tone3000:` node (the `nam_model_path` reference stays).
+
 ### 8.6 Media linkage summary
 
 | Media kind         | Referenced from `project.json` by | Media-row id |

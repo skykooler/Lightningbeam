@@ -1,3 +1,35 @@
+# 1.0.11-alpha:
+Changes:
+- Layers can be animated: use the Transform tool to move, rotate and scale any layer (raster, vector or group), and Add Motion Tween to keyframe it and tween between keyframes
+- Raster layers keep a separate transform on each keyframe, so moving a layer at one keyframe no longer moves the others. A motion tween slides, rotates and scales the drawing smoothly between keyframes (the Transform tool locks inside a tween so you edit at the keyframes)
+- New Keyframe on a raster layer now copies the previous keyframe's drawing (and position) instead of inserting a blank one; New Blank Keyframe inserts a blank one
+- The Transform tool shows an open hand, a closed hand while dragging, and resize and rotate cursors
+- Raster layers inside groups now get the same GPU rendering as top-level ones, including layer opacity
+- Amp simulation now supports Neural Amp Modeler A2 models (better sounding and more efficient than A1); slimmable A2 models get a new Quality control to trade quality for CPU
+- Browse and load amp captures from TONE3000 inside the editor: sign in with your own TONE3000 account, browse Trending / Latest / Favorites / Downloaded, and download the model you pick straight into an amp node (desktop; the mobile layout is untested)
+- Amp models are now saved inside your project, so a project keeps working even if the original file moves or TONE3000 changes or disappears; the creator and license travel with the model
+- Presets can include the amp models you loaded yourself (new checkbox in Save Preset). Models downloaded from TONE3000 are never included in presets, instrument bundles or exports, because TONE3000's terms don't allow redistributing them
+- Amp models you load from a file are no longer lost when the file is moved or deleted
+- File ▸ "Save a Copy Without TONE3000 Models…" (shown only while the project contains TONE3000 models) writes a copy that is safe to share: the models are removed but kept as references, so whoever opens it is offered a download. Your open project is not changed
+- Skeletal animation (early, experimental): right-click a group layer to add an armature, draw bones with the Bone tool and pose them by dragging (the pose keyframes as you go), then paint how strongly each bone moves each part of a raster layer. The art bends with the bones, following the mouse while you drag. The detail of the bend follows your painted weights, down to single pixels where they change sharply; Preferences ▸ Advanced ▸ "Bone deformation detail" trades smoothness for speed on slower machines. Vector layers, video export and IK don't use bones yet
+- A single layer can now be grouped (Ctrl+G), not just two or more
+- Layer header sliders: a drag is one undo step, and Shift-drag sets every selected layer while Ctrl-drag moves them all together
+- Node graph: cut, copy, paste and delete nodes, including into and out of voice allocators, keeping their settings, samples and connections; all undoable. Amp models from TONE3000 are left out of copies, as with presets. The arpeggiator can now output MIDI
+- Piano roll: follows the tempo, and copy and paste are fixed
+- Timeline: zoom out as far as hours, with the ruler labelled in minutes and hours
+- Every canvas pane (stage, piano roll, node graph and so on) can be panned without 2D scrolling
+- The window title shows the project's name, and the whole app follows light and dark mode, including the margins around panes
+- macOS: the native menu bar, MIDI devices plugged in after launch are picked up, and a build with the FFmpeg libraries bundled
+- Windows: low-latency audio output
+- Linux ARM builds work again, and the start screen now fits small windows
+
+Bugfixes:
+- A vector layer at 50% opacity rendered at 25% (and 12.5% in software rendering): its opacity was applied more than once
+- Saving or autosaving a project that contained animation keyframes could fail with a "key must be a string" error; existing projects still open
+- Ctrl+O and the other file shortcuts (Ctrl+N, Ctrl+Q, Settings) did nothing on the start screen
+- Long amp model names overflowed the model list; they are now cut off with an ellipsis and the full name shows on hover
+- Video export is fixed, and encoders that were missing from the list are back
+
 # 1.0.10-alpha:
 Changes:
 - Cycle recording: highlight a range on the timeline ruler (the cycle strip, shown when looping is armed) and the transport loops it. Recording round the loop turns each pass into a separate take you can choose between afterwards, and recording again over the same region adds more takes rather than stacking a second clip on top. Starting playback from outside the region jumps to its start

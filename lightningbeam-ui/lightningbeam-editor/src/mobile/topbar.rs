@@ -42,6 +42,10 @@ fn flatten(defs: &'static [MenuDef], prefix: &str, out: &mut Vec<(String, MenuAc
 fn all_commands() -> Vec<(String, MenuAction)> {
     let mut v = Vec::new();
     flatten(MenuItemDef::menu_structure(), "", &mut v);
+    // Same rule as the desktop menu: only offered while the project has TONE3000 models.
+    if !crate::t3k::project_has_tone3000_models() {
+        v.retain(|(_, action)| *action != MenuAction::SaveCopyWithoutTone3000);
+    }
     v
 }
 

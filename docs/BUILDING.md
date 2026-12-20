@@ -159,7 +159,18 @@ cd lightningbeam-ui
 cargo build --release
 ```
 
-**Note**: Windows uses WASAPI for audio I/O (via cpal), which is built into Windows.
+**Note**: Windows uses WASAPI for audio I/O, which is built into Windows: directly for low-latency output, otherwise via cpal.
+
+## TONE3000 logos (fetched at build time)
+
+The in-app TONE3000 browser shows TONE3000's official logo. Their brand assets aren't stored in this repository: `lightningbeam-ui/tone3000/build.rs` downloads the logo pack when the crate builds and checks it against a pinned SHA-256.
+
+The build never fails because of this. If the download is blocked, offline, or the file changed, it prints a warning and the app shows the text "Powered by TONE3000" instead. Options:
+
+- `TONE3000_LOGOS_ZIP=/path/to/logos.zip` — use a local copy (offline or packaged builds)
+- `TONE3000_SKIP_LOGOS=1` — don't fetch anything
+
+If TONE3000 publishes updated logos, review them and update `LOGOS_SHA256` in `build.rs`.
 
 ## Dependencies
 

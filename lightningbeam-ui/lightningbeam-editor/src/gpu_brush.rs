@@ -141,6 +141,8 @@ impl CanvasPair {
             format: wgpu::TextureFormat::Rgba16Float,
             usage:  wgpu::TextureUsages::TEXTURE_BINDING
                   | wgpu::TextureUsages::STORAGE_BINDING
+                  // Skinned cels are drawn into a canvas as a textured mesh (render pass).
+                  | wgpu::TextureUsages::RENDER_ATTACHMENT
                   | wgpu::TextureUsages::COPY_SRC
                   | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
@@ -1013,6 +1015,187 @@ impl ReadbackScratch {
 // GpuBrushEngine
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Skeletal skinning: a raster cel drawn on its skinned mesh (phase 2c)
+// ---------------------------------------------------------------------------
+
+/// Uniform for `skin_mesh.wgsl`: the cel size in pixels (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinMeshParams {
+    size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+const SKIN_POSED_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
+const SKIN_REST_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x2];
+
+/// Render pipeline that draws a cel's texture on a posed triangle mesh.
+struct SkinMeshPipeline {
+    pipeline:  wgpu::RenderPipeline,
+    bg_layout: wgpu::BindGroupLayout,
+    sampler:   wgpu::Sampler,
+}
+
+impl SkinMeshPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label:  Some("skin_mesh_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("panes/shaders/skin_mesh.wgsl").into()),
+        });
+        let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin_mesh_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type:    wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled:   false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label:                Some("skin_mesh_pl"),
+            bind_group_layouts:   &[&bg_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label:  Some("skin_mesh_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module:      &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode:    wgpu::VertexStepMode::Vertex,
+                        attributes:   &SKIN_POSED_ATTR,
+                    },
+                    wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode:    wgpu::VertexStepMode::Vertex,
+                        attributes:   &SKIN_REST_ATTR,
+                    },
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module:      &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format:     wgpu::TextureFormat::Rgba16Float,
+                    // The canvas holds premultiplied alpha.
+                    blend:      Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology:  wgpu::PrimitiveTopology::TriangleList,
+                // A bent mesh can fold over itself; draw both faces.
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample:   wgpu::MultisampleState::default(),
+            multiview:     None,
+            cache:         None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label:          Some("skin_mesh_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter:     wgpu::FilterMode::Linear,
+            min_filter:     wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self { pipeline, bg_layout, sampler }
+    }
+}
+
+/// What a cel's skin mesh was built from; any difference means it must be rebuilt.
+#[derive(Clone, PartialEq)]
+struct SkinKey {
+    weights_rev: u64,
+    width:       u32,
+    height:      u32,
+    bones:       Vec<Uuid>,
+    spec:        lightningbeam_core::skinning::MeshSpec,
+}
+
+/// One cel's skin: the CPU mesh, its GPU buffers, and what it was built from.
+struct SkinMeshEntry {
+    key:         SkinKey,
+    mesh:        lightningbeam_core::skinning::SkinMesh,
+    /// Posed vertex positions, rewritten every draw.
+    pos_buf:     wgpu::Buffer,
+    /// Rest positions (also the texture coordinates) and triangle indices: static.
+    rest_buf:    wgpu::Buffer,
+    index_buf:   wgpu::Buffer,
+    params_buf:  wgpu::Buffer,
+    index_count: u32,
+    /// Canvas the deformed cel is drawn into (freed with the entry).
+    display_id:  Uuid,
+    scratch:     Vec<[f32; 2]>,
+}
+
+/// Set by the render thread while a skin mesh is building, so the UI thread (which has no access
+/// to the engine) knows to keep requesting frames until the mesh lands and gets drawn.
+pub static SKIN_BUILDS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The user's skin-mesh quality level (Preferences), mirrored here for the render thread. Changing
+/// it makes existing meshes rebuild on next use.
+static SKIN_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(lightningbeam_core::skinning::DEFAULT_QUALITY);
+
+/// Set the skin-mesh quality level (`1..=skinning::QUALITY_LEVELS`).
+pub fn set_skin_quality(level: u8) {
+    SKIN_QUALITY.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A skin mesh being built on a worker thread.
+struct PendingSkinBuild {
+    key: SkinKey,
+    rx:  std::sync::mpsc::Receiver<lightningbeam_core::skinning::SkinMesh>,
+}
+
+/// Inputs for [`GpuBrushEngine::skin_cel`].
+pub struct SkinCelInput<'a> {
+    /// The cel. Its rest pixels must already be in `raster_layer_cache` (`ensure_layer_texture`).
+    pub kf_id:       Uuid,
+    /// Canvas that receives the deformed cel (same pixel space as the cel).
+    pub display_id:  Uuid,
+    pub width:       u32,
+    pub height:      u32,
+    /// `BoneWeights::revision()` of the cel: the mesh is rebuilt only when it changes.
+    pub weights_rev: u64,
+    /// Bone ids, parallel to `weight_maps` and `deltas`.
+    pub bones:       &'a [Uuid],
+    pub weight_maps: &'a [&'a [u8]],
+    /// Each bone's rest→posed affine in cel space (`skinning::bone_delta`).
+    pub deltas:      &'a [kurbo::Affine],
+}
+
 /// GPU brush engine — holds the compute pipeline and per-keyframe canvas pairs.
 pub struct GpuBrushEngine {
     compute_pipeline:   wgpu::ComputePipeline,
@@ -1023,6 +1206,15 @@ pub struct GpuBrushEngine {
 
     /// Lazily created on first warp/liquify use.
     warp_apply_pipeline:    Option<WarpApplyPipeline>,
+    /// Lazily created the first time a skinned cel is drawn.
+    skin_pipeline:          Option<SkinMeshPipeline>,
+    /// Skin meshes by cel (keyframe) id, least-recently-used first in `skin_lru`.
+    skin_meshes:            HashMap<Uuid, SkinMeshEntry>,
+    skin_lru:               Vec<Uuid>,
+    /// Mesh builds running on a worker thread, one per cel at most (see `skin_cel`).
+    skin_pending:           HashMap<Uuid, PendingSkinBuild>,
+    /// Build meshes on the calling thread instead (tests, which want a result immediately).
+    pub(crate) skin_build_inline: bool,
     /// Lazily created on first liquify brush use.
     liquify_brush_pipeline: Option<LiquifyBrushPipeline>,
     /// Lazily created on first gradient fill use.
@@ -1173,6 +1365,11 @@ impl GpuBrushEngine {
             compute_bg_layout,
             transform_pipeline:     None,
             warp_apply_pipeline:    None,
+            skin_pipeline:          None,
+            skin_meshes:            HashMap::new(),
+            skin_lru:               Vec::new(),
+            skin_pending:           HashMap::new(),
+            skin_build_inline:      false,
             liquify_brush_pipeline: None,
             gradient_fill_pipeline: None,
             composite_pipeline: None,
@@ -1864,6 +2061,198 @@ impl GpuBrushEngine {
     }
 
     // -----------------------------------------------------------------------
+    // Skeletal skinning (phase 2c)
+    // -----------------------------------------------------------------------
+
+    /// Skin meshes (and their display canvases) kept; the least recently drawn is freed beyond this.
+    const SKIN_CACHE_MAX: usize = 16;
+
+    /// Build the GPU side of a skin mesh: static buffers for rest positions, indices and the
+    /// size uniform, and a vertex buffer for the posed positions.
+    fn make_skin_entry(
+        device: &wgpu::Device,
+        key: SkinKey,
+        mesh: lightningbeam_core::skinning::SkinMesh,
+        display_id: Uuid,
+    ) -> SkinMeshEntry {
+        use wgpu::util::DeviceExt;
+        let params = SkinMeshParams { size: [mesh.width as f32, mesh.height as f32], _pad: [0.0; 2] };
+        SkinMeshEntry {
+            key,
+            pos_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label:              Some("skin_posed_positions"),
+                size:               (mesh.rest.len() * 8) as u64,
+                usage:              wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            rest_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:    Some("skin_rest_positions"),
+                contents: bytemuck::cast_slice(&mesh.rest),
+                usage:    wgpu::BufferUsages::VERTEX,
+            }),
+            index_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:    Some("skin_indices"),
+                contents: bytemuck::cast_slice(&mesh.indices),
+                usage:    wgpu::BufferUsages::INDEX,
+            }),
+            params_buf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:    Some("skin_params"),
+                contents: bytemuck::bytes_of(&params),
+                usage:    wgpu::BufferUsages::UNIFORM,
+            }),
+            index_count: mesh.indices.len() as u32,
+            display_id,
+            scratch: Vec::new(),
+            mesh,
+        }
+    }
+
+    /// Whether any skin mesh is still being built; the caller should keep repainting until false.
+    pub fn skin_builds_pending(&self) -> bool {
+        !self.skin_pending.is_empty()
+    }
+
+    /// Draw one raster cel deformed by its bones into `input.display_id`.
+    ///
+    /// The mesh over the cel (vertices sampled from the painted weights) is built once and reused
+    /// until the weights, cel size, bone set or mesh density change; each call only re-poses the
+    /// vertices on the CPU and draws the cel's texture on them. Returns `false` if nothing was
+    /// drawn: the cel's rest texture isn't available, or the very first mesh is still building (see
+    /// [`skin_builds_pending`](Self::skin_builds_pending)).
+    pub fn skin_cel(
+        &mut self,
+        device: &wgpu::Device,
+        queue:  &wgpu::Queue,
+        input:  &SkinCelInput<'_>,
+    ) -> bool {
+        use lightningbeam_core::skinning::SkinMesh;
+
+        if input.width == 0 || input.height == 0 || !self.raster_layer_cache.contains_key(&input.kf_id) {
+            return false;
+        }
+
+        // The mesh over the cel depends on the weights, the cel size, the bone set and the quality
+        // setting. Building it scans every weight map, so it runs on a worker thread: the previous
+        // mesh (if any) keeps drawing until the new one is ready. At most one build per cel is in
+        // flight, so a paint stroke that edits weights every frame doesn't pile up threads.
+        let spec = lightningbeam_core::skinning::quality_spec(SKIN_QUALITY.load(std::sync::atomic::Ordering::Relaxed));
+        let key = SkinKey {
+            weights_rev: input.weights_rev,
+            width:       input.width,
+            height:      input.height,
+            bones:       input.bones.to_vec(),
+            spec,
+        };
+
+        // Collect a finished build.
+        let finished = match self.skin_pending.get(&input.kf_id).map(|p| p.rx.try_recv()) {
+            Some(Ok(mesh)) => Some(mesh),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => None,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.skin_pending.remove(&input.kf_id); // the worker died: allow a retry
+                None
+            }
+        };
+        if let Some(mesh) = finished {
+            if let Some(p) = self.skin_pending.remove(&input.kf_id) {
+                let entry = Self::make_skin_entry(device, p.key, mesh, input.display_id);
+                self.skin_meshes.insert(input.kf_id, entry);
+            }
+        }
+
+        // Start a build if the mesh is missing or stale and none is already running.
+        let stale = self.skin_meshes.get(&input.kf_id).map_or(true, |e| e.key != key);
+        if stale && !self.skin_pending.contains_key(&input.kf_id) {
+            let (w, h) = (input.width, input.height);
+            let maps: Vec<Vec<u8>> = input.weight_maps.iter().map(|m| m.to_vec()).collect();
+            let build = move || {
+                let refs: Vec<&[u8]> = maps.iter().map(|m| m.as_slice()).collect();
+                SkinMesh::build(w, h, &refs, spec)
+            };
+            if self.skin_build_inline {
+                let entry = Self::make_skin_entry(device, key, build(), input.display_id);
+                self.skin_meshes.insert(input.kf_id, entry);
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("skin-mesh-build".into())
+                    .spawn(move || {
+                        let _ = tx.send(build());
+                    })
+                    .ok();
+                self.skin_pending.insert(input.kf_id, PendingSkinBuild { key, rx });
+            }
+        }
+        SKIN_BUILDS_PENDING.store(!self.skin_pending.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        if !self.skin_meshes.contains_key(&input.kf_id) {
+            return false; // first build still running: the caller draws the cel undeformed meanwhile
+        }
+
+        // Recency, and free the least recently drawn skins (with their canvases) over the budget.
+        if let Some(pos) = self.skin_lru.iter().position(|id| *id == input.kf_id) {
+            self.skin_lru.remove(pos);
+        }
+        self.skin_lru.push(input.kf_id);
+        while self.skin_lru.len() > Self::SKIN_CACHE_MAX {
+            let old = self.skin_lru.remove(0);
+            if let Some(e) = self.skin_meshes.remove(&old) {
+                self.canvases.remove(&e.display_id);
+            }
+        }
+
+        self.ensure_canvas(device, input.display_id, input.width, input.height);
+
+        // Pose the vertices for the current bone transforms and upload them.
+        let Some(entry) = self.skin_meshes.get_mut(&input.kf_id) else { return false };
+        entry.mesh.pose(input.deltas, &mut entry.scratch);
+        queue.write_buffer(&entry.pos_buf, 0, bytemuck::cast_slice(&entry.scratch));
+
+        // Draw the cel's rest texture on the posed mesh.
+        let pipeline = self.skin_pipeline.get_or_insert_with(|| SkinMeshPipeline::new(device));
+        let (Some(rest), Some(display)) =
+            (self.raster_layer_cache.get(&input.kf_id), self.canvases.get_mut(&input.display_id))
+        else {
+            return false;
+        };
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label:   Some("skin_mesh_bg"),
+            layout:  &pipeline.bg_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: entry.params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(rest.src_view()) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipeline.sampler) },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("skin_mesh_enc") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("skin_mesh_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view:           display.dst_view(),
+                    resolve_target: None,
+                    depth_slice:    None,
+                    ops: wgpu::Operations {
+                        load:  wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set:      None,
+                timestamp_writes:         None,
+            });
+            pass.set_pipeline(&pipeline.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_vertex_buffer(0, entry.pos_buf.slice(..));
+            pass.set_vertex_buffer(1, entry.rest_buf.slice(..));
+            pass.set_index_buffer(entry.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..entry.index_count, 0, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+        display.swap();
+        true
+    }
+
+    // -----------------------------------------------------------------------
     // Liquify brush step
     // -----------------------------------------------------------------------
 
@@ -2368,5 +2757,175 @@ impl CanvasBlitPipeline {
             rp.draw(0..4, 0..1);
         }
         queue.submit(Some(encoder.finish()));
+    }
+}
+
+/// Shared by GPU tests (here and in the stage): a headless wgpu device, if any adapter exists.
+#[cfg(test)]
+pub(crate) mod gpu_test_support {
+    pub fn headless_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let info = adapter.get_info();
+        eprintln!("GPU tests on: {} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("test device"),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some((device, queue))
+    }
+}
+
+#[cfg(test)]
+mod skin_gpu_tests {
+    //! End-to-end tests of skeletal skinning on a real (software, if need be) GPU: build a cel,
+    //! skin it through `GpuBrushEngine::skin_cel`, read the canvas back and check the pixels.
+    //! They skip (with a message) when no wgpu adapter is available.
+
+    use super::*;
+    use super::gpu_test_support::headless_gpu;
+
+    /// Draw `pixels` (sRGB-premultiplied RGBA, `w*h*4`) on the mesh skinned by `maps`/`deltas`.
+    fn skin(
+        gpu: &(wgpu::Device, wgpu::Queue),
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+        maps: &[Vec<u8>],
+        deltas: &[kurbo::Affine],
+    ) -> Vec<u8> {
+        let (device, queue) = (&gpu.0, &gpu.1);
+        let mut engine = GpuBrushEngine::new(device);
+        engine.skin_build_inline = true;
+        let (kf_id, display_id) = (Uuid::new_v4(), Uuid::new_v4());
+        engine.ensure_layer_texture(device, queue, kf_id, pixels, w, h, false);
+        let refs: Vec<&[u8]> = maps.iter().map(|m| m.as_slice()).collect();
+        let bones: Vec<Uuid> = maps.iter().map(|_| Uuid::new_v4()).collect();
+        let drawn = engine.skin_cel(
+            device,
+            queue,
+            &SkinCelInput { kf_id, display_id, width: w, height: h, weights_rev: 1, bones: &bones, weight_maps: &refs, deltas },
+        );
+        assert!(drawn, "skin_cel drew nothing");
+        engine.readback_canvas(device, queue, display_id).expect("readback")
+    }
+
+    fn px(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    fn rect_map(w: u32, h: u32, x: std::ops::Range<u32>, y: std::ops::Range<u32>) -> Vec<u8> {
+        let mut m = vec![0u8; (w * h) as usize];
+        for row in y {
+            for col in x.clone() {
+                m[(row * w + col) as usize] = 255;
+            }
+        }
+        m
+    }
+
+    /// Mesh builds run on a worker thread: the first call doesn't block or draw, an edit keeps the
+    /// previous mesh drawing until the new one is ready, and then the new weights take over.
+    #[test]
+    fn mesh_builds_happen_in_the_background_without_blocking_drawing() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        let (device, queue) = (&gpu.0, &gpu.1);
+        let (w, h) = (64u32, 32u32);
+        let pixels: Vec<u8> = (0..w * h).flat_map(|_| [0u8, 255, 0, 255]).collect();
+        let (kf_id, display_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let bone = [Uuid::new_v4()];
+        let mut engine = GpuBrushEngine::new(device);
+        engine.ensure_layer_texture(device, queue, kf_id, &pixels, w, h, false);
+        let shift = [kurbo::Affine::translate((0.0, 10.0))];
+
+        let draw = |engine: &mut GpuBrushEngine, rev: u64, map: &[u8]| {
+            engine.skin_cel(
+                device,
+                queue,
+                &SkinCelInput { kf_id, display_id, width: w, height: h, weights_rev: rev, bones: &bone, weight_maps: &[map], deltas: &shift },
+            )
+        };
+
+        let full = vec![255u8; (w * h) as usize];
+        assert!(!draw(&mut engine, 1, &full), "nothing to draw until the first mesh exists");
+        assert!(engine.skin_builds_pending(), "the build is running in the background");
+        // Poll the way the app does: every frame, until the mesh arrives.
+        let start = std::time::Instant::now();
+        while !draw(&mut engine, 1, &full) {
+            assert!(start.elapsed().as_secs() < 20, "mesh build never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!engine.skin_builds_pending());
+
+        // Edit the weights: the old mesh keeps drawing at once while the new one builds.
+        let none = vec![0u8; (w * h) as usize];
+        assert!(draw(&mut engine, 2, &none), "the previous mesh keeps drawing during a rebuild");
+        let start = std::time::Instant::now();
+        while engine.skin_builds_pending() {
+            assert!(start.elapsed().as_secs() < 20, "rebuild never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw(&mut engine, 2, &none);
+        }
+        assert!(draw(&mut engine, 2, &none));
+        let out = engine.readback_canvas(device, queue, display_id).unwrap();
+        // With the weights now empty nothing follows the bone: the cel is back where it started.
+        let top = &out[(2 * w * 4) as usize..][..4];
+        assert!(top[3] >= 250, "unweighted cel stays put: {top:?}");
+    }
+
+    /// A pose equal to the rest pose must draw the cel back exactly: this catches a flipped
+    /// axis, a half-pixel shift, or a colour-space mistake in the mesh pass.
+    #[test]
+    fn rest_pose_reproduces_the_cel() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        let (w, h) = (64u32, 32u32);
+        // Every pixel distinct, opaque, so any misplacement shows.
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[(x * 4) as u8, (y * 8) as u8, ((x + y) * 2) as u8, 255]);
+            }
+        }
+        let full = vec![255u8; (w * h) as usize];
+        let out = skin(&gpu, w, h, &pixels, &[full], &[kurbo::Affine::IDENTITY]);
+        let worst = pixels.iter().zip(&out).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(worst <= 2, "largest per-channel difference from the original: {worst}");
+    }
+
+    /// The failure seen on hardware: art bound to a bone must be drawn where the bone takes it,
+    /// even far outside the area that was painted, and must not be left behind where it was.
+    #[test]
+    fn art_moves_out_of_its_painted_area_and_leaves_no_ghost() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        let (w, h) = (128u32, 64u32);
+        // An opaque green bar across rows 16..32, transparent elsewhere.
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 16..32 {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        // Left half: bone 0 (stays). Right half: bone 1, painted only on rows 8..40, which is then
+        // moved 24 px down so the bar lands in rows 40..56, outside what was painted.
+        let left = rect_map(w, h, 0..64, 8..40);
+        let right = rect_map(w, h, 64..128, 8..40);
+        let out = skin(
+            &gpu,
+            w,
+            h,
+            &pixels,
+            &[left, right],
+            &[kurbo::Affine::IDENTITY, kurbo::Affine::translate((0.0, 24.0))],
+        );
+
+        let green = |p: [u8; 4]| p[3] >= 250 && p[1] >= 250 && p[0] <= 8 && p[2] <= 8;
+        let empty = |p: [u8; 4]| p[3] <= 4;
+        assert!(green(px(&out, w, 20, 24)), "left half stays put: {:?}", px(&out, w, 20, 24));
+        assert!(empty(px(&out, w, 20, 50)), "nothing below the left half: {:?}", px(&out, w, 20, 50));
+        assert!(green(px(&out, w, 110, 50)), "the right half's art moved down, out of its painted rows: {:?}", px(&out, w, 110, 50));
+        assert!(empty(px(&out, w, 110, 28)), "no ghost where the right half was: {:?}", px(&out, w, 110, 28));
     }
 }

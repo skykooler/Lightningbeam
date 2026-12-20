@@ -78,7 +78,9 @@ impl CustomCursor {
         match tool {
             // The OS knows these better than we do.
             Tool::Select => CursorKind::System(Sys::Default),
-            Tool::Transform => CursorKind::System(Sys::Move),
+            // Open hand while in transform mode; the stage handlers refine it to a closed hand
+            // while dragging and to resize/rotate cursors over the handles.
+            Tool::Transform => CursorKind::System(Sys::Grab),
 
             // Glyphs with a real tip: the icon is the cursor.
             Tool::Draw => precise(icons::BRUSH, TIP_BOTTOM_LEFT),
@@ -120,6 +122,9 @@ impl CustomCursor {
 
             // Vertex editing: crosshair to place the point, glyph to say we're in bezier mode.
             Tool::BezierEdit => badge(icons::SPLINE),
+
+            // Rigging: crosshair to place/grab bone joints.
+            Tool::Bone => badge(icons::BONE),
         }
     }
 }

@@ -609,17 +609,21 @@ pub fn setup_video_encoder(
         .video()
         .map_err(|e| format!("Failed to create video encoder: {}", e))?;
 
-    // Round dimensions to multiples of 16 for H.264 macroblock alignment
-    let aligned_width = ((width + 15) / 16) * 16;
-    let aligned_height = ((height + 15) / 16) * 16;
-
     // Configure encoder parameters BEFORE opening (critical!)
-    encoder.set_width(aligned_width);
-    encoder.set_height(aligned_height);
+    // Use the exact frame size: encoders pad to whole macroblocks and signal the crop themselves,
+    // and FFmpeg rejects frames whose size differs from the encoder's (1080 is not a multiple of 16).
+    encoder.set_width(width);
+    encoder.set_height(height);
     // ProRes needs 10-bit 4:2:2; HDR needs 10-bit 4:2:0 BT.2020; other SDR is 8-bit 4:2:0.
     let is_prores = codec_id == ffmpeg::codec::Id::PRORES;
+    let is_videotoolbox = codec.name().ends_with("_videotoolbox");
     if hdr.is_hdr() {
-        encoder.set_format(ffmpeg::format::Pixel::YUV420P10LE);
+        // Apple's encoder only takes 10-bit 4:2:0 as P010 (interleaved chroma, high-aligned bits).
+        encoder.set_format(if is_videotoolbox {
+            ffmpeg::format::Pixel::P010LE
+        } else {
+            ffmpeg::format::Pixel::YUV420P10LE
+        });
     } else if is_prores {
         encoder.set_format(ffmpeg::format::Pixel::YUV422P10LE);
     } else {
@@ -659,8 +663,13 @@ pub fn setup_video_encoder(
         }
     }
 
-    println!("📐 Video dimensions: {}×{} (aligned to {}×{}){}",
-             width, height, aligned_width, aligned_height,
+    if is_videotoolbox {
+        // Fall back to Apple's software encoder when no hardware one is available (VMs, old Macs).
+        color_opts.set("allow_sw", "1");
+    }
+
+    println!("📐 Video dimensions: {}×{}{}",
+             width, height,
              if hdr.is_hdr() { " [HDR 10-bit BT.2020]" } else { "" });
 
     let encoder = encoder
@@ -690,6 +699,11 @@ pub fn receive_and_write_packets(
 
     while encoder.receive_packet(&mut encoded).is_ok() {
         encoded.set_stream(0);
+        // Without a duration the MP4 track ends where the last frame starts, so players drop it.
+        // One frame is 1000 ticks of the 1/(framerate * 1000) time base set in setup_video_encoder.
+        if encoded.duration() == 0 {
+            encoded.set_duration(1000);
+        }
         // Rescale timestamps from encoder time base to stream time base
         encoded.rescale_ts(encoder_tb, stream_tb);
 

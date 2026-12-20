@@ -98,6 +98,7 @@ pub const CONTRAST: &str = "\u{e09d}";
 pub const WIND: &str = "\u{e1b0}";
 pub const SUN_MOON: &str = "\u{e2b2}";
 pub const SPLINE: &str = "\u{e38b}";
+pub const BONE: &str = "\u{e358}";
 pub const DROPLETS: &str = "\u{e0b5}";
 pub const CIRCLE_DASHED: &str = "\u{e4b0}";
 pub const PALETTE: &str = "\u{e1dd}";
@@ -137,6 +138,7 @@ pub fn tool_glyph(tool: lightningbeam_core::tool::Tool) -> Option<&'static str> 
         Tool::Warp => SCALING,
         Tool::Liquify => DROPLET,
         Tool::SelectLasso => LASSO_SELECT,
+        Tool::Bone => BONE,
         _ => return None,
     })
 }

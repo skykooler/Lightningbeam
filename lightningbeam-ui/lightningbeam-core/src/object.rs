@@ -9,7 +9,7 @@ use vello::kurbo::Shape as KurboShape;
 
 /// 2D transform for an object
 /// Contains only geometric transformations (position, rotation, scale, skew)
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform {
     /// X position
     pub x: f64,
@@ -102,33 +102,50 @@ impl Transform {
         self.scale_y = scale;
     }
 
-    /// Convert to an affine transform matrix
-    /// Note: Skew is applied in local space. For proper centering, the shape's
-    /// bounding box center should be used (see renderer.rs for the full implementation).
-    pub fn to_affine(&self) -> kurbo::Affine {
+    /// Convert to an affine transform matrix, skewing about `(cx, cy)` rather than the origin.
+    ///
+    /// Skew about the origin drags a shape sideways as well as slanting it, which is almost never
+    /// what you want — so callers pass the pivot the transform should be applied about: the clip's
+    /// centre for a clip instance, the document centre for a layer.
+    pub fn to_affine_about_center(&self, cx: f64, cy: f64) -> kurbo::Affine {
         use kurbo::Affine;
 
-        // Build transform: translate * rotate * scale * skew
-        let translate = Affine::translate((self.x, self.y));
-        let rotate = Affine::rotate(self.rotation.to_radians());
-        let scale = Affine::scale_non_uniform(self.scale_x, self.scale_y);
+        let skew_transform = if self.skew_x != 0.0 || self.skew_y != 0.0 {
+            let skew_x = if self.skew_x != 0.0 {
+                let tan_skew = self.skew_x.to_radians().tan();
+                Affine::new([1.0, 0.0, tan_skew, 1.0, 0.0, 0.0])
+            } else {
+                Affine::IDENTITY
+            };
 
-        // Skew transforms (applied in local space)
-        let skew_x = if self.skew_x != 0.0 {
-            let tan_skew = self.skew_x.to_radians().tan();
-            Affine::new([1.0, 0.0, tan_skew, 1.0, 0.0, 0.0])
+            let skew_y = if self.skew_y != 0.0 {
+                let tan_skew = self.skew_y.to_radians().tan();
+                Affine::new([1.0, tan_skew, 0.0, 1.0, 0.0, 0.0])
+            } else {
+                Affine::IDENTITY
+            };
+
+            // Skew around the pivot: translate to origin, skew, translate back.
+            Affine::translate((cx, cy))
+                * skew_x
+                * skew_y
+                * Affine::translate((-cx, -cy))
         } else {
             Affine::IDENTITY
         };
 
-        let skew_y = if self.skew_y != 0.0 {
-            let tan_skew = self.skew_y.to_radians().tan();
-            Affine::new([1.0, tan_skew, 0.0, 1.0, 0.0, 0.0])
-        } else {
-            Affine::IDENTITY
-        };
+        Affine::translate((self.x, self.y))
+            * Affine::rotate(self.rotation.to_radians())
+            * Affine::scale_non_uniform(self.scale_x, self.scale_y)
+            * skew_transform
+    }
 
-        translate * rotate * scale * skew_x * skew_y
+    /// Convert to an affine transform matrix, skewing about the origin.
+    ///
+    /// Equivalent to [`Self::to_affine_about_center`] with a `(0, 0)` pivot. Prefer that when the
+    /// thing being transformed has a meaningful centre.
+    pub fn to_affine(&self) -> kurbo::Affine {
+        self.to_affine_about_center(0.0, 0.0)
     }
 }
 

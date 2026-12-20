@@ -30,6 +30,10 @@ mod ffi {
         pub fn GetRecommendedOutputDBAdjustment(model: *mut NeuralModel) -> c_float;
         pub fn GetSampleRate(model: *mut NeuralModel) -> c_float;
 
+        pub fn HasQualityScaling(model: *mut NeuralModel) -> bool;
+        pub fn GetQualityScaleFactor(model: *mut NeuralModel) -> c_float;
+        pub fn SetQualityScaleFactor(model: *mut NeuralModel, scale: c_float);
+
         pub fn Process(
             model: *mut NeuralModel,
             input: *mut c_float,
@@ -59,16 +63,26 @@ pub struct NamModel {
 impl NamModel {
     /// Load a model from in-memory bytes by writing to a temp file first.
     /// The NAM C API only supports file-based loading.
+    ///
+    /// `name` is only a hint for diagnostics: the temp file gets a unique name (content hash and
+    /// process id, so concurrent loads and same-named models never collide) and always ends in
+    /// `.nam`, because NeuralAudio picks the loader from the extension. The model is fully read
+    /// by the time `from_file` returns, so the temp file is removed straight away.
     pub fn from_bytes(name: &str, data: &[u8]) -> Result<Self, NamError> {
+        use std::hash::{Hash, Hasher};
         let dir = std::env::temp_dir().join("lightningbeam-nam");
-        eprintln!("[NAM] from_bytes: name={}, data_len={}, temp_dir={}", name, data.len(), dir.display());
         std::fs::create_dir_all(&dir)
             .map_err(|e| NamError::ModelLoadFailed(format!("create_dir_all failed: {}", e)))?;
-        let file_path = dir.join(name);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hasher);
+        let file_path = dir.join(format!("{:016x}-{}.nam", hasher.finish(), std::process::id()));
         std::fs::write(&file_path, data)
-            .map_err(|e| NamError::ModelLoadFailed(format!("write failed: {}", e)))?;
-        eprintln!("[NAM] Wrote {} bytes to {}", data.len(), file_path.display());
-        Self::from_file(&file_path)
+            .map_err(|e| NamError::ModelLoadFailed(format!("{name}: write failed: {}", e)))?;
+        let result = Self::from_file(&file_path);
+        let _ = std::fs::remove_file(&file_path);
+        result.map_err(|e| match e {
+            NamError::ModelLoadFailed(_) => NamError::ModelLoadFailed(name.to_string()),
+        })
     }
 
     pub fn from_file(path: &Path) -> Result<Self, NamError> {
@@ -104,6 +118,23 @@ impl NamModel {
 
     pub fn recommended_output_db(&self) -> f32 {
         unsafe { ffi::GetRecommendedOutputDBAdjustment(self.ptr) }
+    }
+
+    /// True for slimmable NAM A2 models, which can trade quality for CPU.
+    pub fn has_quality_scaling(&self) -> bool {
+        unsafe { ffi::HasQualityScaling(self.ptr) }
+    }
+
+    pub fn quality_scale(&self) -> f32 {
+        unsafe { ffi::GetQualityScaleFactor(self.ptr) }
+    }
+
+    /// 0.0 = fastest, 1.0 = best quality. No-op for non-slimmable models.
+    /// Realtime-safe with the default (load-all) composite loading.
+    pub fn set_quality_scale(&mut self, scale: f32) {
+        if self.has_quality_scaling() {
+            unsafe { ffi::SetQualityScaleFactor(self.ptr, scale.clamp(0.0, 1.0)) }
+        }
     }
 
     pub fn set_max_buffer_size(&mut self, size: i32) {

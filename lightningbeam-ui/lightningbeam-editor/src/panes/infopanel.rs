@@ -701,12 +701,12 @@ impl InfopanelPane {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(full_w, cell_h), egui::Sense::click());
                 let painter = ui.painter();
                 let bg = if resp.hovered() {
-                    egui::Color32::from_rgb(50, 56, 70)
+                    crate::theme::color(ui.ctx(), "preset-bg-hover")
                 } else {
-                    egui::Color32::from_rgb(45, 65, 95)
+                    crate::theme::color(ui.ctx(), "preset-bg-selected")
                 };
                 painter.rect_filled(rect, 4.0, bg);
-                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 140, 220)), egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "preset-border-selected")), egui::StrokeKind::Middle);
                 let preview_rect = egui::Rect::from_min_size(
                     rect.min + egui::vec2(4.0, 4.0),
                     egui::vec2(rect.width() - 8.0, cell_h - 22.0),
@@ -714,11 +714,11 @@ impl InfopanelPane {
                 if let Some(tex) = self.brush_preview_textures.get(show_idx) {
                     painter.image(tex.id(), preview_rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE);
+                        crate::theme::color(ui.ctx(), "preset-preview-tint"));
                 }
                 painter.text(egui::pos2(rect.center().x, rect.max.y - 9.0),
                     egui::Align2::CENTER_CENTER, preset.name,
-                    egui::FontId::proportional(9.5), egui::Color32::from_rgb(140, 190, 255));
+                    egui::FontId::proportional(9.5), crate::theme::color(ui.ctx(), "preset-text-selected"));
                 if resp.clicked() { expanded = true; }
             }
         } else {
@@ -732,15 +732,15 @@ impl InfopanelPane {
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell_w, cell_h), egui::Sense::click());
                         let painter = ui.painter();
                         let bg = if is_sel {
-                            egui::Color32::from_rgb(45, 65, 95)
+                            crate::theme::color(ui.ctx(), "preset-bg-selected")
                         } else if resp.hovered() {
-                            egui::Color32::from_rgb(45, 50, 62)
+                            crate::theme::color(ui.ctx(), "preset-bg-hover")
                         } else {
-                            egui::Color32::from_rgb(32, 36, 44)
+                            crate::theme::color(ui.ctx(), "preset-bg")
                         };
                         painter.rect_filled(rect, 4.0, bg);
                         if is_sel {
-                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 140, 220)), egui::StrokeKind::Middle);
+                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "preset-border-selected")), egui::StrokeKind::Middle);
                         }
                         let preview_rect = egui::Rect::from_min_size(
                             rect.min + egui::vec2(4.0, 4.0),
@@ -749,12 +749,12 @@ impl InfopanelPane {
                         if let Some(tex) = self.brush_preview_textures.get(idx) {
                             painter.image(tex.id(), preview_rect,
                                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                egui::Color32::WHITE);
+                                crate::theme::color(ui.ctx(), "preset-preview-tint"));
                         }
                         painter.text(egui::pos2(rect.center().x, rect.max.y - 9.0),
                             egui::Align2::CENTER_CENTER, preset.name,
                             egui::FontId::proportional(9.5),
-                            if is_sel { egui::Color32::from_rgb(140, 190, 255) } else { egui::Color32::from_gray(160) });
+                            if is_sel { crate::theme::color(ui.ctx(), "preset-text-selected") } else { crate::theme::color(ui.ctx(), "preset-text") });
                         if resp.clicked() {
                             expanded = false;
                             shared.raster_settings.brush_mut(kind).apply_preset(idx, &preset.settings);
@@ -1359,6 +1359,121 @@ impl InfopanelPane {
             });
     }
 
+    /// Render the armature section for an active group layer: "Add Armature" when the group has no
+    /// skeleton, or the bone count + "Remove Armature" when it does. Rigging (drawing/posing bones)
+    /// happens on the stage with the Bone tool; this just toggles the skeleton on the group.
+    fn render_group_armature_section(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState, layer_id: Uuid) {
+        // Only for group layers; snapshot bone count, then drop the borrow before mutating shared.
+        let bone_count = {
+            let document = shared.action_executor.document();
+            match document.get_layer(&layer_id) {
+                Some(AnyLayer::Group(g)) => Some(g.skeleton.as_ref().map(|s| s.bones.len())),
+                _ => None,
+            }
+        };
+        let Some(bone_count) = bone_count else { return };
+
+        egui::CollapsingHeader::new("Armature")
+            .id_salt(("armature", path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                match bone_count {
+                    None => {
+                        ui.label("This group has no armature.");
+                        if ui.button("Add Armature").clicked() {
+                            shared.pending_actions.push(Box::new(
+                                lightningbeam_core::actions::SetArmatureAction::add(layer_id),
+                            ));
+                        }
+                        ui.label(
+                            egui::RichText::new("Then use the Bone tool to draw bones on the stage.")
+                                .weak()
+                                .small(),
+                        );
+                    }
+                    Some(n) => {
+                        ui.label(format!("{} bone{}", n, if n == 1 { "" } else { "s" }));
+                        if ui.button("Remove Armature").clicked() {
+                            shared.pending_actions.push(Box::new(
+                                lightningbeam_core::actions::SetArmatureAction::remove(layer_id),
+                            ));
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+            });
+    }
+
+    /// Render the skinning-weights section for an active raster layer that lives inside an armature
+    /// group: a "Weight paint" mode toggle and a bone picker (each bone shown in its depth colour).
+    /// While the mode is on, the raster brush tools paint the picked bone's influence; the stage
+    /// shows a heatmap. Only appears when the raster is a descendant of a group with a skeleton.
+    fn render_skinning_weights_section(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState, layer_id: Uuid) {
+        // The active layer must be a raster inside an armature group. Collect the group's bones
+        // (id, name, depth) for the picker, then drop the document borrow before mutating shared.
+        let bones: Vec<(Uuid, String, usize)> = {
+            let document = shared.action_executor.document();
+            if !matches!(document.get_layer(&layer_id), Some(AnyLayer::Raster(_))) {
+                return;
+            }
+            let mut found = Vec::new();
+            for layer in document.all_layers() {
+                if let AnyLayer::Group(g) = layer {
+                    if let Some(skel) = &g.skeleton {
+                        if group_subtree_contains(g, layer_id) {
+                            for b in &skel.bones {
+                                let mut depth = 0usize;
+                                let mut cur = b.parent;
+                                while let Some(pid) = cur {
+                                    depth += 1;
+                                    if depth > skel.bones.len() { break; }
+                                    cur = skel.bone(pid).and_then(|p| p.parent);
+                                }
+                                found.push((b.id, b.name.clone(), depth));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if bones.is_empty() {
+            return;
+        }
+
+        egui::CollapsingHeader::new("Skinning Weights")
+            .id_salt(("skinning_weights", path))
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let mut wp = shared.raster_settings.weight_paint;
+                if ui.checkbox(&mut wp, "Weight paint mode").changed() {
+                    shared.raster_settings.weight_paint = wp;
+                }
+                ui.label(
+                    egui::RichText::new("Paint tools add influence, Erase removes it.")
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(2.0);
+                ui.label("Bone:");
+                for (bid, name, depth) in &bones {
+                    let selected = shared.raster_settings.weight_paint_bone == Some(*bid);
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2.0, crate::panes::stage::bone_depth_color(*depth));
+                        if ui.selectable_label(selected, name).clicked() {
+                            shared.raster_settings.weight_paint_bone = Some(*bid);
+                            shared.raster_settings.weight_paint = true;
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            });
+    }
+
     /// Render a text-layer section: edit the text content, font, size, color,
     /// alignment, and box size of the active text layer. Driven by the *active*
     /// layer so it appears whenever a text layer is selected.
@@ -1480,7 +1595,7 @@ impl InfopanelPane {
                     if !content.font_family.is_empty()
                         && !lightningbeam_core::fonts::family_available(&content.font_family)
                     {
-                        ui.colored_label(egui::Color32::from_rgb(230, 160, 60), "⚠ missing");
+                        ui.colored_label(crate::theme::color(ui.ctx(), "warning-text"), "⚠ missing");
                     }
                 });
 
@@ -1907,6 +2022,8 @@ impl PaneRenderer for InfopanelPane {
                 if let Some(active_id) = *shared.active_layer_id {
                     self.render_raster_layer_section(ui, path, shared, active_id);
                     self.render_text_layer_section(ui, path, shared, active_id);
+                    self.render_group_armature_section(ui, path, shared, active_id);
+                    self.render_skinning_weights_section(ui, path, shared, active_id);
                 }
 
                 // Onion-skinning view settings — always available, regardless of selection.
@@ -1934,4 +2051,12 @@ fn render_color_slot_row(ui: &mut Ui, use_fg: &mut bool) {
         ui.selectable_value(use_fg, false, "BG")
             .on_hover_text("Background (fill) color");
     });
+}
+
+/// Whether any descendant of `group` (recursively through sub-groups) is `layer_id`.
+fn group_subtree_contains(group: &lightningbeam_core::layer::GroupLayer, layer_id: uuid::Uuid) -> bool {
+    fn contains(layer: &AnyLayer, id: uuid::Uuid) -> bool {
+        layer.id() == id || layer.children().iter().any(|ch| contains(ch, id))
+    }
+    group.children.iter().any(|ch| contains(ch, layer_id))
 }

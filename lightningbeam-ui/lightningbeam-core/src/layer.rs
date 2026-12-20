@@ -108,6 +108,12 @@ pub struct Layer {
 
     /// Animation data for this layer
     pub animation_data: AnimationData,
+
+    /// Layer transform (position / rotation / scale / skew), applied about the document centre.
+    /// Identity by default, so ungrouped/un-rigged layers are unaffected. Cascades to children
+    /// for group layers. `#[serde(default)]` keeps older `.beam` files loading.
+    #[serde(default)]
+    pub transform: crate::object::Transform,
 }
 
 impl Layer {
@@ -126,6 +132,7 @@ impl Layer {
             soloed: false,
             locked: false,
             animation_data: AnimationData::new(),
+            transform: crate::object::Transform::default(),
         }
     }
 
@@ -144,6 +151,7 @@ impl Layer {
             soloed: false,
             locked: false,
             animation_data: AnimationData::new(),
+            transform: crate::object::Transform::default(),
         }
     }
 
@@ -795,6 +803,12 @@ pub struct GroupLayer {
     /// has `Some`; regular groups default to `None` (inherit parent tempo).
     #[serde(default)]
     pub tempo_map: Option<TempoMap>,
+
+    /// Optional skeleton (armature). When `Some`, this group is a rig: its bones are keyframed
+    /// (curves in `layer.animation_data`, keyed by bone id) and — in a later phase — deform the
+    /// layers inside the group via per-pixel / per-control-point weights. A plain group has `None`.
+    #[serde(default)]
+    pub skeleton: Option<crate::skeleton::Skeleton>,
 }
 
 fn default_true() -> bool {
@@ -835,6 +849,7 @@ impl GroupLayer {
             children: Vec::new(),
             expanded: true,
             tempo_map: None,
+            skeleton: None,
         }
     }
 
@@ -849,6 +864,7 @@ impl GroupLayer {
             children: Vec::new(),
             expanded: false, // collapsed so it always renders a visible header row
             tempo_map: Some(TempoMap::constant(bpm)),
+            skeleton: None,
         }
     }
 
@@ -1124,6 +1140,34 @@ impl AnyLayer {
         }
     }
 
+    /// The layer's transform (position / rotation / scale / skew).
+    pub fn transform(&self) -> &crate::object::Transform {
+        &self.layer().transform
+    }
+
+    /// Mutable access to the layer's transform.
+    pub fn transform_mut(&mut self) -> &mut crate::object::Transform {
+        &mut self.layer_mut().transform
+    }
+
+    /// Child layers, for container layer types. Returns an empty slice for leaves, so callers can
+    /// recurse into `children()` unconditionally without matching on the variant.
+    pub fn children(&self) -> &[AnyLayer] {
+        match self {
+            AnyLayer::Group(g) => &g.children,
+            _ => &[],
+        }
+    }
+
+    /// Mutable child layers. `None` for non-container layers — a leaf can't hand back a
+    /// `&mut Vec`, and callers that mutate the child list need to know whether it's a container.
+    pub fn children_mut(&mut self) -> Option<&mut Vec<AnyLayer>> {
+        match self {
+            AnyLayer::Group(g) => Some(&mut g.children),
+            _ => None,
+        }
+    }
+
     /// Get the layer ID
     pub fn id(&self) -> Uuid {
         self.layer().id
@@ -1138,6 +1182,27 @@ impl AnyLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_transform_defaults_when_absent_from_json() {
+        // Back-compat: a `.beam` saved before Layer gained `transform` has no such field.
+        // `#[serde(default)]` must fill an identity transform rather than fail to load.
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000000",
+            "layer_type": "Vector",
+            "name": "old",
+            "has_custom_name": false,
+            "visible": true,
+            "opacity": 1.0,
+            "volume": 1.0,
+            "muted": false,
+            "soloed": false,
+            "locked": false,
+            "animation_data": { "curves": {} }
+        }"#;
+        let layer: Layer = serde_json::from_str(json).expect("legacy Layer JSON must still load");
+        assert_eq!(layer.transform, crate::object::Transform::default());
+    }
 
     #[test]
     fn tweened_graph_at_morphs_between_shape_keyframes() {

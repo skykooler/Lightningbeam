@@ -96,7 +96,7 @@ unsafe fn create_inner(windowed: bool) -> Result<DrmDevice, String> {
             ext_names.push(e);
         }
     }
-    let ext_ptrs: Vec<*const i8> = ext_names.iter().map(|c| c.as_ptr()).collect();
+    let ext_ptrs: Vec<*const std::ffi::c_char> = ext_names.iter().map(|c| c.as_ptr()).collect();
 
     // 5. Enable all supported physical-device features (so wgpu has what it needs) plus
     //    sampler YCbCr conversion (required for the NV12 multi-planar image).

@@ -12,6 +12,9 @@ pub enum SampleData {
         file_path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         embedded_data: Option<EmbeddedSampleData>,
+        /// MIDI note that plays the sample at its original pitch
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_note: Option<u8>,
     },
     #[serde(rename = "multi_sampler")]
     MultiSampler { layers: Vec<LayerData> },
@@ -24,6 +27,32 @@ pub struct EmbeddedSampleData {
     pub data_base64: String,
     /// Original sample rate
     pub sample_rate: u32,
+}
+
+/// A NAM model stored inside a preset or project (base64 of the `.nam` file), so it survives the
+/// original file moving and, for projects, the model's source going away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddedNamModel {
+    /// Base64 of the `.nam` file.
+    pub data_base64: String,
+    /// Attribution/provenance JSON (creator, license, source URL...), kept opaque here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<String>,
+}
+
+/// Which amp models `AudioGraph::to_preset_embedding` stores inside the preset.
+///
+/// Bundled models are never embedded (they ship with the app).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamEmbed {
+    /// Paths/references only. For anything that might be shared or that the UI re-reads.
+    None,
+    /// The user's own models (files they loaded), but never TONE3000 ones: their terms forbid
+    /// redistribution. For presets the user chose to include models in.
+    Shareable,
+    /// Every non-bundled model, TONE3000 included. Only for the user's own project file,
+    /// which is their archive.
+    All,
 }
 
 /// Layer data for MultiSampler
@@ -142,6 +171,11 @@ pub struct SerializedNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nam_model_path: Option<String>,
 
+    /// For AmpSim nodes: the model file itself, when embedded (see [`NamEmbed`]).
+    /// Preferred over `nam_model_path` on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nam_model_data: Option<EmbeddedNamModel>,
+
     /// For dynamic-port nodes (Mixer, SubtrackInputs): saved port count so ports
     /// round-trip correctly through save/load independent of connection order.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,7 +196,7 @@ pub struct SerializedNode {
 }
 
 /// Serialized group definition (frontend-only visual grouping, stored opaquely by backend)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SerializedGroup {
     pub id: u32,
     pub name: String,
@@ -175,8 +209,23 @@ pub struct SerializedGroup {
     pub parent_group_id: Option<u32>,
 }
 
+impl SerializedGroup {
+    /// Forget nodes that were removed from the graph, dropping groups left empty.
+    /// Node ids get reused, so a stale id would pull an unrelated node into the group.
+    pub fn forget_nodes(groups: &mut Vec<SerializedGroup>, removed: &[u32]) {
+        groups.retain_mut(|group| {
+            let had_members = !group.member_nodes.is_empty();
+            group.member_nodes.retain(|id| !removed.contains(id));
+            for boundary in [&mut group.boundary_inputs, &mut group.boundary_outputs] {
+                boundary.retain(|c| !removed.contains(&c.external_node) && !removed.contains(&c.internal_node));
+            }
+            !(had_members && group.member_nodes.is_empty())
+        });
+    }
+}
+
 /// Serialized boundary connection for group definitions
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SerializedBoundaryConnection {
     pub external_node: u32,
     pub external_port: usize,
@@ -204,6 +253,26 @@ pub struct SerializedConnection {
 }
 
 impl GraphPreset {
+    /// Remove the embedded model from every TONE3000 amp node, keeping the `tone3000:` reference
+    /// (so whoever opens the result is offered a download instead of getting a silent amp).
+    /// Recurses into VoiceAllocator templates. Returns how many models were removed.
+    pub fn strip_tone3000_models(&mut self) -> usize {
+        let mut removed = 0;
+        for node in &mut self.nodes {
+            let is_tone3000 = node
+                .nam_model_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(crate::audio::node_graph::nam_cache::TONE3000_PREFIX));
+            if is_tone3000 && node.nam_model_data.take().is_some() {
+                removed += 1;
+            }
+            if let Some(template) = node.template_graph.as_mut() {
+                removed += template.strip_tone3000_models();
+            }
+        }
+        removed
+    }
+
     /// Create a new preset with the given name
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -255,6 +324,7 @@ impl SerializedNode {
             sample_data: None,
             script_source: None,
             nam_model_path: None,
+            nam_model_data: None,
             num_ports: None,
             port_names: Vec::new(),
             automation_display_name: None,

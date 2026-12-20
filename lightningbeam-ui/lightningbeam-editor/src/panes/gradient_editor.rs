@@ -102,7 +102,7 @@ pub fn gradient_stop_editor(
         painter.add(egui::Shape::mesh(mesh));
     }
     // Outline.
-    painter.rect_stroke(bar, 2.0, Stroke::new(1.0, Color32::from_gray(60)), eframe::egui::StrokeKind::Middle);
+    painter.rect_stroke(bar, 2.0, Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")), eframe::egui::StrokeKind::Middle);
 
     // Click on bar → add stop.
     if bar_resp.clicked() {
@@ -242,7 +242,7 @@ pub fn gradient_stop_editor(
         let is_selected = *selected_stop == Some(i);
         let stroke = Stroke::new(
             if is_selected { 2.0 } else { 1.0 },
-            if is_selected { Color32::WHITE } else { Color32::from_gray(80) },
+            if is_selected { crate::theme::color(ui.ctx(), "indicator") } else { crate::theme::color(ui.ctx(), "color-swatch-border") },
         );
         let cx         = h_rect.center().x;
         let apex       = egui::pos2(cx, track.min.y);

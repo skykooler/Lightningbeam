@@ -497,8 +497,58 @@ impl AnimationCurve {
 /// Collection of animation curves for a layer
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AnimationData {
-    /// Map of animation targets to their curves
+    /// Map of animation targets to their curves.
+    ///
+    /// Serialized as a *sequence* of curves, not a map: the key type `AnimationTarget` is an enum
+    /// (it serializes to a JSON object, not a string), and JSON map keys must be strings — a
+    /// derived `HashMap<AnimationTarget, _>` serializer fails with "key must be a string" the
+    /// moment the map is non-empty. Each `AnimationCurve` already carries its `target`, so the map
+    /// is rebuilt from the sequence on load.
+    #[serde(with = "curves_as_seq", default)]
     pub curves: HashMap<AnimationTarget, AnimationCurve>,
+}
+
+/// serde adapter: `HashMap<AnimationTarget, AnimationCurve>` ⇄ `Vec<AnimationCurve>`.
+mod curves_as_seq {
+    use super::{AnimationCurve, AnimationTarget};
+    use serde::{Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+
+    pub fn serialize<S: Serializer>(
+        curves: &HashMap<AnimationTarget, AnimationCurve>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let values: Vec<&AnimationCurve> = curves.values().collect();
+        values.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<AnimationTarget, AnimationCurve>, D::Error> {
+        // Accept both the new sequence form and the old map form. The old
+        // `HashMap<AnimationTarget, _>` could only ever be serialized when empty (a non-empty map
+        // failed with "key must be a string"), so a map is always treated as empty.
+        struct CurvesVisitor;
+        impl<'de> serde::de::Visitor<'de> for CurvesVisitor {
+            type Value = HashMap<AnimationTarget, AnimationCurve>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence of animation curves (or a legacy empty map)")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = HashMap::new();
+                while let Some(curve) = seq.next_element::<AnimationCurve>()? {
+                    out.insert(curve.target.clone(), curve);
+                }
+                Ok(out)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                // Legacy empty map: drain any (never-present) entries and return empty.
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(HashMap::new())
+            }
+        }
+        deserializer.deserialize_any(CurvesVisitor)
+    }
 }
 
 impl AnimationData {
@@ -549,6 +599,25 @@ impl AnimationData {
             .unwrap_or(default)
     }
 
+    /// Evaluate the 7 transform properties for an object (clip instance or layer) at `time`,
+    /// keyed by `id` and falling back to `base` per-property when no curve exists.
+    pub fn eval_object_transform(
+        &self,
+        id: uuid::Uuid,
+        time: f64,
+        base: &crate::object::Transform,
+    ) -> crate::object::Transform {
+        let mut t = base.clone();
+        t.x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::X }, time, base.x);
+        t.y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::Y }, time, base.y);
+        t.rotation = self.eval(&AnimationTarget::Object { id, property: TransformProperty::Rotation }, time, base.rotation);
+        t.scale_x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::ScaleX }, time, base.scale_x);
+        t.scale_y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::ScaleY }, time, base.scale_y);
+        t.skew_x = self.eval(&AnimationTarget::Object { id, property: TransformProperty::SkewX }, time, base.skew_x);
+        t.skew_y = self.eval(&AnimationTarget::Object { id, property: TransformProperty::SkewY }, time, base.skew_y);
+        t
+    }
+
     /// Evaluate the effective transform for a clip instance at a given time.
     /// Uses animation curves if they exist, falling back to the clip instance's base transform.
     pub fn eval_clip_instance_transform(
@@ -558,16 +627,66 @@ impl AnimationData {
         base: &crate::object::Transform,
         base_opacity: f64,
     ) -> (crate::object::Transform, f64) {
-        let mut t = base.clone();
-        t.x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::X }, time, base.x);
-        t.y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Y }, time, base.y);
-        t.rotation = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Rotation }, time, base.rotation);
-        t.scale_x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::ScaleX }, time, base.scale_x);
-        t.scale_y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::ScaleY }, time, base.scale_y);
-        t.skew_x = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::SkewX }, time, base.skew_x);
-        t.skew_y = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::SkewY }, time, base.skew_y);
+        let t = self.eval_object_transform(instance_id, time, base);
         let opacity = self.eval(&AnimationTarget::Object { id: instance_id, property: TransformProperty::Opacity }, time, base_opacity);
         (t, opacity)
+    }
+
+    /// Evaluate a layer's own animated transform at `time`. The layer's `animation_data` keys its
+    /// own-transform curves by the layer's id (unique, so it never collides with the layer's
+    /// clip-instance curves). Layer opacity is a static property in phase 1b, so it isn't
+    /// evaluated here.
+    pub fn eval_layer_transform(
+        &self,
+        layer_id: uuid::Uuid,
+        time: f64,
+        base: &crate::object::Transform,
+    ) -> crate::object::Transform {
+        self.eval_object_transform(layer_id, time, base)
+    }
+
+    /// Whether this data holds any transform curve for `id` (any of the 7 transform properties).
+    /// Lets the per-frame bake skip layers/objects that aren't animated.
+    pub fn has_object_transform(&self, id: uuid::Uuid) -> bool {
+        use TransformProperty::*;
+        [X, Y, Rotation, ScaleX, ScaleY, SkewX, SkewY]
+            .iter()
+            .any(|&property| self.curves.contains_key(&AnimationTarget::Object { id, property }))
+    }
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn animation_data_with_curves_round_trips_through_json() {
+        // The regression: a non-empty HashMap<AnimationTarget, _> used to fail with
+        // "key must be a string" because the key enum serializes to an object.
+        let mut data = AnimationData::new();
+        let target = AnimationTarget::Object {
+            id: uuid::Uuid::from_u128(1),
+            property: TransformProperty::X,
+        };
+        let mut curve = AnimationCurve::new(target.clone(), 0.0);
+        curve.set_keyframe(Keyframe::linear(0.0, 0.0));
+        curve.set_keyframe(Keyframe::linear(10.0, 100.0));
+        data.set_curve(curve);
+
+        let json = serde_json::to_string(&data).expect("serialize must not fail");
+        let back: AnimationData = serde_json::from_str(&json).expect("deserialize");
+        let restored = back.get_curve(&target).expect("curve survives round-trip");
+        assert_eq!(restored.eval(5.0), 50.0);
+    }
+
+    #[test]
+    fn legacy_empty_map_still_loads() {
+        // Old files serialized an empty map as `{}`; it must still deserialize (as empty).
+        let data: AnimationData = serde_json::from_str(r#"{ "curves": {} }"#).unwrap();
+        assert!(data.curves.is_empty());
+        // And an absent field defaults to empty.
+        let data: AnimationData = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(data.curves.is_empty());
     }
 }
 

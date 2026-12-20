@@ -170,6 +170,13 @@ pub struct RasterToolSettings {
     // --- Gradient ---
     pub gradient: lightningbeam_core::gradient::ShapeGradient,
     pub gradient_opacity: f32,
+    // --- Weight paint (skeletal skinning, phase 2b) ---
+    /// When true, the raster brush tools paint into the selected bone's influence weight map
+    /// (single channel) instead of RGBA pixels. Paint adds influence, Erase removes it.
+    pub weight_paint: bool,
+    /// The bone whose weights are being painted (must belong to the active raster layer's armature
+    /// group). `None` ⇒ nothing to paint into (the stage shows a hint).
+    pub weight_paint_bone: Option<uuid::Uuid>,
 }
 
 impl RasterToolSettings {
@@ -270,6 +277,8 @@ impl Default for RasterToolSettings {
             liquify_strength: 0.5,
             gradient:         lightningbeam_core::gradient::ShapeGradient::default(),
             gradient_opacity: 1.0,
+            weight_paint: false,
+            weight_paint_bone: None,
         }
     }
 }

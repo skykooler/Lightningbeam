@@ -79,11 +79,14 @@ pub struct StrokeRecord {
     pub points: Vec<StrokePoint>,
 }
 
-/// Specifies how the raster content transitions to the next keyframe
+/// Specifies how a raster keyframe transitions to the next one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TweenType {
-    /// Hold the pixel buffer until the next keyframe
+    /// Hold the cel's state (pixels + transform) until the next keyframe — stepwise.
     Hold,
+    /// Motion tween: the pixels are held, but the cel's *transform* interpolates smoothly toward
+    /// the next keyframe's transform, so the drawing slides / rotates / scales between the two.
+    Motion,
 }
 
 impl Default for TweenType {
@@ -102,6 +105,60 @@ pub struct RasterProxy {
     pub pixels: Vec<u8>,
 }
 
+/// Source of globally-unique [`BoneWeights`] revisions.
+static NEXT_WEIGHTS_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_weights_revision() -> u64 {
+    NEXT_WEIGHTS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A cel's per-bone weight maps (bone id → single-channel `width * height` map), with a
+/// **revision** that changes whenever the maps may have changed.
+///
+/// It reads like the `HashMap` it wraps. Any *mutable* access (`insert`, `remove`, `entry`,
+/// `values_mut`, …) goes through `DerefMut`, which gives the map a fresh revision, so no mutation
+/// path can forget to signal a change. Revisions come from one global counter, so two different
+/// contents never share one — even if the whole value is replaced — which makes the revision a
+/// safe cache key for anything derived from the weights (the skinning mesh).
+#[derive(Clone, Debug)]
+pub struct BoneWeights {
+    maps: std::collections::HashMap<Uuid, Vec<u8>>,
+    revision: u64,
+}
+
+impl BoneWeights {
+    /// Identifies this exact content; changes on any mutable access.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl Default for BoneWeights {
+    fn default() -> Self {
+        Self { maps: std::collections::HashMap::new(), revision: next_weights_revision() }
+    }
+}
+
+impl From<std::collections::HashMap<Uuid, Vec<u8>>> for BoneWeights {
+    fn from(maps: std::collections::HashMap<Uuid, Vec<u8>>) -> Self {
+        Self { maps, revision: next_weights_revision() }
+    }
+}
+
+impl std::ops::Deref for BoneWeights {
+    type Target = std::collections::HashMap<Uuid, Vec<u8>>;
+    fn deref(&self) -> &Self::Target {
+        &self.maps
+    }
+}
+
+impl std::ops::DerefMut for BoneWeights {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = next_weights_revision();
+        &mut self.maps
+    }
+}
+
 /// A single keyframe of a raster layer
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RasterKeyframe {
@@ -114,6 +171,12 @@ pub struct RasterKeyframe {
     /// Stroke history (for potential replay / future non-destructive editing)
     pub stroke_log: Vec<StrokeRecord>,
     pub tween_after: TweenType,
+    /// The layer's transform for this cel (position / rotation / scale / skew), pivoting about
+    /// the document centre. A raster layer's effective transform is the transform of the keyframe
+    /// at-or-before the current time (stepwise / hold), so a transform edit only affects that
+    /// cel's span. `#[serde(default)]` keeps older `.beam` files loading.
+    #[serde(default)]
+    pub transform: crate::object::Transform,
     /// Raw RGBA pixel buffer (width × height × 4 bytes).
     ///
     /// This is the working in-memory representation used by the brush engine and renderer.
@@ -143,9 +206,30 @@ pub struct RasterKeyframe {
     /// keyframe has no persisted proxy yet (new/unsaved, or pre-proxy project).
     #[serde(skip)]
     pub proxy: Option<RasterProxy>,
+    /// Per-bone influence weight maps for skeletal skinning (phase 2b). One single-channel
+    /// (`u8`, 0..=255) map per bone id, each `width * height` in this cel's **local** pixel space
+    /// so the weights move with the art. Painted with the brush tools in weight-paint mode and
+    /// normalized across bones at deform time (2c). Bulk binary — persisted alongside the pixels in
+    /// the container, never in the document JSON.
+    #[serde(skip)]
+    pub bone_weights: BoneWeights,
 }
 
 fn default_true() -> bool { true }
+
+/// Linear interpolation between two transforms, component-wise, for motion tweens.
+fn lerp_transform(a: &crate::object::Transform, b: &crate::object::Transform, t: f64) -> crate::object::Transform {
+    let l = |x: f64, y: f64| x + (y - x) * t;
+    crate::object::Transform {
+        x: l(a.x, b.x),
+        y: l(a.y, b.y),
+        rotation: l(a.rotation, b.rotation),
+        scale_x: l(a.scale_x, b.scale_x),
+        scale_y: l(a.scale_y, b.scale_y),
+        skew_x: l(a.skew_x, b.skew_x),
+        skew_y: l(a.skew_y, b.skew_y),
+    }
+}
 
 impl RasterKeyframe {
     /// Returns true when the pixel buffer has been initialised (non-blank).
@@ -162,12 +246,32 @@ impl RasterKeyframe {
             height,
             stroke_log: Vec::new(),
             tween_after: TweenType::Hold,
+            transform: crate::object::Transform::default(),
             raw_pixels: Vec::new(),
             texture_dirty: true,
             needs_fault_in: false,
             dirty: false,
             proxy: None,
+            bone_weights: BoneWeights::default(),
         }
+    }
+
+    /// The influence-weight map for `bone_id` (single channel, `width * height`, 0..=255), or
+    /// `None` if this cel has never been weight-painted for that bone.
+    pub fn weight_map(&self, bone_id: Uuid) -> Option<&[u8]> {
+        self.bone_weights.get(&bone_id).map(|v| v.as_slice())
+    }
+
+    /// The influence-weight map for `bone_id`, creating a zero-filled (`width * height`) map if this
+    /// cel had none. Used by the weight-paint brush to accumulate influence.
+    pub fn weight_map_mut(&mut self, bone_id: Uuid) -> &mut Vec<u8> {
+        let len = (self.width as usize) * (self.height as usize);
+        self.bone_weights.entry(bone_id).or_insert_with(|| vec![0u8; len])
+    }
+
+    /// True if any bone has a weight map painted on this cel.
+    pub fn has_weights(&self) -> bool {
+        self.bone_weights.values().any(|m| m.iter().any(|&w| w != 0))
     }
 
     /// Change the canvas to `(new_w, new_h)`. `Scale` resamples the content (Lanczos3) to fill the
@@ -205,6 +309,33 @@ impl RasterKeyframe {
                 }
             };
             self.proxy = None; // invalidate any downsampled proxy
+        }
+        // Resample each bone weight map to the new size so it stays aligned with the pixels (single
+        // channel; nearest/Lanczos as for pixels). Maps that don't match the old dims are dropped.
+        if !self.bone_weights.is_empty() {
+            let (ow, oh) = (self.width, self.height);
+            for map in self.bone_weights.values_mut() {
+                if map.len() != (ow as usize) * (oh as usize) {
+                    *map = vec![0u8; (new_w as usize) * (new_h as usize)];
+                    continue;
+                }
+                let old = std::mem::take(map);
+                *map = match mode {
+                    RasterResizeMode::Scale => match image::GrayImage::from_raw(ow, oh, old) {
+                        Some(img) => image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3).into_raw(),
+                        None => vec![0u8; (new_w as usize) * (new_h as usize)],
+                    },
+                    RasterResizeMode::Canvas => {
+                        let mut buf = vec![0u8; (new_w as usize) * (new_h as usize)];
+                        let (copy_w, copy_h) = (ow.min(new_w) as usize, oh.min(new_h) as usize);
+                        let (owu, nwu) = (ow as usize, new_w as usize);
+                        for y in 0..copy_h {
+                            buf[y * nwu..y * nwu + copy_w].copy_from_slice(&old[y * owu..y * owu + copy_w]);
+                        }
+                        buf
+                    }
+                };
+            }
         }
         self.width = new_w;
         self.height = new_h;
@@ -296,8 +427,80 @@ impl RasterLayer {
         } else {
             (width, height)
         };
+        // A blank cel keeps the previous transform so the layer doesn't snap back to identity —
+        // only the pixels are blank.
+        let transform = self.effective_transform(time);
         let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
-        let kf = RasterKeyframe::new(time, w, h);
+        let mut kf = RasterKeyframe::new(time, w, h);
+        kf.transform = transform;
+        let id = kf.id;
+        self.keyframes.insert(insert_idx, kf);
+        Some(id)
+    }
+
+    /// The layer's effective transform at `time`. Normally the transform of the keyframe
+    /// at-or-before `time` (stepwise / hold). When that keyframe's `tween_after` is
+    /// [`TweenType::Motion`] and a next keyframe exists, the transform interpolates linearly toward
+    /// the next keyframe's transform. Identity if there's no keyframe yet.
+    pub fn effective_transform(&self, time: f64) -> crate::object::Transform {
+        let idx = self.keyframes.partition_point(|kf| kf.time <= time);
+        if idx == 0 {
+            return crate::object::Transform::default();
+        }
+        let prev = &self.keyframes[idx - 1];
+        if prev.tween_after == TweenType::Motion {
+            if let Some(next) = self.keyframes.get(idx) {
+                let span = next.time - prev.time;
+                if span > 1e-9 {
+                    let t = ((time - prev.time) / span).clamp(0.0, 1.0);
+                    return lerp_transform(&prev.transform, &next.transform, t);
+                }
+            }
+        }
+        prev.transform.clone()
+    }
+
+    /// True when `time` is strictly inside a motion-tween span (the active cel has
+    /// `tween_after == Motion` and there's a next cel). Editing a cel's transform mid-tween would
+    /// be confusing (the handles show the interpolated pose but writes hit the start cel), so the
+    /// transform tool locks there — you edit at the keyframes instead.
+    pub fn is_transform_tweened_at(&self, time: f64) -> bool {
+        let tol = 0.001;
+        let idx = self.keyframes.partition_point(|kf| kf.time <= time);
+        if idx == 0 {
+            return false;
+        }
+        let prev = &self.keyframes[idx - 1];
+        prev.tween_after == TweenType::Motion
+            && (time - prev.time).abs() > tol
+            && self.keyframes.get(idx).map_or(false, |next| (next.time - time).abs() > tol)
+    }
+
+    /// Insert a keyframe at `time` that duplicates the keyframe currently shown at `time` (the one
+    /// at-or-before it) — its pixels AND its transform. Returns the new keyframe's id, or `None`
+    /// if a keyframe already exists at `time` or there's nothing to copy. Used by "New Keyframe"
+    /// so a new cel starts from the previous drawing rather than blank (blank is a separate
+    /// command).
+    pub fn insert_duplicate_keyframe_at(&mut self, time: f64) -> Option<Uuid> {
+        if self.keyframe_index_at_exact(time, 0.001).is_some() {
+            return None;
+        }
+        // Snapshot the source keyframe's pixels/dims/transform/weights.
+        let source = self.keyframe_at(time)?;
+        let (w, h, pixels, transform, weights) = (
+            source.width,
+            source.height,
+            source.raw_pixels.clone(),
+            source.transform.clone(),
+            source.bone_weights.clone(),
+        );
+
+        let insert_idx = self.keyframes.partition_point(|kf| kf.time < time);
+        let mut kf = RasterKeyframe::new(time, w, h);
+        kf.raw_pixels = pixels;
+        kf.transform = transform;
+        kf.bone_weights = weights;
+        kf.texture_dirty = true;
         let id = kf.id;
         self.keyframes.insert(insert_idx, kf);
         Some(id)
@@ -332,4 +535,49 @@ impl LayerTrait for RasterLayer {
     fn set_soloed(&mut self, soloed: bool) { self.layer.soloed = soloed; }
     fn locked(&self) -> bool { self.layer.locked }
     fn set_locked(&mut self, locked: bool) { self.layer.locked = locked; }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    #[test]
+    fn effective_transform_is_stepwise_per_cel() {
+        let mut rl = RasterLayer::new("r");
+        // Seed a t=0 keyframe (mirrors layer creation) and a t=60 duplicate.
+        rl.keyframes.push(RasterKeyframe::new(0.0, 100, 100));
+        let kf60 = rl.insert_duplicate_keyframe_at(60.0).expect("dup at 60");
+
+        // Move only the t=60 cel.
+        rl.keyframes.iter_mut().find(|k| k.id == kf60).unwrap().transform.x = 100.0;
+
+        // Stepwise: before 60 holds the t=0 cel (x=0); at/after 60 uses the t=60 cel (x=100).
+        assert_eq!(rl.effective_transform(1.0).x, 0.0, "frame 1 keeps the original cel");
+        assert_eq!(rl.effective_transform(59.9).x, 0.0);
+        assert_eq!(rl.effective_transform(60.0).x, 100.0, "frame 60 uses the edited cel");
+        assert_eq!(rl.effective_transform(120.0).x, 100.0);
+    }
+
+    #[test]
+    fn motion_tween_interpolates_transform_between_cels() {
+        let mut rl = RasterLayer::new("r");
+        rl.keyframes.push(RasterKeyframe::new(0.0, 100, 100));
+        let kf10 = rl.insert_duplicate_keyframe_at(10.0).unwrap();
+        rl.keyframes.iter_mut().find(|k| k.id == kf10).unwrap().transform.x = 100.0;
+
+        // Stepwise by default: mid-span holds the start cel.
+        assert_eq!(rl.effective_transform(5.0).x, 0.0);
+
+        // Turn the t=0 cel into a motion tween → transform interpolates 0..100 over 0..10.
+        rl.keyframes[0].tween_after = TweenType::Motion;
+        assert!((rl.effective_transform(5.0).x - 50.0).abs() < 1e-6, "expected 50 at the midpoint");
+        assert_eq!(rl.effective_transform(0.0).x, 0.0);
+        assert_eq!(rl.effective_transform(10.0).x, 100.0);
+        // Past the last keyframe there is nothing to tween to → hold.
+        assert_eq!(rl.effective_transform(20.0).x, 100.0);
+
+        assert!(rl.is_transform_tweened_at(5.0), "mid-span is locked for editing");
+        assert!(!rl.is_transform_tweened_at(0.0), "at a keyframe is editable");
+        assert!(!rl.is_transform_tweened_at(10.0));
+    }
 }

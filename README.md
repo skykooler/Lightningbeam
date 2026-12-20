@@ -121,6 +121,12 @@ Create a comprehensive FOSS alternative for 2D-focused multimedia work, integrat
 - **Integrated:** Seamless workflow across animation, audio, and video
 - **Open:** Free and open-source, built on open standards
 
+## Acknowledgements
+
+Amp simulation runs [Neural Amp Modeler](https://www.neuralampmodeler.com) models (including the new A2 architecture) through [NeuralAudio](https://github.com/mikeoliphant/NeuralAudio).
+
+Guitar amp and pedal captures can be browsed and loaded in-app from **[TONE3000](https://www.tone3000.com)**, the community library of NAM captures. Lightningbeam doesn't ship or redistribute any TONE3000 models: you sign in with your own TONE3000 account and download the ones you choose. Each capture belongs to its creator and keeps its own license, and Lightningbeam shows the creator and license wherever a TONE3000 model is used.
+
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

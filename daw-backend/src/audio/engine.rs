@@ -1984,7 +1984,7 @@ impl Engine {
                 }
             }
 
-            Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags) => {
+            Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags, embed_models) => {
                 let graph = match self.project.get_track(track_id) {
                     Some(TrackNode::Midi(track)) => Some(&track.instrument_graph),
                     Some(TrackNode::Audio(track)) => Some(&track.effects_graph),
@@ -1992,8 +1992,13 @@ impl Engine {
                     _ => None,
                 };
                 if let Some(graph) = graph {
-                    // Serialize the graph to a preset
-                    let mut preset = graph.to_preset(&preset_name);
+                    // Serialize the graph to a preset. A shared preset may carry the user's own amp
+                    // models if asked to, but never TONE3000 ones.
+                    use crate::audio::node_graph::preset::NamEmbed;
+                    let mut preset = graph.to_preset_embedding(
+                        &preset_name,
+                        if embed_models { NamEmbed::Shareable } else { NamEmbed::None },
+                    );
                     preset.metadata.description = description;
                     preset.metadata.tags = tags;
                     preset.metadata.author = String::from("User");
@@ -2332,13 +2337,8 @@ impl Engine {
                     let node_idx = NodeIndex::new(node_id as usize);
                     if let Some(graph_node) = graph.get_graph_node_mut(node_idx) {
                         if let Some(amp_sim) = graph_node.node.as_any_mut().downcast_mut::<AmpSimNode>() {
-                            let result = if let Some(bundled_name) = model_path.strip_prefix("bundled:") {
-                                eprintln!("[AmpSim] Loading bundled model: {}", bundled_name);
-                                amp_sim.load_bundled_model(bundled_name)
-                            } else {
-                                eprintln!("[AmpSim] Loading model from file: {}", model_path);
-                                amp_sim.load_model(&model_path)
-                            };
+                            eprintln!("[AmpSim] Loading model: {}", model_path);
+                            let result = amp_sim.load_model_ref(&model_path);
                             match &result {
                                 Ok(()) => eprintln!("[AmpSim] Model loaded successfully"),
                                 Err(e) => eprintln!("[AmpSim] Failed to load NAM model: {}", e),
@@ -2429,6 +2429,7 @@ impl Engine {
                         if let Some(graph_node) = graph.get_graph_node_mut(node_idx) {
                             if let Some(multi_node) = graph_node.node.as_any_mut().downcast_mut::<MultiSamplerNode>() {
                                 multi_node.add_layer(
+                                    None,
                                     mono_samples, sample_rate,
                                     key_min, key_max, root_key,
                                     0, 127, None, None, LoopMode::OneShot,
@@ -2841,6 +2842,15 @@ impl Engine {
                     }
                 }
             }
+            Query::CopyNodes(track_id, va_id, ids) => {
+                QueryResponse::GraphNodes(self.edit_graph(track_id, va_id, false, |graph| Box::new(graph.copy_nodes(&ids))))
+            }
+            Query::TakeNodes(track_id, va_id, ids) => {
+                QueryResponse::GraphNodes(self.edit_graph(track_id, va_id, true, |graph| Box::new(graph.take_nodes(&ids))))
+            }
+            Query::InsertNodes(track_id, va_id, fragment, groups) => {
+                QueryResponse::NodesInserted(self.edit_graph(track_id, va_id, true, |graph| graph.insert_nodes(*fragment, &groups)))
+            }
             Query::GetTemplateState(track_id, voice_allocator_id) => {
                 if let Some(TrackNode::Midi(track)) = self.project.get_track_mut(track_id) {
                     let graph = &mut track.instrument_graph;
@@ -3177,6 +3187,9 @@ impl Engine {
                 self.project.prepare_for_save();
                 QueryResponse::ProjectRetrieved(Ok(Box::new(self.project.clone())))
             }
+            Query::CountTone3000Models => {
+                QueryResponse::Tone3000ModelCount(self.project.count_tone3000_models())
+            }
             Query::SetProject(new_project) => {
                 // Replace the current project with the new one
                 // Need to rebuild audio graphs with current sample_rate and buffer_size
@@ -3253,6 +3266,40 @@ impl Engine {
             Ok(_) => {},
             Err(_) => eprintln!("❌ [ENGINE] FAILED to send query response - queue full!"),
         }
+    }
+
+    /// Run `edit` on a track's graph, or on the template of one of its voice allocators.
+    fn edit_graph<R>(
+        &mut self,
+        track_id: TrackId,
+        voice_allocator_id: Option<u32>,
+        modifies: bool,
+        edit: impl FnOnce(&mut AudioGraph) -> R,
+    ) -> Result<R, String> {
+        let graph = match self.project.get_track_mut(track_id) {
+            Some(TrackNode::Midi(track)) => &mut track.instrument_graph,
+            Some(TrackNode::Audio(track)) => &mut track.effects_graph,
+            Some(TrackNode::Group(track)) => &mut track.audio_graph,
+            None => return Err(format!("Track {} not found", track_id)),
+        };
+        let result = match voice_allocator_id {
+            None => edit(graph),
+            Some(id) => {
+                let va = graph.get_node_mut(NodeIndex::new(id as usize))
+                    .and_then(|node| node.as_any_mut().downcast_mut::<VoiceAllocatorNode>())
+                    .ok_or("Voice allocator node not found")?;
+                let result = edit(va.template_graph_mut());
+                if modifies {
+                    va.rebuild_voices();
+                }
+                result
+            }
+        };
+        if modifies {
+            self.set_track_graph_is_default(track_id, false);
+            let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
+        }
+        Ok(result)
     }
 
     /// Set graph_is_default on any track type.
@@ -4371,8 +4418,8 @@ impl EngineController {
     }
 
     /// Save the current graph as a preset
-    pub fn graph_save_preset(&mut self, track_id: TrackId, preset_path: String, preset_name: String, description: String, tags: Vec<String>) {
-        let _ = self.command_tx.push(Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags));
+    pub fn graph_save_preset(&mut self, track_id: TrackId, preset_path: String, preset_name: String, description: String, tags: Vec<String>, embed_models: bool) {
+        let _ = self.command_tx.push(Command::GraphSavePreset(track_id, preset_path, preset_name, description, tags, embed_models));
     }
 
     /// Load a preset into a track's graph
@@ -4526,6 +4573,60 @@ impl EngineController {
         }
 
         Err("Query timeout".to_string())
+    }
+
+    /// Send a query and wait for the response that `accept` recognizes
+    fn query_nodes<R>(&mut self, query: Query, accept: impl Fn(QueryResponse) -> Option<Result<R, String>>) -> Result<R, String> {
+        self.query_tx.push(query).map_err(|_| "Failed to send query - queue full".to_string())?;
+
+        // Nodes can carry large samples
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match self.query_response_rx.pop() {
+                Ok(response) => if let Some(result) = accept(response) {
+                    return result;
+                },
+                Err(_) => std::thread::sleep(std::time::Duration::from_micros(100)),
+            }
+        }
+        Err("Query timeout".to_string())
+    }
+
+    /// Copy nodes, with every connection that touches them, from a track's graph or from the
+    /// template of one of its voice allocators.
+    pub fn copy_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, ids: Vec<u32>) -> Result<crate::audio::node_graph::GraphPreset, String> {
+        self.query_nodes(Query::CopyNodes(track_id, voice_allocator_id, ids), |r| match r {
+            QueryResponse::GraphNodes(nodes) => Some(nodes.map(|n| *n)),
+            _ => None,
+        })
+    }
+
+    /// Remove nodes. The result can be passed to `restore_graph_nodes`.
+    pub fn take_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, ids: Vec<u32>) -> Result<crate::audio::node_graph::GraphPreset, String> {
+        self.query_nodes(Query::TakeNodes(track_id, voice_allocator_id, ids), |r| match r {
+            QueryResponse::GraphNodes(nodes) => Some(nodes.map(|n| *n)),
+            _ => None,
+        })
+    }
+
+    /// Insert copies of nodes, as members of the given groups. Returns their new ids, in order.
+    pub fn insert_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, nodes: &crate::audio::node_graph::GraphPreset, groups: Vec<u32>) -> Result<Vec<u32>, String> {
+        // Samples and models are loaded here rather than on the audio thread
+        let fragment = crate::audio::node_graph::NodeFragment::copying(nodes, self.sample_rate, 8192)?;
+        self.send_graph_nodes(track_id, voice_allocator_id, fragment, groups)
+    }
+
+    /// Put nodes back after `take_graph_nodes`, with their connections and groups. Returns their ids.
+    pub fn restore_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, nodes: &crate::audio::node_graph::GraphPreset) -> Result<Vec<u32>, String> {
+        let fragment = crate::audio::node_graph::NodeFragment::restoring(nodes, self.sample_rate, 8192)?;
+        self.send_graph_nodes(track_id, voice_allocator_id, fragment, Vec::new())
+    }
+
+    fn send_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, fragment: crate::audio::node_graph::NodeFragment, groups: Vec<u32>) -> Result<Vec<u32>, String> {
+        self.query_nodes(Query::InsertNodes(track_id, voice_allocator_id, Box::new(fragment), groups), |r| match r {
+            QueryResponse::NodesInserted(ids) => Some(ids),
+            _ => None,
+        })
     }
 
     /// Query a template graph state
@@ -4984,6 +5085,22 @@ impl EngineController {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
+        Err("Query timeout".to_string())
+    }
+
+    /// Number of amp nodes currently using a TONE3000 model (blocking, with timeout).
+    pub fn count_tone3000_models(&mut self) -> Result<usize, String> {
+        if self.query_tx.push(Query::CountTone3000Models).is_err() {
+            return Err("Failed to send query - queue full".to_string());
+        }
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(2);
+        while start.elapsed() < timeout {
+            if let Ok(QueryResponse::Tone3000ModelCount(n)) = self.query_response_rx.pop() {
+                return Ok(n);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Err("Query timeout".to_string())
     }
 

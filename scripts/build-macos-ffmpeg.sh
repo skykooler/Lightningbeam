@@ -1,0 +1,135 @@
+#!/bin/bash
+# Build the static FFmpeg used by macOS builds, with every encoder the editor offers:
+# H.264/H.265 (VideoToolbox), VP8/VP9 (libvpx), Opus (libopus), MP3 (LAME) and WebP (libwebp).
+#
+#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix>
+#
+# Then build the editor with FFMPEG_DIR=<install-prefix>. Used by CI (build.yml) and for local
+# development, so both link the same thing. Needs nasm, pkg-config and the Xcode command line tools.
+# JOBS limits parallelism (default: all cores).
+set -euo pipefail
+
+ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix>}
+PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix>}
+JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
+
+FFMPEG_TAG=n8.0.4
+LAME_VERSION=3.100
+LAME_SHA=ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
+OPUS_VERSION=1.6.1
+OPUS_SHA=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+VPX_VERSION=1.17.0
+VPX_SHA=1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
+WEBP_VERSION=1.6.0
+WEBP_SHA=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+
+case $ARCH in
+  arm64)  HOST=aarch64-apple-darwin; VPX_TARGET=arm64-darwin20-gcc ;;
+  x86_64) HOST=x86_64-apple-darwin;  VPX_TARGET=x86_64-darwin20-gcc ;;
+  *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
+esac
+
+export MACOSX_DEPLOYMENT_TARGET=11.0 # matches LSMinimumSystemVersion in the app bundle
+FLAGS="-arch $ARCH -O2 -fPIC"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+DEPS=$WORK/deps
+cd "$WORK"
+
+fetch() { # url sha256
+  curl -fsSL --retry 3 -o src.tar.gz "$1"
+  echo "$2  src.tar.gz" | shasum -a 256 -c -
+  tar xzf src.tar.gz
+}
+
+# Run quietly, showing the end of the log only on failure
+run() {
+  echo "+ $*"
+  "$@" >log.txt 2>&1 || { tail -60 log.txt >&2; exit 1; }
+}
+
+echo "=== LAME $LAME_VERSION ($ARCH)"
+fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" $LAME_SHA
+cd "lame-$LAME_VERSION"
+run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
+  --disable-frontend --disable-decoder --disable-gtktest CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+run make -j"$JOBS"
+run make install
+cd "$WORK"
+
+echo "=== Opus $OPUS_VERSION ($ARCH)"
+fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" $OPUS_SHA
+cd "opus-$OPUS_VERSION"
+run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
+  --disable-doc --disable-extra-programs CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+run make -j"$JOBS"
+run make install
+cd "$WORK"
+
+echo "=== libvpx $VPX_VERSION ($ARCH)"
+fetch "https://github.com/webmproject/libvpx/archive/refs/tags/v$VPX_VERSION.tar.gz" $VPX_SHA
+mkdir vpx-build && cd vpx-build
+run "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
+  --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests
+run make -j"$JOBS"
+run make install
+cd "$WORK"
+
+echo "=== libwebp $WEBP_VERSION ($ARCH)"
+fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$WEBP_VERSION.tar.gz" $WEBP_SHA
+cd "libwebp-$WEBP_VERSION"
+run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared --enable-libwebpmux \
+  --disable-png --disable-jpeg --disable-tiff --disable-gif --disable-gl --disable-sdl --disable-wic \
+  CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+run make -j"$JOBS"
+run make install
+cd "$WORK"
+
+echo "=== FFmpeg $FFMPEG_TAG ($ARCH)"
+run git clone --depth 1 -b $FFMPEG_TAG https://github.com/FFmpeg/FFmpeg ffmpeg
+cd ffmpeg
+CROSS=()
+[ "$ARCH" = "$(uname -m)" ] || CROSS=(--enable-cross-compile)
+# Autodetect is off so nothing from the build machine (e.g. Homebrew) leaks in; PKG_CONFIG_LIBDIR
+# likewise limits pkg-config to the libraries built above.
+export PKG_CONFIG_LIBDIR=$DEPS/lib/pkgconfig
+run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$ARCH" --target-os=darwin \
+  --cc="cc -arch $ARCH" --pkg-config=pkg-config --pkg-config-flags=--static \
+  --extra-cflags="-I$DEPS/include" --extra-ldflags="-L$DEPS/lib" \
+  --enable-static --disable-shared --enable-pthreads --enable-pic \
+  --disable-autodetect --disable-programs --disable-doc --disable-debug \
+  --enable-videotoolbox --enable-libmp3lame --enable-libopus --enable-libvpx --enable-libwebp
+run make -j"$JOBS"
+run make install
+
+# ffmpeg-sys-next only links FFmpeg's own libraries when given FFMPEG_DIR, so fold the codec
+# libraries into libavcodec.a.
+libtool -static -no_warning_for_no_symbols -o "$WORK/libavcodec.a" "$PREFIX/lib/libavcodec.a" \
+  "$DEPS"/lib/lib{mp3lame,opus,vpx,webp,webpmux,sharpyuv}.a
+mv "$WORK/libavcodec.a" "$PREFIX/lib/libavcodec.a"
+
+# Prove it links using only the installed files, and that every encoder is registered
+cat > "$WORK/check.c" <<'C'
+#include <libavcodec/avcodec.h>
+#include <stdio.h>
+int main(void) {
+  const char *names[] = {"h264_videotoolbox", "hevc_videotoolbox", "libvpx", "libvpx-vp9", "libopus", "libmp3lame", "libwebp"};
+  int missing = 0;
+  for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+    int ok = avcodec_find_encoder_by_name(names[i]) != NULL;
+    printf("  %-18s %s\n", names[i], ok ? "ok" : "MISSING");
+    missing += !ok;
+  }
+  return missing;
+}
+C
+cc -arch "$ARCH" -I"$PREFIX/include" "$WORK/check.c" -L"$PREFIX/lib" -lavcodec -lswresample -lavutil -lc++ \
+  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation \
+  -framework CoreServices -o "$WORK/check"
+echo "=== Encoders"
+if arch -"$ARCH" /usr/bin/true 2>/dev/null; then
+  "$WORK/check"
+else
+  echo "  linked OK (cannot run $ARCH binaries on this machine)"
+fi
+echo "Installed to $PREFIX"

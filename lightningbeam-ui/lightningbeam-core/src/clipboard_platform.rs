@@ -10,11 +10,8 @@
 //! clipboard formats directly via each platform's native clipboard API.
 //!
 //! # Platform notes
-//! - **macOS**: NSPasteboard via objc2 — appends entries to the clipboard that
-//!   arboard already opened; must be called *after* `arboard::set_text()` /
-//!   `set_image()` since arboard calls `clearContents` internally.
-//! - **Windows**: `RegisterClipboardFormat` + `SetClipboardData` — appends to
-//!   the clipboard arboard already populated; must be called *after* arboard.
+//! - **macOS**: NSPasteboard via objc2.
+//! - **Windows**: `RegisterClipboardFormat` + `SetClipboardData`.
 //! - **Linux/Wayland**: `wl-clipboard-rs` — creates its own Wayland connection
 //!   and spawns a background thread to serve clipboard requests; no external
 //!   tools required.
@@ -24,8 +21,7 @@
 
 /// Set one or more `(mime_type, data)` pairs on the platform clipboard.
 ///
-/// On macOS and Windows this must be called **after** `arboard::Clipboard::set_text()` /
-/// `set_image()` because arboard empties the clipboard first.
+/// Replaces whatever was on the clipboard.
 ///
 /// On Linux/X11 only the first entry is used.
 pub fn set(entries: &[(&str, &[u8])]) {
@@ -48,13 +44,18 @@ mod platform_impl {
     use objc2_foundation::{NSData, NSString};
 
     pub fn set(entries: &[(&str, &[u8])]) {
-        let pb = NSPasteboard::generalPasteboard();
+        set_on(&NSPasteboard::generalPasteboard(), entries);
+    }
+
+    fn set_on(pb: &NSPasteboard, entries: &[(&str, &[u8])]) {
+        // Takes ownership: without it, setData:forType: fails once another app has copied
+        pb.clearContents();
         for &(mime, data) in entries {
             let ns_type = NSString::from_str(mime);
             let ns_data = NSData::with_bytes(data);
-            // setData:forType: appends to the current clipboard contents
-            // (arboard already called clearContents, so no double-clear needed).
-            pb.setData_forType(Some(&ns_data), &ns_type);
+            if !pb.setData_forType(Some(&ns_data), &ns_type) {
+                eprintln!("[clipboard_platform] couldn't set {mime}");
+            }
         }
     }
 
@@ -70,6 +71,29 @@ mod platform_impl {
         }
         None
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Copying must work when the pasteboard was last written by something else.
+        #[test]
+        fn copying_takes_over_the_pasteboard() {
+            // Not the general pasteboard, which belongs to whoever runs the tests
+            let pb = NSPasteboard::pasteboardWithUniqueName();
+            let (ours, text) = (NSString::from_str("application/x-test"), NSString::from_str("public.utf8-plain-text"));
+            let read = |kind: &NSString| pb.dataForType(kind).map(|d| d.to_vec());
+            for data in [&b"one"[..], b"two"] {
+                set_on(&pb, &[("application/x-test", data)]);
+                assert_eq!(read(&ours).as_deref(), Some(data));
+                assert_eq!(read(&text), None, "what was there before is gone");
+
+                pb.clearContents();
+                pb.setData_forType(Some(&NSData::with_bytes(b"other app")), &text);
+                assert_eq!(read(&ours), None);
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────── Windows ────────────────────────────────
@@ -81,7 +105,7 @@ mod platform_impl {
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -104,12 +128,12 @@ mod platform_impl {
     }
 
     pub fn set(entries: &[(&str, &[u8])]) {
-        // arboard already called EmptyClipboard; we just append new formats.
-        // OpenClipboard(NULL) acquires ownership without clearing.
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 return;
             }
+            // Otherwise what another app copied stays next to our formats
+            EmptyClipboard();
             for &(mime, data) in entries {
                 let fmt = registered_format(mime);
                 let h = GlobalAlloc(GMEM_MOVEABLE, data.len());

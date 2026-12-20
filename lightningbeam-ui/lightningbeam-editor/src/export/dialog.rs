@@ -282,7 +282,7 @@ impl ExportDialog {
 
                 // Error message (if any)
                 if let Some(error) = &self.error_message {
-                    ui.colored_label(egui::Color32::RED, error);
+                    ui.colored_label(crate::theme::color(ui.ctx(), "error-text"), error);
                     ui.add_space(8.0);
                 }
 
@@ -393,6 +393,10 @@ impl ExportDialog {
                     AudioFormat::Aac => {
                         self.audio_settings.sample_rate = 44100;
                         self.audio_settings.bitrate_kbps = 256;
+                    }
+                    AudioFormat::Opus => {
+                        self.audio_settings.sample_rate = 48000;
+                        self.audio_settings.bitrate_kbps = 192;
                     }
                     AudioFormat::Flac | AudioFormat::Wav => {
                         self.audio_settings.sample_rate = 48000;

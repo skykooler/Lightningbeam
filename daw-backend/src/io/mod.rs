@@ -2,6 +2,8 @@ pub mod audio_file;
 pub mod midi_file;
 pub mod midi_input;
 pub mod wav_writer;
+#[cfg(windows)]
+pub mod wasapi_output;
 
 pub use audio_file::{AudioFile, AudioFormat, AudioMetadata, WavHeaderInfo, WaveformChunk, WaveformChunkKey, WaveformPeak, parse_wav_header, read_metadata};
 pub use midi_file::load_midi_file;

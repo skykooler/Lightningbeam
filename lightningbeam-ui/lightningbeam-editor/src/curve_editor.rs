@@ -120,6 +120,7 @@ pub fn render_curve_lane(
     x_to_time: impl Fn(f32) -> f64,
 ) -> CurveEditAction {
     let painter = ui.painter_at(rect);
+    let accent_color = crate::theme::legible(ui.ctx(), accent_color);
 
     // Helper: raw value → normalised [0,1] for screen-Y mapping
     let normalize = |v: f32| -> f32 {
@@ -135,7 +136,7 @@ pub fn render_curve_lane(
     };
 
     // ── Background ──────────────────────────────────────────────────────────
-    painter.rect_filled(rect, 0.0, Color32::from_rgba_premultiplied(20, 20, 25, 230));
+    painter.rect_filled(rect, 0.0, crate::theme::color(ui.ctx(), "curve-bg"));
 
     // Inset shadow: dark line at top, light line at bottom
     painter.line_segment(
@@ -153,7 +154,7 @@ pub fn render_curve_lane(
     let zero_y = value_to_y(zero_norm, rect);
     painter.line_segment(
         [Pos2::new(rect.min.x, zero_y), Pos2::new(rect.max.x, zero_y)],
-        Stroke::new(1.0, Color32::from_rgba_premultiplied(80, 80, 80, 120)),
+        Stroke::new(1.0, crate::theme::color(ui.ctx(), "curve-zero-line")),
     );
 
     // ── Curve polyline ───────────────────────────────────────────────────────

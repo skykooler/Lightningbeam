@@ -9,7 +9,7 @@
 use eframe::egui;
 use muda::{
     accelerator::{Accelerator, Code, Modifiers},
-    Menu, MenuItem, PredefinedMenuItem, Submenu,
+    CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu,
 };
 
 /// Keyboard shortcut definition
@@ -149,9 +149,10 @@ impl Shortcut {
     /// Short hint string suitable for tool tooltips (e.g. "F", "Ctrl+S").
     pub fn hint_text(&self) -> String {
         let mut parts: Vec<&str> = Vec::new();
-        if self.ctrl  { parts.push("Ctrl"); }
+        let mac = cfg!(target_os = "macos");
+        if self.ctrl  { parts.push(if mac { "Cmd" } else { "Ctrl" }); }
         if self.shift { parts.push("Shift"); }
-        if self.alt   { parts.push("Alt"); }
+        if self.alt   { parts.push(if mac { "Option" } else { "Alt" }); }
         parts.push(self.key.display_name());
         parts.join("+")
     }
@@ -254,7 +255,11 @@ impl Shortcut {
     /// Check if this shortcut matches the current egui input state
     pub fn matches_egui_input(&self, input: &egui::InputState) -> bool {
         // Check modifiers first
-        if self.ctrl != input.modifiers.ctrl {
+        // `command` is Cmd on macOS and Ctrl elsewhere
+        if self.ctrl != input.modifiers.command {
+            return false;
+        }
+        if cfg!(target_os = "macos") && input.modifiers.ctrl {
             return false;
         }
         if self.shift != input.modifiers.shift {
@@ -276,6 +281,9 @@ pub enum MenuAction {
     NewWindow,
     Save,
     SaveAs,
+    /// Save a shareable copy with every downloaded TONE3000 model removed (their terms don't
+    /// allow redistribution). Only offered while the project contains such models.
+    SaveCopyWithoutTone3000,
     OpenFile,
     OpenRecent(usize), // Index into recent files list
     ClearRecentFiles,  // Clear recent files list
@@ -346,6 +354,22 @@ pub enum MenuAction {
     CloseWindow,
 }
 
+impl MenuAction {
+    /// Whether this action's keyboard shortcut should work on the start screen, where there is no
+    /// project yet: only file- and app-level actions. Editing, selection, view, tool and transport
+    /// shortcuts have nothing to act on there.
+    pub fn applies_on_start_screen(self) -> bool {
+        matches!(
+            self,
+            MenuAction::OpenFile
+                | MenuAction::NewFile
+                | MenuAction::Quit
+                | MenuAction::Settings
+                | MenuAction::Preferences
+        )
+    }
+}
+
 /// Menu item definition
 pub struct MenuItemDef {
     pub label: &'static str,
@@ -379,6 +403,7 @@ impl MenuItemDef {
     const NEW_WINDOW: Self = Self { label: "New Window", action: MenuAction::NewWindow, shortcut: Some(Shortcut::new(ShortcutKey::N, CTRL, SHIFT, NO_ALT)) };
     const SAVE: Self = Self { label: "Save", action: MenuAction::Save, shortcut: Some(Shortcut::new(ShortcutKey::S, CTRL, NO_SHIFT, NO_ALT)) };
     const SAVE_AS: Self = Self { label: "Save As...", action: MenuAction::SaveAs, shortcut: Some(Shortcut::new(ShortcutKey::S, CTRL, SHIFT, NO_ALT)) };
+    const SAVE_COPY_WITHOUT_TONE3000: Self = Self { label: "Save a Copy Without TONE3000 Models...", action: MenuAction::SaveCopyWithoutTone3000, shortcut: None };
     const OPEN_FILE: Self = Self { label: "Open File...", action: MenuAction::OpenFile, shortcut: Some(Shortcut::new(ShortcutKey::O, CTRL, NO_SHIFT, NO_ALT)) };
     const REVERT: Self = Self { label: "Revert", action: MenuAction::Revert, shortcut: None };
     const IMPORT: Self = Self { label: "Import...", action: MenuAction::Import, shortcut: Some(Shortcut::new(ShortcutKey::I, CTRL, NO_SHIFT, NO_ALT)) };
@@ -445,8 +470,6 @@ impl MenuItemDef {
     const CLOSE_WINDOW: Self = Self { label: "Close Window", action: MenuAction::CloseWindow, shortcut: Some(Shortcut::new(ShortcutKey::W, CTRL, NO_SHIFT, NO_ALT)) };
     #[allow(dead_code)] // Used in #[cfg(target_os = "macos")] block
     const QUIT_MACOS: Self = Self { label: "Quit Lightningbeam", action: MenuAction::Quit, shortcut: Some(Shortcut::new(ShortcutKey::Q, CTRL, NO_SHIFT, NO_ALT)) };
-    #[allow(dead_code)]
-    const ABOUT_MACOS: Self = Self { label: "About Lightningbeam", action: MenuAction::About, shortcut: None };
 
     /// Get all menu items with shortcuts (for keyboard handling)
     pub fn all_with_shortcuts() -> &'static [&'static MenuItemDef] {
@@ -475,6 +498,7 @@ impl MenuItemDef {
                     MenuDef::Separator,
                     MenuDef::Item(&Self::SAVE),
                     MenuDef::Item(&Self::SAVE_AS),
+                    MenuDef::Item(&Self::SAVE_COPY_WITHOUT_TONE3000),
                     MenuDef::Separator,
                     MenuDef::Submenu {
                         label: "Open Recent",
@@ -597,8 +621,6 @@ impl MenuItemDef {
         MenuDef::Submenu {
             label: "Lightningbeam",
             children: &[
-                MenuDef::Item(&Self::ABOUT_MACOS),
-                MenuDef::Separator,
                 MenuDef::Item(&Self::SETTINGS),
                 MenuDef::Separator,
                 MenuDef::Item(&Self::CLOSE_WINDOW),
@@ -613,75 +635,129 @@ pub struct MenuSystem {
     #[allow(dead_code)]
     menu: Menu,
     items: Vec<(MenuItem, MenuAction)>,
+    /// Items that show a check mark
+    check_items: Vec<(CheckMenuItem, MenuAction)>,
     /// Reference to "Open Recent" submenu for dynamic updates
     open_recent_submenu: Option<Submenu>,
+    /// "Layout" submenu, and the layouts listed at its end
+    layout_submenu: Option<Submenu>,
+    layout_items: Vec<CheckMenuItem>,
+    layout_names: Vec<String>,
+    /// Clicks on the native menu bar
+    #[cfg(target_os = "macos")]
+    clicks: Option<std::sync::mpsc::Receiver<muda::MenuEvent>>,
 }
 
 impl MenuSystem {
     /// Create a new menu system with all menus and items
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let menu = Menu::new();
-        let mut items = Vec::new();
-        let mut open_recent_submenu: Option<Submenu> = None;
+        let mut system = Self {
+            menu: Menu::new(),
+            items: Vec::new(),
+            check_items: Vec::new(),
+            open_recent_submenu: None,
+            layout_submenu: None,
+            layout_items: Vec::new(),
+            layout_names: Vec::new(),
+            #[cfg(target_os = "macos")]
+            clicks: None,
+        };
 
         // Platform-specific: Add "Lightningbeam" menu on macOS
         #[cfg(target_os = "macos")]
-        {
-            Self::build_submenu(&menu, &MenuItemDef::macos_app_menu(), &mut items, &mut open_recent_submenu)?;
-        }
+        system.build_macos_app_menu()?;
 
         // Build all menus from the centralized structure
         for menu_def in MenuItemDef::menu_structure() {
-            Self::build_submenu(&menu, menu_def, &mut items, &mut open_recent_submenu)?;
+            // macOS convention puts the Window menu just before Help
+            #[cfg(target_os = "macos")]
+            if matches!(menu_def, MenuDef::Submenu { label: "Help", .. }) {
+                system.build_macos_window_menu()?;
+            }
+            if let MenuDef::Submenu { label, children } = menu_def {
+                let submenu = Submenu::new(*label, true);
+                for child in *children {
+                    system.build_menu_item(&submenu, child)?;
+                }
+                system.menu.append(&submenu)?;
+                #[cfg(target_os = "macos")]
+                if *label == "Help" {
+                    submenu.set_as_help_menu_for_nsapp();
+                }
+            }
         }
 
-        Ok(Self { menu, items, open_recent_submenu })
+        Ok(system)
     }
 
-    /// Build a top-level submenu and append to menu
-    fn build_submenu(
-        menu: &Menu,
-        def: &MenuDef,
-        items: &mut Vec<(MenuItem, MenuAction)>,
-        open_recent_submenu: &mut Option<Submenu>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if let MenuDef::Submenu { label, children } = def {
-            let submenu = Submenu::new(*label, true);
-            for child in *children {
-                Self::build_menu_item(&submenu, child, items, open_recent_submenu)?;
-            }
-            menu.append(&submenu)?;
+    /// The application menu: our own items, plus the standard ones that AppKit carries out
+    #[cfg(target_os = "macos")]
+    fn build_macos_app_menu(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let MenuDef::Submenu { label, children } = MenuItemDef::macos_app_menu() else { return Ok(()) };
+        let submenu = Submenu::new(label, true);
+        let about = muda::AboutMetadata {
+            name: Some(label.to_string()),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            ..Default::default()
+        };
+        submenu.append_items(&[
+            &PredefinedMenuItem::about(Some("About Lightningbeam"), Some(about)),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::services(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::hide(Some("Hide Lightningbeam")),
+            &PredefinedMenuItem::hide_others(None),
+            &PredefinedMenuItem::show_all(None),
+            &PredefinedMenuItem::separator(),
+        ])?;
+        for child in children {
+            self.build_menu_item(&submenu, child)?;
         }
+        self.menu.append(&submenu)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn build_macos_window_menu(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let submenu = Submenu::new("Window", true);
+        submenu.append_items(&[
+            &PredefinedMenuItem::minimize(None),
+            &PredefinedMenuItem::maximize(Some("Zoom")),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::bring_all_to_front(None),
+        ])?;
+        self.menu.append(&submenu)?;
+        submenu.set_as_windows_menu_for_nsapp();
         Ok(())
     }
 
     /// Recursively build menu items within a submenu
-    fn build_menu_item(
-        parent: &Submenu,
-        def: &MenuDef,
-        items: &mut Vec<(MenuItem, MenuAction)>,
-        open_recent_submenu: &mut Option<Submenu>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn build_menu_item(&mut self, parent: &Submenu, def: &MenuDef) -> Result<(), Box<dyn std::error::Error>> {
         match def {
             MenuDef::Item(item_def) => {
                 let accelerator = item_def.shortcut.as_ref().map(|s| s.to_muda_accelerator());
-                let item = MenuItem::new(item_def.label, true, accelerator);
-                items.push((item.clone(), item_def.action));
-                parent.append(&item)?;
+                if matches!(item_def.action, MenuAction::ToggleCountIn | MenuAction::ShowMasterTrack) {
+                    let item = CheckMenuItem::new(item_def.label, true, false, accelerator);
+                    parent.append(&item)?;
+                    self.check_items.push((item, item_def.action));
+                } else {
+                    let item = MenuItem::new(item_def.label, true, accelerator);
+                    parent.append(&item)?;
+                    self.items.push((item, item_def.action));
+                }
             }
             MenuDef::Separator => {
                 parent.append(&PredefinedMenuItem::separator())?;
             }
             MenuDef::Submenu { label, children } => {
                 let submenu = Submenu::new(*label, true);
-
-                // Capture reference if this is "Open Recent"
-                if *label == "Open Recent" {
-                    *open_recent_submenu = Some(submenu.clone());
+                match *label {
+                    "Open Recent" => self.open_recent_submenu = Some(submenu.clone()),
+                    "Layout" => self.layout_submenu = Some(submenu.clone()),
+                    _ => {}
                 }
-
                 for child in *children {
-                    Self::build_menu_item(&submenu, child, items, open_recent_submenu)?;
+                    self.build_menu_item(&submenu, child)?;
                 }
                 parent.append(&submenu)?;
             }
@@ -693,6 +769,8 @@ impl MenuSystem {
     /// Call this after menu creation and whenever recent files change
     pub fn update_recent_files(&mut self, recent_files: &[std::path::PathBuf]) {
         if let Some(submenu) = &self.open_recent_submenu {
+
+            self.items.retain(|(_, a)| !matches!(a, MenuAction::OpenRecent(_) | MenuAction::ClearRecentFiles));
 
             // Clear existing items
             while submenu.items().len() > 0 {
@@ -726,22 +804,79 @@ impl MenuSystem {
         }
     }
 
-    /// Initialize native menus for macOS (app-wide, doesn't require window handle)
+    /// Show this as the macOS menu bar. Call once the event loop is running, as winit installs a
+    /// default menu bar when the app finishes launching.
     #[cfg(target_os = "macos")]
-    pub fn init_for_macos(&self) {
+    pub fn install_macos_menu_bar(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        muda::MenuEvent::set_event_handler(Some(move |event| {
+            let _ = tx.send(event);
+            ctx.request_repaint(); // egui may be idle
+        }));
+        self.clicks = Some(rx);
         self.menu.init_for_nsapp();
+        crate::macos_menu::leave_shortcuts_to_app();
     }
 
-    /// Check if any menu item was triggered and return the action
-    pub fn check_events(&self) -> Option<MenuAction> {
-        for (item, action) in &self.items {
-            if let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-                if event.id == item.id() {
-                    return Some(*action);
-                }
+    /// The next action chosen from the native menu bar, if any
+    #[cfg(target_os = "macos")]
+    pub fn next_click(&self) -> Option<MenuAction> {
+        while let Ok(event) = self.clicks.as_ref()?.try_recv() {
+            let item = self.items.iter().find(|(item, _)| event.id == item.id()).map(|(_, a)| *a);
+            let check = || self.check_items.iter().find(|(item, _)| event.id == item.id()).map(|(_, a)| *a);
+            let layout = || self.layout_items.iter().position(|item| event.id == item.id()).map(MenuAction::SwitchLayout);
+            if let Some(action) = item.or_else(check).or_else(layout) {
+                return Some(action);
             }
         }
         None
+    }
+
+    /// Bring the native menu bar's check marks, availability and layout list up to date
+    #[cfg(target_os = "macos")]
+    pub fn sync_state(
+        &mut self,
+        layout_names: &[String],
+        current_layout_index: usize,
+        checked_actions: &[MenuAction],
+        unavailable_actions: &[MenuAction],
+    ) {
+        for (item, action) in &self.check_items {
+            // Clicking an item makes macOS toggle its check mark, so compare with what it shows
+            let checked = checked_actions.contains(action);
+            if item.is_checked() != checked {
+                item.set_checked(checked);
+            }
+            let enabled = !unavailable_actions.contains(action);
+            if item.is_enabled() != enabled {
+                item.set_enabled(enabled);
+            }
+        }
+
+        if self.layout_names != layout_names {
+            if let Some(submenu) = &self.layout_submenu {
+                for item in self.layout_items.drain(..) {
+                    let _ = submenu.remove(&item);
+                }
+                if self.layout_names.is_empty() {
+                    let _ = submenu.append(&PredefinedMenuItem::separator());
+                }
+                for name in layout_names {
+                    let item = CheckMenuItem::new(name, true, false, None);
+                    if submenu.append(&item).is_ok() {
+                        self.layout_items.push(item);
+                    }
+                }
+            }
+            self.layout_names = layout_names.to_vec();
+        }
+        for (index, item) in self.layout_items.iter().enumerate() {
+            let checked = index == current_layout_index;
+            if item.is_checked() != checked {
+                item.set_checked(checked);
+            }
+        }
     }
 
     /// Check keyboard shortcuts from egui input and return the action.
@@ -1037,29 +1172,22 @@ impl MenuSystem {
 
     /// Format shortcut for display (e.g., "Ctrl+S")
     pub fn format_shortcut(shortcut: &Shortcut) -> String {
-        let mut parts = Vec::new();
-
-        if shortcut.ctrl {
-            parts.push("Ctrl");
-        }
-        if shortcut.shift {
-            parts.push("Shift");
-        }
-        if shortcut.alt {
-            parts.push("Alt");
-        }
-
-        parts.push(shortcut.key.display_name());
-
-        parts.join("+")
+        shortcut.hint_text()
     }
 
     /// Update native menu accelerator labels to match the current keymap
     pub fn apply_keybindings(&self, keymap: &crate::keymap::KeymapManager) {
-        for (item, menu_action) in &self.items {
-            if let Ok(app_action) = crate::keymap::AppAction::try_from(*menu_action) {
-                let accelerator = keymap.get(app_action)
-                    .map(|s| s.to_muda_accelerator());
+        let accelerator = |action: MenuAction| {
+            let app_action = crate::keymap::AppAction::try_from(action).ok()?;
+            Some(keymap.get(app_action).map(|s| s.to_muda_accelerator()))
+        };
+        for (item, action) in &self.items {
+            if let Some(accelerator) = accelerator(*action) {
+                let _ = item.set_accelerator(accelerator);
+            }
+        }
+        for (item, action) in &self.check_items {
+            if let Some(accelerator) = accelerator(*action) {
                 let _ = item.set_accelerator(accelerator);
             }
         }
@@ -1106,6 +1234,63 @@ impl MenuSystem {
                 let _ = item.set_enabled(enabled);
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_screen_shortcut_tests {
+    use super::*;
+    use crate::keymap::KeymapManager;
+
+    /// Press `key` with Ctrl held for one headless frame and return the menu action the app's own
+    /// shortcut resolution (the same call the editor and start screen use) would fire.
+    fn ctrl_press(key: egui::Key) -> Option<MenuAction> {
+        let keymap = KeymapManager::new(&Default::default());
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let mut resolved = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            modifiers,
+            events: vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            resolved = ctx.input(|i| MenuSystem::check_shortcuts(i, Some(&keymap)));
+        });
+        resolved
+    }
+
+    #[test]
+    fn ctrl_o_resolves_to_open_and_is_allowed_on_the_start_screen() {
+        let action = ctrl_press(egui::Key::O);
+        assert_eq!(action, Some(MenuAction::OpenFile));
+        assert!(action.unwrap().applies_on_start_screen());
+    }
+
+    #[test]
+    fn app_level_shortcuts_work_on_the_start_screen() {
+        for (key, want) in [(egui::Key::N, MenuAction::NewFile), (egui::Key::Q, MenuAction::Quit)] {
+            let action = ctrl_press(key).unwrap_or_else(|| panic!("Ctrl+{key:?} resolved to nothing"));
+            assert_eq!(action, want);
+            assert!(action.applies_on_start_screen());
+        }
+    }
+
+    #[test]
+    fn editing_shortcuts_do_nothing_on_the_start_screen() {
+        // They resolve fine in the editor, but there is no project for them to act on here.
+        for key in [egui::Key::S, egui::Key::Z, egui::Key::A] {
+            if let Some(action) = ctrl_press(key) {
+                assert!(!action.applies_on_start_screen(), "Ctrl+{key:?} -> {action:?} must not fire on the start screen");
+            }
+        }
+        for action in [
+            MenuAction::Save, MenuAction::SaveAs, MenuAction::Undo, MenuAction::Redo, MenuAction::Copy,
+            MenuAction::Cut, MenuAction::Paste, MenuAction::Delete, MenuAction::SelectAll,
+        ] {
+            assert!(!action.applies_on_start_screen(), "{action:?}");
         }
     }
 }

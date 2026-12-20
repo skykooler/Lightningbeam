@@ -42,10 +42,9 @@ fn get_parent_children(
                 .root
                 .get_child_mut(&id)
                 .ok_or_else(|| format!("Parent group {} not found", id))?;
-            match layer {
-                AnyLayer::Group(g) => Ok(&mut g.children),
-                _ => Err(format!("Layer {} is not a group", id)),
-            }
+            layer
+                .children_mut()
+                .ok_or_else(|| format!("Layer {} is not a group", id))
         }
     }
 }

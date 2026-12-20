@@ -213,8 +213,10 @@ pub enum Command {
     /// Set frontend-only group definitions on a VA template graph (track_id, voice_allocator_id, serialized groups)
     GraphSetGroupsInTemplate(TrackId, u32, Vec<crate::audio::node_graph::preset::SerializedGroup>),
 
-    /// Save current graph as a preset (track_id, preset_path, preset_name, description, tags)
-    GraphSavePreset(TrackId, String, String, String, Vec<String>),
+    /// Save current graph as a preset (track_id, preset_path, preset_name, description, tags,
+    /// embed_models). With `embed_models`, the user's own amp models are stored inside the preset
+    /// so it works on other computers; TONE3000 models are never embedded (their terms forbid it).
+    GraphSavePreset(TrackId, String, String, String, Vec<String>, bool),
     /// Load a preset into a track's graph (track_id, preset_path)
     GraphLoadPreset(TrackId, String),
     /// Load a .lbins instrument bundle into a track's graph (track_id, path)
@@ -450,6 +452,13 @@ pub enum Query {
     GetGraphState(TrackId),
     /// Get a voice allocator's template graph state as JSON (track_id, voice_allocator_id)
     GetTemplateState(TrackId, u32),
+    /// Copy nodes from a track's graph, or from a voice allocator's template
+    /// (track_id, voice_allocator_id, node_ids)
+    CopyNodes(TrackId, Option<u32>, Vec<u32>),
+    /// Remove nodes, returning what's needed to restore them (same arguments as CopyNodes)
+    TakeNodes(TrackId, Option<u32>, Vec<u32>),
+    /// Insert nodes (track_id, voice_allocator_id, nodes, ids of the groups to add them to)
+    InsertNodes(TrackId, Option<u32>, Box<crate::audio::node_graph::NodeFragment>, Vec<u32>),
     /// Get oscilloscope data from a node (track_id, node_id, sample_count)
     GetOscilloscopeData(TrackId, u32, usize),
     /// Get oscilloscope data from a node inside a VoiceAllocator's best voice
@@ -506,6 +515,9 @@ pub enum Query {
     GetPoolAudioSamples(usize),
     /// Get a clone of the current project for serialization
     GetProject,
+    /// How many amp nodes use a TONE3000 model. Cheap; polled by the UI to decide whether to offer
+    /// "Save a copy without TONE3000 models". Response: `Tone3000ModelCount`.
+    CountTone3000Models,
     /// Set the project (replaces current project state)
     SetProject(Box<crate::audio::project::Project>),
     /// Install the host's packed-media byte-source factory (for streaming
@@ -557,6 +569,10 @@ pub struct AutomationKeyframeData {
 pub enum QueryResponse {
     /// Graph state as JSON string
     GraphState(Result<String, String>),
+    /// Nodes copied or removed from a graph
+    GraphNodes(Result<Box<crate::audio::node_graph::GraphPreset>, String>),
+    /// Ids of the nodes inserted into a graph
+    NodesInserted(Result<Vec<u32>, String>),
     /// Oscilloscope data samples
     OscilloscopeData(Result<OscilloscopeData, String>),
     /// MIDI clip data
@@ -595,6 +611,8 @@ pub enum QueryResponse {
     PoolAudioSamples(Result<(Vec<f32>, u32, u32), String>),
     /// Project retrieved
     ProjectRetrieved(Result<Box<crate::audio::project::Project>, String>),
+    /// Number of amp nodes using a TONE3000 model
+    Tone3000ModelCount(usize),
     /// Project set
     ProjectSet(Result<(), String>),
     /// MIDI clip duplicated (returns new clip ID)

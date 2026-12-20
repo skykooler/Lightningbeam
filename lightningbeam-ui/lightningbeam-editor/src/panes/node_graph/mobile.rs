@@ -95,7 +95,7 @@ impl NodeGraphPane {
             .unwrap_or_else(|| "—".to_string());
         ui.painter().line_segment(
             [egui::pos2(header.left(), header.bottom()), egui::pos2(header.right(), header.bottom())],
-            egui::Stroke::new(1.0, egui::Color32::from_gray(60)),
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
         let mut mode = self.mobile.mode;
         ui.scope_builder(
@@ -139,6 +139,9 @@ impl NodeGraphPane {
         if let Some(load) = self.user_state.pending_script_sample_load.take() {
             self.handle_pending_script_sample_load(load, shared);
         }
+        // Amp model picks and the TONE3000 window (full-screen layout; UNTESTED on a mobile build).
+        self.handle_pending_amp_sim_load(shared);
+        self.tone3000_tick(ui.ctx(), shared);
         self.user_state.pending_sequencer_changes.clear();
         self.user_state.pending_draw_param_changes.clear();
         self.user_state.pending_root_note_changes.clear();
@@ -292,8 +295,8 @@ impl NodeGraphPane {
     /// Draw a minimap of the graph; returns a node id if the user tapped one.
     fn render_minimap(&self, ui: &mut egui::Ui, rect: egui::Rect, focus: NodeId) -> Option<NodeId> {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120));
-        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, egui::Color32::from_gray(70)), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 4.0, crate::theme::color(ui.ctx(), "minimap-bg"));
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "tab-divider")), egui::StrokeKind::Inside);
 
         let nodes: Vec<(NodeId, egui::Pos2)> = self
             .state
@@ -327,7 +330,7 @@ impl NodeGraphPane {
             for output_id in outputs {
                 let out_pos = self.state.graph.outputs.get(output_id).and_then(|p| self.state.node_positions.get(p.node)).copied();
                 if let (Some(a), Some(b)) = (out_pos, in_pos) {
-                    painter.line_segment([map(a), map(b)], egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+                    painter.line_segment([map(a), map(b)], egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "slider-rail")));
                 }
             }
         }
@@ -339,7 +342,7 @@ impl NodeGraphPane {
         for (nid, p) in &nodes {
             let c = map(*p);
             let focused = *nid == focus;
-            let color = if focused { egui::Color32::from_rgb(0x4a, 0xa3, 0xff) } else { egui::Color32::from_gray(200) };
+            let color = if focused { egui::Color32::from_rgb(0x4a, 0xa3, 0xff) } else { crate::theme::color(ui.ctx(), "control-text") };
             painter.circle_filled(c, if focused { 7.0 } else { 5.0 }, color);
             if focused {
                 painter.circle_stroke(c, 9.0, egui::Stroke::new(1.5, color));
@@ -720,7 +723,7 @@ fn render_param_row(ui: &mut egui::Ui, name: &str, value: &mut ValueType) {
                 // Give the rail a visible color so the full track length reads (the theme's default
                 // inactive fill can be near-transparent); trailing_fill shows progress along it.
                 ui.scope(|ui| {
-                    let rail = egui::Color32::from_gray(90);
+                    let rail = crate::theme::color(ui.ctx(), "slider-rail");
                     ui.visuals_mut().widgets.inactive.bg_fill = rail;
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = rail;
                     ui.visuals_mut().widgets.hovered.bg_fill = rail;

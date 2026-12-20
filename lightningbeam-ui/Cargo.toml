@@ -5,6 +5,7 @@ members = [
     "lightningbeam-core",
     "beamdsp",
     "gpu-video-encoder",
+    "tone3000",
 ]
 
 [workspace.dependencies]

@@ -31,6 +31,8 @@ struct SaveDialogState {
     name: String,
     description: String,
     tags_str: String,
+    /// Store the user's own amp models inside the preset (never TONE3000 ones).
+    embed_models: bool,
 }
 
 impl Default for SaveDialogState {
@@ -39,6 +41,8 @@ impl Default for SaveDialogState {
             name: String::new(),
             description: String::new(),
             tags_str: String::new(),
+            // On by default: a preset that points at a file in ~/Downloads silently breaks.
+            embed_models: true,
         }
     }
 }
@@ -253,6 +257,15 @@ impl PresetBrowserPane {
             .small()
             .color(ui.visuals().weak_text_color()));
 
+        ui.add_space(6.0);
+        ui.checkbox(&mut dialog.embed_models, "Include my amp models in the preset")
+            .on_hover_text("Stores the .nam files you loaded yourself inside the preset, so it works on other computers.");
+        ui.label(
+            egui::RichText::new("Models downloaded from TONE3000 are never included; TONE3000's terms don't allow redistributing them.")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+
         ui.add_space(8.0);
         let name_valid = !dialog.name.trim().is_empty();
         let mut do_save = false;
@@ -311,6 +324,7 @@ impl PresetBrowserPane {
                 name,
                 description,
                 tags,
+                dialog.embed_models,
             );
         }
 

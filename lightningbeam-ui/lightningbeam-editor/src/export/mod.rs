@@ -422,7 +422,7 @@ impl ExportOrchestrator {
             .ok_or("No audio stream found")?.index();
 
         // Extract video stream info (do this before adding output streams)
-        let (video_input_tb, video_output_tb) = {
+        let video_input_tb = {
             let video_stream = video_input.stream(video_stream_index)
                 .ok_or("Failed to get video stream")?;
             let input_tb = video_stream.time_base();
@@ -435,13 +435,12 @@ impl ExportOrchestrator {
             video_out_stream.set_parameters(params);
             // Set time base explicitly (params might not include it, resulting in 0/0)
             video_out_stream.set_time_base(input_tb);
-            let output_tb = video_out_stream.time_base();
 
-            (input_tb, output_tb)
+            input_tb
         }; // video_out_stream drops here
 
         // Extract audio stream info (after video stream is dropped)
-        let (audio_input_tb, audio_output_tb) = {
+        let audio_input_tb = {
             let audio_stream = audio_input.stream(audio_stream_index)
                 .ok_or("Failed to get audio stream")?;
             let input_tb = audio_stream.time_base();
@@ -454,13 +453,16 @@ impl ExportOrchestrator {
             audio_out_stream.set_parameters(params);
             // Set time base explicitly (params might not include it, resulting in 0/0)
             audio_out_stream.set_time_base(input_tb);
-            let output_tb = audio_out_stream.time_base();
 
-            (input_tb, output_tb)
+            input_tb
         }; // audio_out_stream drops here
 
         // Write header
         output.write_header().map_err(|e| format!("Failed to write header: {}", e))?;
+
+        // Only final now: writing the header lets the muxer pick its own (WebM always uses 1/1000)
+        let video_output_tb = output.stream(0).ok_or("No output video stream")?.time_base();
+        let audio_output_tb = output.stream(1).ok_or("No output audio stream")?.time_base();
 
         println!("🎬 [MUX] Video stream - Input TB: {}/{}, Output TB: {}/{}",
                  video_input_tb.0, video_input_tb.1, video_output_tb.0, video_output_tb.1);
@@ -999,6 +1001,7 @@ impl ExportOrchestrator {
                 lightningbeam_core::export::AudioFormat::Flac => daw_backend::audio::ExportFormat::Flac,
                 lightningbeam_core::export::AudioFormat::Mp3 => daw_backend::audio::ExportFormat::Mp3,
                 lightningbeam_core::export::AudioFormat::Aac => daw_backend::audio::ExportFormat::Aac,
+                lightningbeam_core::export::AudioFormat::Opus => daw_backend::audio::ExportFormat::Opus,
             },
             sample_rate: settings.sample_rate,
             channels: settings.channels,
@@ -1342,20 +1345,12 @@ impl ExportOrchestrator {
     ) -> Result<(), String> {
         println!("🎬🎵 [PARALLEL EXPORT] Starting parallel video+audio export");
 
-        // Force AAC if format is incompatible with MP4 (WAV/FLAC/MP3)
-        // AAC is the standard audio codec for MP4 containers
-        // Allow user-selected AAC to pass through
-        match audio_settings.format {
-            lightningbeam_core::export::AudioFormat::Wav |
-            lightningbeam_core::export::AudioFormat::Flac |
-            lightningbeam_core::export::AudioFormat::Mp3 => {
-                audio_settings.format = lightningbeam_core::export::AudioFormat::Aac;
-                println!("🎵 [PARALLEL EXPORT] Audio format forced to AAC for MP4 compatibility");
-            }
-            lightningbeam_core::export::AudioFormat::Aac => {
-                println!("🎵 [PARALLEL EXPORT] Using user-selected audio format: AAC");
-            }
+        // The container dictates the soundtrack format, whatever is selected for audio-only export
+        audio_settings.format = video_settings.codec.audio_format();
+        if audio_settings.format == lightningbeam_core::export::AudioFormat::Opus {
+            audio_settings.sample_rate = 48000; // the only full-band rate Opus has
         }
+        println!("🎵 [PARALLEL EXPORT] Soundtrack format: {}", audio_settings.format.name());
 
         // Generate temporary file paths
         let temp_dir = std::env::temp_dir();
@@ -1375,6 +1370,8 @@ impl ExportOrchestrator {
                 lightningbeam_core::export::AudioFormat::Flac => "flac",
                 lightningbeam_core::export::AudioFormat::Mp3 => "mp3",
                 lightningbeam_core::export::AudioFormat::Aac => "m4a",
+                // Same container as the final file, so Opus's encoder delay carries over exactly
+                lightningbeam_core::export::AudioFormat::Opus => "webm",
             }
         ));
 
@@ -1977,14 +1974,8 @@ impl ExportOrchestrator {
             settings.color_range.is_full(),
         )?;
 
-        // Pixel format the encoder frames are built in (matches setup_video_encoder).
-        let pixel_format = if settings.hdr.is_hdr() {
-            ffmpeg_next::format::Pixel::YUV420P10LE
-        } else if matches!(settings.codec, VideoCodec::ProRes422) {
-            ffmpeg_next::format::Pixel::YUV422P10LE // ProRes 422: 10-bit 4:2:2
-        } else {
-            ffmpeg_next::format::Pixel::YUV420P
-        };
+        // Pixel format the encoder frames are built in, as chosen by setup_video_encoder.
+        let pixel_format = encoder.format();
 
         // Create output file
         let mut output = ffmpeg_next::format::output(&output_path)
@@ -2100,6 +2091,7 @@ impl ExportOrchestrator {
         //   YUV420P     → 8-bit,  4:2:0 (chroma = w/2 × h/2)
         //   YUV420P10LE → 10-bit, 4:2:0 (chroma = w/2 × h/2)
         //   YUV422P10LE → 10-bit, 4:2:2 (chroma = w/2 × h, full-height)  [ProRes]
+        //   P010LE      → YUV420P10LE input repacked below                [VideoToolbox HDR]
         use ffmpeg_next::format::Pixel;
         let (sample_bytes, chroma_h_div) = match pixel_format {
             Pixel::YUV420P => (1usize, 2usize),
@@ -2120,9 +2112,13 @@ impl ExportOrchestrator {
             }
         };
         let (w, h) = (width as usize, height as usize);
-        copy_plane(&mut video_frame, 0, y_plane, w, h);
-        copy_plane(&mut video_frame, 1, u_plane, w / 2, h / chroma_h_div);
-        copy_plane(&mut video_frame, 2, v_plane, w / 2, h / chroma_h_div);
+        if pixel_format == Pixel::P010LE {
+            copy_yuv420p10_to_p010(&mut video_frame, y_plane, u_plane, v_plane, w, h);
+        } else {
+            copy_plane(&mut video_frame, 0, y_plane, w, h);
+            copy_plane(&mut video_frame, 1, u_plane, w / 2, h / chroma_h_div);
+            copy_plane(&mut video_frame, 2, v_plane, w / 2, h / chroma_h_div);
+        }
 
         // Set PTS (presentation timestamp) in encoder's time base
         // Encoder time base is 1/(framerate * 1000), so PTS = timestamp * (framerate * 1000)
@@ -2141,8 +2137,259 @@ impl ExportOrchestrator {
     }
 }
 
+/// Repack tight YUV420P10LE planes into a P010LE frame: samples move to the high 10 bits of each
+/// 16-bit word, and U/V are interleaved into a single plane.
+fn copy_yuv420p10_to_p010(
+    frame: &mut ffmpeg_next::frame::Video,
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    w: usize,
+    h: usize,
+) {
+    let shift = |s: &[u8]| (u16::from_le_bytes([s[0], s[1]]) << 6).to_le_bytes();
+
+    let stride = frame.stride(0);
+    for (dst, src) in frame.data_mut(0).chunks_mut(stride).zip(y_plane.chunks_exact(w * 2)).take(h) {
+        for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+            d.copy_from_slice(&shift(s));
+        }
+    }
+
+    let chroma_row = (w / 2) * 2;
+    let stride = frame.stride(1);
+    let chroma = u_plane.chunks_exact(chroma_row).zip(v_plane.chunks_exact(chroma_row));
+    for (dst, (u, v)) in frame.data_mut(1).chunks_mut(stride).zip(chroma).take(h / 2) {
+        for (d, (u, v)) in dst.chunks_exact_mut(4).zip(u.chunks_exact(2).zip(v.chunks_exact(2))) {
+            d[..2].copy_from_slice(&shift(u));
+            d[2..].copy_from_slice(&shift(v));
+        }
+    }
+}
+
 impl Default for ExportOrchestrator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod encoder_roundtrip_tests {
+    use super::*;
+    use lightningbeam_core::export::{HdrExportMode, VideoCodec};
+
+    /// Push flat-colour frames through the real encoder thread body, then decode the file and
+    /// return (frame count, width, height, [Y, U, V] near the bottom-right corner in 10-bit units).
+    fn roundtrip(codec: VideoCodec, hdr: HdrExportMode, name: &str) -> (usize, u32, u32, [u16; 3]) {
+        const W: u32 = 1920;
+        const H: u32 = 1080;
+        const FRAMES: usize = 10;
+        let ten_bit = hdr.is_hdr();
+        let plane = |v10: u16, n: u32| -> Vec<u8> {
+            if ten_bit { v10.to_le_bytes().repeat(n as usize) } else { vec![(v10 >> 2) as u8; n as usize] }
+        };
+
+        let settings = VideoExportSettings {
+            codec, hdr, width: Some(W), height: Some(H), framerate: 30.0, ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!(
+            "lb_roundtrip_{}_{name}.{}", std::process::id(), codec.container_format()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..FRAMES {
+            tx.send(VideoFrameMessage::Frame {
+                frame_num: i,
+                timestamp: i as f64 / 30.0,
+                y_plane: plane(600, W * H),
+                u_plane: plane(400, W * H / 4),
+                v_plane: plane(700, W * H / 4),
+            }).ok().unwrap();
+        }
+        tx.send(VideoFrameMessage::Done).ok().unwrap();
+        let (ptx, _prx) = std::sync::mpsc::channel();
+        ExportOrchestrator::run_video_encoder_inner(
+            &settings, &path, rx, &ptx, &Arc::new(AtomicBool::new(false)), FRAMES,
+        ).expect("export failed");
+
+        let mut input = ffmpeg_next::format::input(&path).unwrap();
+        let params = input.streams().best(ffmpeg_next::media::Type::Video).unwrap().parameters();
+        let mut dec = ffmpeg_next::codec::Context::from_parameters(params).unwrap().decoder().video().unwrap();
+        let mut count = 0;
+        let mut last = ffmpeg_next::frame::Video::empty();
+        // A failed receive clears the frame it was given, so only keep successful ones.
+        let mut f = ffmpeg_next::frame::Video::empty();
+        for (_, packet) in input.packets() {
+            dec.send_packet(&packet).unwrap();
+            while dec.receive_frame(&mut f).is_ok() { count += 1; last = f.clone(); }
+        }
+        dec.send_eof().unwrap();
+        while dec.receive_frame(&mut f).is_ok() { count += 1; last = f.clone(); }
+
+        let sample = |p: usize, x: usize, y: usize| -> u16 {
+            let (d, st) = (last.data(p), last.stride(p));
+            if ten_bit { u16::from_le_bytes([d[y * st + x * 2], d[y * st + x * 2 + 1]]) }
+            else { (d[y * st + x] as u16) << 2 }
+        };
+        let (w, h) = (last.width(), last.height());
+        // Sample the last rows too, so any unfilled padding shows up as a wrong colour.
+        let (x, y) = (w as usize - 2, h as usize - 1);
+        let px = [sample(0, x, y), sample(1, x / 2, y / 2), sample(2, x / 2, y / 2)];
+        let _ = std::fs::remove_file(&path);
+        (count, w, h, px)
+    }
+
+    fn check(id: ffmpeg_next::codec::Id, codec: VideoCodec, hdr: HdrExportMode, name: &str) {
+        ffmpeg_next::init().unwrap();
+        if ffmpeg_next::encoder::find(id).is_none() {
+            // Software-less builds exist on other platforms; on macOS the encoder is required.
+            assert!(!cfg!(target_os = "macos"), "{id:?} encoder missing from this FFmpeg build");
+            eprintln!("{id:?} encoder not present; skipping");
+            return;
+        }
+        let (count, w, h, px) = roundtrip(codec, hdr, name);
+        println!("{name}: {count} frames {w}x{h} {px:?}");
+        assert_eq!((count, w, h), (10, 1920, 1080));
+        for (got, want) in px.iter().zip([600u16, 400, 700]) {
+            assert!(got.abs_diff(want) <= 12, "{name}: decoded {px:?} at {w}x{h}, expected [600, 400, 700]");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn h264_roundtrip() {
+        check(ffmpeg_next::codec::Id::H264, VideoCodec::H264, HdrExportMode::Sdr, "h264");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hevc_roundtrip() {
+        check(ffmpeg_next::codec::Id::HEVC, VideoCodec::H265, HdrExportMode::Sdr, "hevc");
+    }
+
+    /// Video with a soundtrack must mux in every container, with both streams intact.
+    fn check_with_audio(codec: VideoCodec, audio_id: ffmpeg_next::codec::Id) {
+        use daw_backend::audio::{export_audio, AudioPool, ExportFormat, ExportSettings, Project};
+        use lightningbeam_core::export::AudioFormat;
+        ffmpeg_next::init().unwrap();
+        const W: u32 = 320;
+        const H: u32 = 240;
+        let ext = codec.container_format();
+        let file = |part: &str, ext: &str| {
+            std::env::temp_dir().join(format!("lb_av_{}_{codec:?}_{part}.{ext}", std::process::id()))
+        };
+
+        let video = file("video", ext);
+        let settings = VideoExportSettings {
+            codec, width: Some(W), height: Some(H), framerate: 30.0, ..Default::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..30 {
+            tx.send(VideoFrameMessage::Frame {
+                frame_num: i,
+                timestamp: i as f64 / 30.0,
+                y_plane: vec![(i * 8) as u8; (W * H) as usize],
+                u_plane: vec![128; (W * H / 4) as usize],
+                v_plane: vec![128; (W * H / 4) as usize],
+            }).ok().unwrap();
+        }
+        tx.send(VideoFrameMessage::Done).ok().unwrap();
+        let (ptx, _prx) = std::sync::mpsc::channel();
+        ExportOrchestrator::run_video_encoder_inner(
+            &settings, &video, rx, &ptx, &Arc::new(AtomicBool::new(false)), 30,
+        ).expect("video export failed");
+
+        let (format, audio_ext) = match codec.audio_format() {
+            AudioFormat::Opus => (ExportFormat::Opus, "webm"),
+            _ => (ExportFormat::Aac, "m4a"),
+        };
+        let audio = file("audio", audio_ext);
+        // 44.1 kHz on purpose: Opus can't encode it, so the exporter has to switch to 48 kHz
+        let audio_settings = ExportSettings {
+            format, sample_rate: 44100, end_time: daw_backend::Seconds(1.0), ..Default::default()
+        };
+        export_audio(&mut Project::new(48000), &AudioPool::new(), &audio_settings, &audio, None)
+            .expect("audio export failed");
+
+        let out = file("muxed", ext);
+        ExportOrchestrator::mux_video_and_audio(&video, &audio, &out).expect("mux failed");
+
+        let mut input = ffmpeg_next::format::input(&out).unwrap();
+        let a = input.streams().best(ffmpeg_next::media::Type::Audio).expect("no audio stream");
+        let v = input.streams().best(ffmpeg_next::media::Type::Video).expect("no video stream");
+        assert_eq!(a.parameters().id(), audio_id);
+        let v_index = v.index();
+        // (packet count, end time in seconds) per stream
+        let mut stats = [(0usize, 0f64); 2];
+        for (stream, packet) in input.packets() {
+            let s = &mut stats[(stream.index() != v_index) as usize];
+            let end = (packet.pts().unwrap() + packet.duration()) as f64 * f64::from(stream.time_base());
+            *s = (s.0 + 1, s.1.max(end));
+        }
+        for f in [&video, &audio, &out] { let _ = std::fs::remove_file(f); }
+        println!("{codec:?} + {audio_id:?}: video {:?}, audio {:?}", stats[0], stats[1]);
+        assert_eq!(stats[0].0, 30, "video packets lost in mux");
+        for (name, (_, end)) in ["video", "audio"].iter().zip(stats) {
+            assert!((end - 1.0).abs() < 0.05, "{name} ends at {end}s, expected 1s");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webm_with_audio() {
+        check_with_audio(VideoCodec::VP9, ffmpeg_next::codec::Id::OPUS);
+        check_with_audio(VideoCodec::VP8, ffmpeg_next::codec::Id::OPUS);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mp4_and_mov_with_audio() {
+        check_with_audio(VideoCodec::H264, ffmpeg_next::codec::Id::AAC);
+        check_with_audio(VideoCodec::H265, ffmpeg_next::codec::Id::AAC);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mp3_export_is_decodable() {
+        use daw_backend::audio::{export_audio, AudioPool, ExportFormat, ExportSettings, Project};
+        let settings = ExportSettings {
+            format: ExportFormat::Mp3,
+            sample_rate: 48000,
+            end_time: daw_backend::Seconds(0.5),
+            ..Default::default()
+        };
+        let path = std::env::temp_dir().join(format!("lb_mp3_export_{}.mp3", std::process::id()));
+        export_audio(&mut Project::new(48000), &AudioPool::new(), &settings, &path, None)
+            .expect("MP3 export failed");
+
+        let mut input = ffmpeg_next::format::input(&path).unwrap();
+        let params = input.streams().best(ffmpeg_next::media::Type::Audio).unwrap().parameters();
+        assert_eq!(params.id(), ffmpeg_next::codec::Id::MP3);
+        let mut dec = ffmpeg_next::codec::Context::from_parameters(params).unwrap().decoder().audio().unwrap();
+        let mut frame = ffmpeg_next::frame::Audio::empty();
+        let mut samples = 0;
+        for (_, packet) in input.packets() {
+            dec.send_packet(&packet).unwrap();
+            while dec.receive_frame(&mut frame).is_ok() { samples += frame.samples(); }
+        }
+        let _ = std::fs::remove_file(&path);
+        // The exporter truncates the last chunk's length, so it can be one sample short
+        assert!(samples >= 23999, "expected 0.5s of audio, got {samples} samples");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vp8_roundtrip() {
+        check(ffmpeg_next::codec::Id::VP8, VideoCodec::VP8, HdrExportMode::Sdr, "vp8");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vp9_roundtrip() {
+        check(ffmpeg_next::codec::Id::VP9, VideoCodec::VP9, HdrExportMode::Sdr, "vp9");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hevc_hdr_roundtrip() {
+        check(ffmpeg_next::codec::Id::HEVC, VideoCodec::H265, HdrExportMode::Pq, "hevc_hdr");
     }
 }

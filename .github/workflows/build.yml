@@ -79,7 +79,8 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './lightningbeam-ui -> target'
-          key: ${{ matrix.artifact-name }}-v2
+          # The script hash matters on macOS: cargo can't tell that FFMPEG_DIR's contents changed.
+          key: ${{ matrix.artifact-name }}-v2-${{ hashFiles('scripts/build-macos-ffmpeg.sh') }}
 
       # ── Linux dependencies ──
       - name: Install dependencies (Linux)
@@ -104,7 +105,7 @@ jobs:
       # ── macOS dependencies ──
       - name: Install dependencies (macOS)
         if: startsWith(matrix.platform, 'macos')
-        run: brew install nasm cmake create-dmg
+        run: brew install nasm cmake pkgconf create-dmg
 
       # ── Windows dependencies ──
       - name: Install dependencies (Windows)
@@ -133,8 +134,8 @@ jobs:
           VERSION=$(grep '^version' lightningbeam-ui/lightningbeam-editor/Cargo.toml | sed 's/.*"\(.*\)"/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Enable FFmpeg build from source (Linux/macOS)
-        if: matrix.platform != 'windows-latest'
+      - name: Enable FFmpeg build from source (Linux)
+        if: matrix.platform == 'ubuntu-24.04'
         shell: bash
         run: |
           sed -i.bak 's/ffmpeg-next = { version = "8.0", features = \["static"\] }/ffmpeg-next = { version = "8.0", features = ["build", "static"] }/' lightningbeam-ui/lightningbeam-editor/Cargo.toml
@@ -144,13 +145,31 @@ jobs:
       # sys crate directly. Linux only (the feature is a no-op elsewhere and we only ship VAAPI on
       # Linux). With it set, a missing libva-dev makes FFmpeg configure fail loudly instead of
       # silently shipping a software-only build.
-      - name: Enable VAAPI in FFmpeg build (Linux)
+      # The codecs are for WebM export. Deleting the .so development symlinks makes the linker use the
+      # static .a files from the same packages, so the .deb/.rpm/AppImage don't depend on the
+      # distro's libopus/libvpx versions.
+      - name: Enable VAAPI and WebM codecs in FFmpeg build (Linux)
         if: matrix.platform == 'ubuntu-24.04'
         shell: bash
         run: |
-          sed -i '/^ffmpeg-next = /a ffmpeg-sys-next = { version = "8.0", features = ["build-vaapi"] }' \
+          sudo rm /usr/lib/x86_64-linux-gnu/{libopus,libvpx}.so
+          # Static Opus also needs libm, which opus.pc only lists under Libs.private
+          sudo sed -i 's/^Libs:.*/& -lm/' /usr/lib/x86_64-linux-gnu/pkgconfig/opus.pc
+          pkg-config --libs opus vpx
+          sed -i '/^ffmpeg-next = /a ffmpeg-sys-next = { version = "8.0", features = ["build-vaapi", "build-lib-opus", "build-lib-vpx"] }' \
             lightningbeam-ui/lightningbeam-editor/Cargo.toml
           grep -n 'ffmpeg-sys-next' lightningbeam-ui/lightningbeam-editor/Cargo.toml
+
+      # macOS links a static FFmpeg built by the same script used for local development, so it also
+      # gets the codec libraries (Homebrew's are host-arch only and wouldn't be bundled in the .app).
+      - name: Build FFmpeg (macOS)
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: |
+          ARCH="${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64' || 'arm64' }}"
+          scripts/build-macos-ffmpeg.sh "$ARCH" "$RUNNER_TEMP/ffmpeg-static"
+          echo "FFMPEG_DIR=$RUNNER_TEMP/ffmpeg-static" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Setup FFmpeg (Windows)
         if: matrix.platform == 'windows-latest'
@@ -184,21 +203,6 @@ jobs:
             dest="/usr/share/lightningbeam-editor/presets/${f#lightningbeam-editor/assets/presets/}"
             printf '\n[[package.metadata.generate-rpm.assets]]\nsource = "%s"\ndest = "%s"\nmode = "644"\n' "$rel" "$dest" >> lightningbeam-editor/Cargo.toml
           done
-
-      - name: Fix FFmpeg cross-compile OS detection (macOS x86_64)
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: |
-          # ffmpeg-sys-next passes --target-os=macos to FFmpeg configure, but FFmpeg
-          # expects --target-os=darwin. Fetch crates, then patch the build script.
-          cd lightningbeam-ui
-          cargo fetch
-          BUILDRS=$(find $HOME/.cargo/registry/src -path '*/ffmpeg-sys-next-*/build.rs' | head -1)
-          echo "Patching $BUILDRS to fix macos -> darwin mapping"
-          # Add "macos" => "darwin" to the match in get_ffmpeg_target_os()
-          sed -i.bak 's/"ios" => "darwin"/"ios" | "macos" => "darwin"/' "$BUILDRS"
-          grep -A4 'fn get_ffmpeg_target_os' "$BUILDRS"
-          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Build release binary
         if: matrix.platform != 'windows-latest'
@@ -250,6 +254,38 @@ jobs:
             exit 1
           fi
           echo "VAAPI OK: binary links libva."
+
+      - name: Verify WebM codecs are compiled in (Linux)
+        if: matrix.platform == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          BIN=lightningbeam-ui/target/release/lightningbeam-editor
+          for enc in "libopus Opus" "libvpx VP8" "libvpx VP9"; do
+            if ! grep -aqF "$enc" "$BIN"; then
+              echo "::error::Release binary is missing FFmpeg's '$enc' encoder; WebM export would fail."
+              exit 1
+            fi
+          done
+          DEPS=$(ldd "$BIN")
+          if grep -E 'lib(opus|vpx)\.so' <<< "$DEPS"; then
+            echo "::error::libopus/libvpx are linked dynamically, but the packages don't declare or bundle them."
+            exit 1
+          fi
+          echo "WebM codecs OK: present and statically linked."
+
+      # These are the encoders' display names inside FFmpeg, so they only appear if it was built with them.
+      - name: Verify encoders are compiled in (macOS)
+        if: startsWith(matrix.platform, 'macos')
+        shell: bash
+        run: |
+          for enc in "VideoToolbox H.264 Encoder" "VideoToolbox H.265 Encoder" "libvpx VP8" "libvpx VP9" \
+                     "libopus Opus" "libmp3lame MP3" "libwebp WebP image"; do
+            if ! grep -aqF "$enc" lightningbeam-ui/target/release/lightningbeam-editor; then
+              echo "::error::Release binary is missing FFmpeg's '$enc' encoder."
+              exit 1
+            fi
+          done
+          echo "All export encoders present."
 
       # ── Stage presets next to binary for packaging ──
       - name: Stage presets in target dir
@@ -451,7 +487,9 @@ jobs:
           path: Lightningbeam_Editor-*.zip
           if-no-files-found: error
 
+  # Manual runs on other branches only build and upload the packages
   release:
+    if: github.ref == 'refs/heads/release'
     needs: build
     runs-on: ubuntu-24.04
     permissions:

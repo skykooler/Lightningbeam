@@ -76,9 +76,9 @@ pub fn draw_color_button(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color
         for col in 0..cols {
             let is_light = (row + col) % 2 == 0;
             let checker_color = if is_light {
-                egui::Color32::from_gray(180)
+                crate::theme::color(ui.ctx(), "checkerboard-light")
             } else {
-                egui::Color32::from_gray(120)
+                crate::theme::color(ui.ctx(), "checkerboard-dark")
             };
             let checker_rect = egui::Rect::from_min_size(
                 egui::pos2(
@@ -96,7 +96,7 @@ pub fn draw_color_button(ui: &mut egui::Ui, rect: egui::Rect, color: egui::Color
     ui.painter().rect_stroke(
         rect,
         2.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+        egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "color-swatch-border")),
         egui::StrokeKind::Middle,
     );
 }

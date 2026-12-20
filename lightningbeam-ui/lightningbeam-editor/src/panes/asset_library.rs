@@ -81,6 +81,8 @@ pub struct ThumbnailCache {
     textures: HashMap<Uuid, egui::TextureHandle>,
     /// Track which assets need regeneration
     dirty: HashSet<Uuid>,
+    /// Whether the textures were drawn for the dark theme
+    dark_mode: bool,
 }
 
 impl Default for ThumbnailCache {
@@ -94,6 +96,7 @@ impl ThumbnailCache {
         Self {
             textures: HashMap::new(),
             dirty: HashSet::new(),
+            dark_mode: true,
         }
     }
 
@@ -107,6 +110,13 @@ impl ThumbnailCache {
     where
         F: FnOnce() -> Option<Vec<u8>>,
     {
+        // Thumbnails have theme colors baked in
+        let dark_mode = ctx.style().visuals.dark_mode;
+        if self.dark_mode != dark_mode {
+            self.dark_mode = dark_mode;
+            self.textures.clear();
+        }
+
         // Check if we need to regenerate
         if self.dirty.contains(&asset_id) {
             self.textures.remove(&asset_id);
@@ -172,7 +182,7 @@ fn generate_image_thumbnail(asset: &lightningbeam_core::clip::ImageAsset) -> Opt
 }
 
 /// Generate a placeholder thumbnail with a solid color and optional icon indication
-fn generate_placeholder_thumbnail(category: AssetCategory, bg_alpha: u8) -> Vec<u8> {
+fn generate_placeholder_thumbnail(category: AssetCategory, bg: egui::Color32) -> Vec<u8> {
     let size = THUMBNAIL_SIZE as usize;
     let mut rgba = vec![0u8; size * size * 4];
 
@@ -181,10 +191,7 @@ fn generate_placeholder_thumbnail(category: AssetCategory, bg_alpha: u8) -> Vec<
 
     // Fill with semi-transparent background
     for pixel in rgba.chunks_mut(4) {
-        pixel[0] = 40;
-        pixel[1] = 40;
-        pixel[2] = 40;
-        pixel[3] = bg_alpha;
+        pixel.copy_from_slice(&bg.to_srgba_unmultiplied());
     }
 
     // Draw a simple icon/indicator in the center based on category
@@ -540,16 +547,7 @@ fn generate_effect_thumbnail() -> Vec<u8> {
     rgba
 }
 
-/// Ellipsize a string to fit within a maximum character count
-#[allow(dead_code)]
-fn ellipsize(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{}...", truncated)
-    }
-}
+use crate::widgets::ellipsize;
 
 /// Asset category for filtering
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,19 +689,18 @@ struct FolderContextMenuState {
 fn item_state_bg(
     theme: &crate::theme::Theme,
     ctx: &egui::Context,
-    pane_ctx: &str,
     is_dragging: bool,
     is_selected: bool,
     is_hovered: bool,
 ) -> egui::Color32 {
     if is_dragging {
-        theme.bg_color(&[pane_ctx, ".item", ".dragging"], ctx, egui::Color32::from_rgb(80, 100, 120))
+        theme.bg_color(&["#asset-library", ".item", ".dragging"], ctx, egui::Color32::from_rgb(80, 100, 120))
     } else if is_selected {
-        theme.bg_color(&[pane_ctx, ".item", ".selected"], ctx, egui::Color32::from_rgb(60, 80, 100))
+        theme.bg_color(&["#asset-library", ".item", ".selected"], ctx, egui::Color32::from_rgb(60, 80, 100))
     } else if is_hovered {
-        theme.bg_color(&[pane_ctx, ".item", ".hover"], ctx, egui::Color32::from_rgb(45, 45, 45))
+        theme.bg_color(&["#asset-library", ".item", ".hover"], ctx, egui::Color32::from_rgb(45, 45, 45))
     } else {
-        theme.bg_color(&[pane_ctx, ".item"], ctx, egui::Color32::from_rgb(35, 35, 35))
+        theme.bg_color(&["#asset-library", ".item"], ctx, egui::Color32::from_rgb(35, 35, 35))
     }
 }
 
@@ -1498,7 +1495,7 @@ impl AssetLibraryPane {
             egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), CATEGORY_TAB_HEIGHT));
 
         // Background
-        let bg_style = shared.theme.style(".panel-content", ui.ctx());
+        let bg_style = shared.theme.style(".category-tabs", ui.ctx());
         let bg_color = bg_style
             .background_color()
             .unwrap_or(egui::Color32::from_rgb(40, 40, 40));
@@ -1533,7 +1530,7 @@ impl AssetLibraryPane {
             let indicator_color = category.color();
 
             let text_color = if is_selected {
-                indicator_color
+                crate::theme::legible(ui.ctx(), indicator_color)
             } else {
                 shared.theme.text_color(&["#asset-library", ".category-tab"], ui.ctx(), egui::Color32::from_gray(150))
             };
@@ -1745,7 +1742,7 @@ impl AssetLibraryPane {
             let is_being_dragged = shared.dragging_asset.as_ref().map(|d| d.clip_id == asset.id).unwrap_or(false);
 
             // Item background
-            let item_bg = item_state_bg(shared.theme, ui.ctx(), "#asset-library", is_being_dragged, is_selected, response.hovered());
+            let item_bg = item_state_bg(shared.theme, ui.ctx(), is_being_dragged, is_selected, response.hovered());
             ui.painter().rect_filled(item_rect, 4.0, item_bg);
 
             // Thumbnail area
@@ -1782,38 +1779,38 @@ impl AssetLibraryPane {
                 match asset_category {
                     AssetCategory::Images => document.image_assets.get(&asset_id).and_then(generate_image_thumbnail),
                     AssetCategory::Vector => {
-                        let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                        let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                         document.vector_clips.get(&asset_id).map(|clip| generate_vector_thumbnail(clip, bg_color))
                     }
                     AssetCategory::Video => generate_video_thumbnail(&asset_id, &shared.video_manager)
-                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, 200))),
+                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, crate::theme::color(&ctx, "thumbnail-bg")))),
                     AssetCategory::Audio => {
                         if let Some(clip) = document.audio_clips.get(&asset_id) {
-                            let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                            let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                             match &clip.resolve() {
                                 ResolvedContent::Audio { .. } => {
-                                    let wave_color = egui::Color32::from_rgb(100, 200, 100);
+                                    let wave_color = crate::theme::color(&ctx, "thumbnail-content");
                                     if let Some(ref peaks) = prefetched_waveform {
                                         Some(generate_waveform_thumbnail(peaks, bg_color, wave_color))
                                     } else {
-                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                     }
                                 }
                                 ResolvedContent::Midi { midi_clip_id } => {
-                                    let note_color = egui::Color32::from_rgb(100, 200, 100);
+                                    let note_color = crate::theme::color(&ctx, "thumbnail-content");
                                     if let Some(events) = shared.midi_event_cache.get(midi_clip_id) {
                                         Some(generate_midi_thumbnail(events, clip.content_duration().native(), bg_color, note_color))
                                     } else {
-                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                     }
                                 }
                                 ResolvedContent::Recording => {
                                     // Recording in progress - show placeholder
-                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                 }
                             }
                         } else {
-                            Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                            Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                         }
                     }
                     AssetCategory::Effects => {
@@ -2272,7 +2269,7 @@ impl AssetLibraryPane {
         let secondary_text_color = shared.theme.text_color(&["#asset-library", ".text-secondary"], ui.ctx(), egui::Color32::from_gray(120));
 
         // Item background
-        let item_bg = item_state_bg(shared.theme, ui.ctx(), "#asset-library", is_being_dragged, is_selected, response.hovered());
+        let item_bg = item_state_bg(shared.theme, ui.ctx(), is_being_dragged, is_selected, response.hovered());
         ui.painter().rect_filled(item_rect, 3.0, item_bg);
 
         // Category color indicator bar
@@ -2333,38 +2330,38 @@ impl AssetLibraryPane {
                         .and_then(generate_image_thumbnail)
                 }
                 AssetCategory::Vector => {
-                    let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                    let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                     document.vector_clips.get(&asset_id)
                         .map(|clip| generate_vector_thumbnail(clip, bg_color))
                 }
                 AssetCategory::Video => {
                     generate_video_thumbnail(&asset_id, &shared.video_manager)
-                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, 200)))
+                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, crate::theme::color(&ctx, "thumbnail-bg"))))
                 }
                 AssetCategory::Audio => {
                     if let Some(clip) = document.audio_clips.get(&asset_id) {
-                        let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                        let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                         match &clip.resolve() {
                             ResolvedContent::Audio { audio_pool_index } => {
-                                let wave_color = egui::Color32::from_rgb(100, 200, 100);
+                                let wave_color = crate::theme::color(&ctx, "thumbnail-content");
                                 let waveform: Option<Vec<(f32, f32)>> = shared.raw_audio_cache.get(audio_pool_index)
                                     .map(|raw| peaks_from_raw_audio(raw, THUMBNAIL_SIZE as usize));
                                 if let Some(ref peaks) = waveform {
                                     Some(generate_waveform_thumbnail(peaks, bg_color, wave_color))
                                 } else {
-                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                 }
                             }
                             ResolvedContent::Midi { midi_clip_id } => {
-                                let note_color = egui::Color32::from_rgb(100, 200, 100);
+                                let note_color = crate::theme::color(&ctx, "thumbnail-content");
                                 if let Some(events) = shared.midi_event_cache.get(midi_clip_id) {
                                     Some(generate_midi_thumbnail(events, clip.content_duration().native(), bg_color, note_color))
                                 } else {
-                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                 }
                             }
                             ResolvedContent::Recording => {
-                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                             }
                         }
                     } else {
@@ -2446,7 +2443,7 @@ impl AssetLibraryPane {
             .unwrap_or(false);
 
         // Background
-        let bg_color = item_state_bg(shared.theme, ui.ctx(), "#asset-library", is_being_dragged, is_selected, response.hovered());
+        let bg_color = item_state_bg(shared.theme, ui.ctx(), is_being_dragged, is_selected, response.hovered());
         ui.painter().rect_filled(rect, 4.0, bg_color);
 
         // Thumbnail
@@ -2470,38 +2467,38 @@ impl AssetLibraryPane {
                         .and_then(generate_image_thumbnail)
                 }
                 AssetCategory::Vector => {
-                    let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                    let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                     document.vector_clips.get(&asset_id)
                         .map(|clip| generate_vector_thumbnail(clip, bg_color))
                 }
                 AssetCategory::Video => {
                     generate_video_thumbnail(&asset_id, &shared.video_manager)
-                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, 200)))
+                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, crate::theme::color(&ctx, "thumbnail-bg"))))
                 }
                 AssetCategory::Audio => {
                     if let Some(clip) = document.audio_clips.get(&asset_id) {
-                        let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                        let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                         match &clip.resolve() {
                             ResolvedContent::Audio { audio_pool_index } => {
-                                let wave_color = egui::Color32::from_rgb(100, 200, 100);
+                                let wave_color = crate::theme::color(&ctx, "thumbnail-content");
                                 let waveform: Option<Vec<(f32, f32)>> = shared.raw_audio_cache.get(audio_pool_index)
                                     .map(|raw| peaks_from_raw_audio(raw, THUMBNAIL_SIZE as usize));
                                 if let Some(ref peaks) = waveform {
                                     Some(generate_waveform_thumbnail(peaks, bg_color, wave_color))
                                 } else {
-                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                 }
                             }
                             ResolvedContent::Midi { midi_clip_id } => {
-                                let note_color = egui::Color32::from_rgb(100, 200, 100);
+                                let note_color = crate::theme::color(&ctx, "thumbnail-content");
                                 if let Some(events) = shared.midi_event_cache.get(midi_clip_id) {
                                     Some(generate_midi_thumbnail(events, clip.content_duration().native(), bg_color, note_color))
                                 } else {
-                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                 }
                             }
                             ResolvedContent::Recording => {
-                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                             }
                         }
                     } else {
@@ -2547,7 +2544,7 @@ impl AssetLibraryPane {
             egui::Align2::CENTER_CENTER,
             name,
             egui::FontId::proportional(10.0),
-            egui::Color32::WHITE,
+            crate::theme::color(ui.ctx(), "text-primary"),
         );
 
         // Handle interactions
@@ -2627,7 +2624,7 @@ impl AssetLibraryPane {
         let text_color = text_style
             .text_color
             .unwrap_or(egui::Color32::from_gray(200));
-        let secondary_text_color = egui::Color32::from_gray(120);
+        let secondary_text_color = crate::theme::color(ui.ctx(), "text-faint");
 
         // Show empty state message if no assets
         if assets.is_empty() {
@@ -2699,7 +2696,7 @@ impl AssetLibraryPane {
                                         egui::vec2(ui.available_width(), 1.0),
                                         egui::Sense::hover(),
                                     ).0;
-                                    ui.painter().rect_filled(separator_rect, 0.0, egui::Color32::from_gray(60));
+                                    ui.painter().rect_filled(separator_rect, 0.0, crate::theme::color(ui.ctx(), "divider"));
                                     ui.add_space(8.0);
                                 }
                                 Self::render_section_header(ui, "Custom Effects", secondary_text_color);
@@ -2723,7 +2720,7 @@ impl AssetLibraryPane {
                             .unwrap_or(false);
 
                         // Item background
-                        let item_bg = item_state_bg(shared.theme, ui.ctx(), "#asset-library", is_being_dragged, is_selected, response.hovered());
+                        let item_bg = item_state_bg(shared.theme, ui.ctx(), is_being_dragged, is_selected, response.hovered());
                         ui.painter().rect_filled(item_rect, 3.0, item_bg);
 
                         // Category color indicator bar
@@ -2829,46 +2826,46 @@ impl AssetLibraryPane {
                                 }
                                 AssetCategory::Vector => {
                                     // Render frame 0 of vector clip using tiny-skia
-                                    let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                                    let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                                     document.vector_clips.get(&asset_id)
                                         .map(|clip| generate_vector_thumbnail(clip, bg_color))
                                 }
                                 AssetCategory::Video => {
                                     // Generate video thumbnail from first frame
                                     generate_video_thumbnail(&asset_id, &shared.video_manager)
-                                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, 200)))
+                                        .or_else(|| Some(generate_placeholder_thumbnail(AssetCategory::Video, crate::theme::color(&ctx, "thumbnail-bg"))))
                                 }
                                 AssetCategory::Audio => {
                                     // Check if it's sampled or MIDI
                                     if let Some(clip) = document.audio_clips.get(&asset_id) {
-                                        let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
+                                        let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
                                         match &clip.resolve() {
                                             ResolvedContent::Audio { .. } => {
-                                                let wave_color = egui::Color32::from_rgb(100, 200, 100);
+                                                let wave_color = crate::theme::color(&ctx, "thumbnail-content");
                                                 if let Some(ref peaks) = prefetched_waveform {
                                                     println!("✅ Generating waveform thumbnail with {} peaks for asset {}", peaks.len(), asset_id);
                                                     Some(generate_waveform_thumbnail(peaks, bg_color, wave_color))
                                                 } else {
                                                     println!("📦 Generating placeholder thumbnail for asset {}", asset_id);
-                                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                                 }
                                             }
                                             ResolvedContent::Midi { midi_clip_id } => {
-                                                let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, 200);
-                                                let note_color = egui::Color32::from_rgb(100, 200, 100);
+                                                let bg_color = crate::theme::color(&ctx, "thumbnail-bg");
+                                                let note_color = crate::theme::color(&ctx, "thumbnail-content");
 
                                                 if let Some(events) = shared.midi_event_cache.get(midi_clip_id) {
                                                     Some(generate_midi_thumbnail(events, clip.content_duration().native(), bg_color, note_color))
                                                 } else {
-                                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                                    Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                                 }
                                             }
                                             ResolvedContent::Recording => {
-                                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                                Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                             }
                                         }
                                     } else {
-                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, 200))
+                                        Some(generate_placeholder_thumbnail(AssetCategory::Audio, crate::theme::color(&ctx, "thumbnail-bg")))
                                     }
                                 }
                                 AssetCategory::Effects => {
@@ -2984,7 +2981,7 @@ impl AssetLibraryPane {
                 painter.rect_filled(
                     preview_rect,
                     4.0,
-                    egui::Color32::from_rgba_unmultiplied(60, 60, 60, 220),
+                    crate::theme::color(ui.ctx(), "drag-preview-bg"),
                 );
 
                 painter.text(
@@ -2992,7 +2989,7 @@ impl AssetLibraryPane {
                     egui::Align2::CENTER_CENTER,
                     &dragging.name,
                     egui::FontId::proportional(12.0),
-                    egui::Color32::WHITE,
+                    crate::theme::color(ui.ctx(), "text-primary"),
                 );
             }
         }
@@ -3032,7 +3029,7 @@ impl AssetLibraryPane {
         let text_color = text_style
             .text_color
             .unwrap_or(egui::Color32::from_gray(200));
-        let secondary_text_color = egui::Color32::from_gray(120);
+        let secondary_text_color = crate::theme::color(ui.ctx(), "text-faint");
 
         // Show empty state message if no assets
         if assets.is_empty() {
@@ -3108,7 +3105,7 @@ impl AssetLibraryPane {
                             egui::vec2(ui.available_width(), 1.0),
                             egui::Sense::hover(),
                         ).0;
-                        ui.painter().rect_filled(separator_rect, 0.0, egui::Color32::from_gray(60));
+                        ui.painter().rect_filled(separator_rect, 0.0, crate::theme::color(ui.ctx(), "divider"));
                         ui.add_space(8.0);
                     }
 
@@ -3146,7 +3143,7 @@ impl AssetLibraryPane {
                 painter.rect_filled(
                     preview_rect,
                     4.0,
-                    egui::Color32::from_rgba_unmultiplied(60, 60, 60, 220),
+                    crate::theme::color(ui.ctx(), "drag-preview-bg"),
                 );
 
                 painter.text(
@@ -3154,7 +3151,7 @@ impl AssetLibraryPane {
                     egui::Align2::CENTER_CENTER,
                     &dragging.name,
                     egui::FontId::proportional(12.0),
-                    egui::Color32::WHITE,
+                    crate::theme::color(ui.ctx(), "text-primary"),
                 );
             }
         }
@@ -3323,7 +3320,7 @@ impl PaneRenderer for AssetLibraryPane {
                             // Built-in effects cannot be renamed or deleted
                             if asset_is_builtin {
                                 ui.label(egui::RichText::new("Built-in effect")
-                                    .color(egui::Color32::from_gray(120))
+                                    .color(crate::theme::color(ui.ctx(), "text-faint"))
                                     .italics());
                             } else {
                                 if ui.button("Rename").clicked() {
@@ -3594,7 +3591,7 @@ impl PaneRenderer for AssetLibraryPane {
 
                     if pending.in_use {
                         ui.label(egui::RichText::new("Warning: This asset is currently in use!")
-                            .color(egui::Color32::from_rgb(255, 180, 100)));
+                            .color(crate::theme::color(ui.ctx(), "warning-text")));
                         ui.add_space(4.0);
                         ui.label("Deleting it will remove all clip instances that reference it.");
                         ui.add_space(8.0);
