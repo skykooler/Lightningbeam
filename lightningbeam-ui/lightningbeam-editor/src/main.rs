@@ -21,6 +21,8 @@ mod tools;
 mod widgets;
 
 mod menu;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 use menu::{MenuAction, MenuSystem};
 
 mod theme;
@@ -170,15 +172,6 @@ fn main() -> eframe::Result {
     println!("✅ Loaded {} layouts", layouts.len());
     for layout in &layouts {
         println!("   - {}: {}", layout.name, layout.description);
-    }
-
-    // Initialize native menus for macOS (app-wide, doesn't need window)
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(menu_system) = MenuSystem::new() {
-            menu_system.init_for_macos();
-            println!("✅ Native macOS menus initialized");
-        }
     }
 
     // Load window icon
@@ -1467,6 +1460,8 @@ struct EditorApp {
     app_mode: AppMode,
     /// Pending auto-reopen file path (set on startup if reopen_last_session is enabled)
     pending_auto_reopen: Option<std::path::PathBuf>,
+    /// Quit or Close Window was chosen; acted on in the next update
+    close_requested: bool,
 }
 
 /// Import filter types for the file dialog
@@ -1538,6 +1533,9 @@ impl EditorApp {
         if let Some(ref mut menu_sys) = menu_system {
             let recent_files = config.get_recent_files();
             menu_sys.update_recent_files(&recent_files);
+            menu_sys.apply_keybindings(&KeymapManager::new(&config.keybindings));
+            #[cfg(target_os = "macos")]
+            menu_sys.install_macos_menu_bar(&cc.egui_ctx);
         }
 
         // Create default document with a simple test scene
@@ -1637,6 +1635,7 @@ impl EditorApp {
             stroke_color: egui::Color32::from_rgb(0, 0, 0), // Default black stroke
             pane_instances: HashMap::new(), // Initialize empty, panes created on-demand
             menu_system,
+            close_requested: false,
             pending_view_action: None,
             theme,
             action_executor,
@@ -3827,8 +3826,8 @@ impl EditorApp {
                 );
             }
             MenuAction::Quit => {
-                println!("Menu: Quit");
-                std::process::exit(0);
+                // Goes through the unsaved-changes prompt, like closing the window
+                self.close_requested = true;
             }
 
             // Edit menu
@@ -4384,12 +4383,10 @@ impl EditorApp {
 
             // Lightningbeam menu (macOS)
             MenuAction::Settings => {
-                println!("Menu: Settings");
-                // TODO: Implement settings
+                self.preferences_dialog.open(&self.config, &self.theme);
             }
             MenuAction::CloseWindow => {
-                println!("Menu: Close Window");
-                // TODO: Implement close window
+                self.close_requested = true;
             }
         }
     }
@@ -4623,6 +4620,9 @@ impl EditorApp {
     /// discards; Cancel stays put.
     fn render_unsaved_prompt(&mut self, ctx: &egui::Context) {
         // Intercept a window-close request with unsaved work → veto it and queue the Quit prompt.
+        if std::mem::take(&mut self.close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_close {
             if self.document_modified() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -6320,10 +6320,17 @@ impl eframe::App for EditorApp {
         }
 
         // Check for native menu events (macOS)
-        if let Some(menu_system) = &self.menu_system {
-            if let Some(action) = menu_system.check_events() {
-                self.handle_menu_action(action);
+        #[cfg(target_os = "macos")]
+        while let Some(action) = self.menu_system.as_ref().and_then(|m| m.next_click()) {
+            let typing = ctx.wants_keyboard_input();
+            match action {
+                // In a text field, these mean the text
+                MenuAction::Cut if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+                MenuAction::Copy if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+                MenuAction::Paste if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                action => self.handle_menu_action(action),
             }
+            ctx.request_repaint();
         }
 
         // Handle pending auto-reopen (first frame only)
@@ -7740,44 +7747,51 @@ impl eframe::App for EditorApp {
             }
         }
 
-        // Top menu bar (egui-rendered on desktop). On mobile the shell's ⌕ palette + ⋯ overflow
-        // expose every command, so the desktop menu bar is suppressed.
-        if !self.mobile_active() {
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            if let Some(menu_system) = &self.menu_system {
-                let recent_files = self.config.get_recent_files();
-                let layout_names: Vec<String> = self.layouts.iter().map(|l| l.name.clone()).collect();
+        // Menu bar: the system's on macOS, egui-rendered on other desktops. On mobile the shell's
+        // ⌕ palette + ⋯ overflow expose every command, so the desktop menu bar is suppressed.
+        if cfg!(target_os = "macos") || !self.mobile_active() {
+            let layout_names: Vec<String> = self.layouts.iter().map(|l| l.name.clone()).collect();
 
-                // Determine timeline measures mode for conditional menu items
-                let timeline_is_measures = self.pane_instances.values().any(|p| {
-                    if let panes::PaneInstance::Timeline(t) = p { t.is_measures_mode() } else { false }
-                });
+            // Determine timeline measures mode for conditional menu items
+            let timeline_is_measures = self.pane_instances.values().any(|p| {
+                if let panes::PaneInstance::Timeline(t) = p { t.is_measures_mode() } else { false }
+            });
+            let master_track_shown = self.pane_instances.values().any(|p| {
+                if let panes::PaneInstance::Timeline(t) = p { t.show_master_track } else { false }
+            });
 
-                // Checked actions show "✔ Label"; hidden actions are not rendered at all
-                let master_track_shown = self.pane_instances.values().any(|p| {
-                    if let panes::PaneInstance::Timeline(t) = p { t.show_master_track } else { false }
-                });
-                let checked: &[crate::menu::MenuAction] = match (self.count_in_enabled && self.metronome_enabled, master_track_shown) {
-                    (true, true) => &[crate::menu::MenuAction::ToggleCountIn, crate::menu::MenuAction::ShowMasterTrack],
-                    (true, false) => &[crate::menu::MenuAction::ToggleCountIn],
-                    (false, true) => &[crate::menu::MenuAction::ShowMasterTrack],
-                    (false, false) => &[],
-                };
-                let hidden: &[crate::menu::MenuAction] = if timeline_is_measures && self.metronome_enabled {
-                    &[]
-                } else {
-                    &[crate::menu::MenuAction::ToggleCountIn]
-                };
-
-                if let Some(action) = menu_system.render_egui_menu_bar(
-                    ui, &recent_files, Some(&self.keymap),
-                    &layout_names, self.current_layout_index,
-                    checked, hidden,
-                ) {
-                    self.handle_menu_action(action);
-                }
+            // Checked actions show a check mark; unavailable ones are hidden (greyed out on macOS)
+            let mut checked = Vec::new();
+            if self.count_in_enabled && self.metronome_enabled {
+                checked.push(MenuAction::ToggleCountIn);
             }
-        });
+            if master_track_shown {
+                checked.push(MenuAction::ShowMasterTrack);
+            }
+            let unavailable: &[MenuAction] = if timeline_is_measures && self.metronome_enabled {
+                &[]
+            } else {
+                &[MenuAction::ToggleCountIn]
+            };
+
+            #[cfg(target_os = "macos")]
+            if let Some(menu_system) = &mut self.menu_system {
+                menu_system.sync_state(&layout_names, self.current_layout_index, &checked, unavailable);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+                if let Some(menu_system) = &self.menu_system {
+                    let recent_files = self.config.get_recent_files();
+                    if let Some(action) = menu_system.render_egui_menu_bar(
+                        ui, &recent_files, Some(&self.keymap),
+                        &layout_names, self.current_layout_index,
+                        &checked, unavailable,
+                    ) {
+                        self.handle_menu_action(action);
+                    }
+                }
+            });
         }
 
         // Render start screen or editor based on app mode

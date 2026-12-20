@@ -1507,7 +1507,7 @@ impl PianoRollPane {
         let full_rect = Rect::from_min_max(keyboard_rect.min, grid_rect.max);
         let response = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
         let alt_held = ui.input(|i| i.modifiers.alt);
         let now = ui.input(|i| i.time);
 
