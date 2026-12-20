@@ -23,12 +23,7 @@ fn main() {
     }
 
     // Get the output directory
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let target_dir = PathBuf::from(&out_dir)
-        .parent().unwrap()
-        .parent().unwrap()
-        .parent().unwrap()
-        .to_path_buf();
+    let target_dir = profile_dir();
 
     // Create lib directory in target
     let lib_dir = target_dir.join("lib");
@@ -99,12 +94,7 @@ fn bundle_windows_dlls() {
         return;
     }
 
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let target_dir = PathBuf::from(&out_dir)
-        .parent().unwrap()
-        .parent().unwrap()
-        .parent().unwrap()
-        .to_path_buf();
+    let target_dir = profile_dir();
 
     let dlls = [
         "avcodec-62.dll",
@@ -131,6 +121,14 @@ fn bundle_windows_dlls() {
     println!("cargo:warning=Bundled FFmpeg DLLs to {}", target_dir.display());
 }
 
+/// The directory the binary is built into, such as `target/release`. That's where Cargo's `build`
+/// directory is; how deep in it `OUT_DIR` is depends on the version of Cargo.
+fn profile_dir() -> PathBuf {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let build_dir = out_dir.ancestors().find(|dir| dir.ends_with("build"));
+    build_dir.and_then(|dir| dir.parent()).expect("OUT_DIR isn't in a build directory").to_path_buf()
+}
+
 /// Copy factory instrument presets into target dir so they're next to the binary.
 /// This makes them available for:
 /// - Portable/AppImage builds (preset browser checks <exe>/presets/)
@@ -140,12 +138,7 @@ fn bundle_factory_presets() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let instruments_src = manifest_dir.join("../../src/assets/instruments");
 
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let target_dir = PathBuf::from(&out_dir)
-        .parent().unwrap()
-        .parent().unwrap()
-        .parent().unwrap()
-        .to_path_buf();
+    let target_dir = profile_dir();
     let presets_dst = target_dir.join("presets");
 
     if !instruments_src.exists() {
