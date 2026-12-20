@@ -7907,7 +7907,8 @@ impl eframe::App for EditorApp {
         let central = if self.mobile_active() {
             central.frame(egui::Frame::default())
         } else {
-            central
+            // Panes run to the window's edges: egui's default margin looks like a thick window border
+            central.frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
         };
         central.show(ctx, |ui| {
             let available_rect = ui.available_rect_before_wrap();
