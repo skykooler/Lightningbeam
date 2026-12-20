@@ -622,6 +622,9 @@ struct VelloRenderContext {
     pending_warp_ops: Vec<PendingWarpOp>,
     /// When Some, override the layer's raster blit with the warp display canvas.
     warp_display: Option<(uuid::Uuid, uuid::Uuid)>,  // (layer_id, display_canvas_id)
+    /// A bone being posed by an in-progress drag (group, bone, posed local transform): the skinned
+    /// art follows the mouse live instead of waiting for the release to commit.
+    bone_pose_preview: Option<(uuid::Uuid, uuid::Uuid, lightningbeam_core::object::Transform)>,
     /// Pending GPU gradient fill dispatch for next prepare() frame.
     pending_gradient_op: Option<PendingGradientOp>,
     /// Instance ID (for storing readback results in the global map).
@@ -1417,6 +1420,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                                 device,
                                 queue,
                                 rendered_layer.layer_id,
+                                self.ctx.bone_pose_preview.as_ref(),
                             )
                         } else {
                             None
@@ -3917,28 +3921,24 @@ fn group_subtree_contains(group: &lightningbeam_core::layer::GroupLayer, layer_i
     group.children.iter().any(|ch| contains(ch, layer_id))
 }
 
-// Distinct id regions (xor sentinels) for a raster cel's skinning GPU resources, so they don't
-// collide with the cel's own raster/proxy media rows or painting workspace canvases.
-fn skin_anchor_id(kf_id: uuid::Uuid) -> uuid::Uuid {
-    uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_414E_534B_414E_534B_414E_534B_414E) // "SKAN"
-}
+/// Id of the canvas that receives a raster cel's skinned result: an xor sentinel off the cel id, so
+/// it can't collide with the cel's own raster/proxy canvases or painting workspace canvases.
 fn skin_display_id(kf_id: uuid::Uuid) -> uuid::Uuid {
     uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_4453_534B_4453_534B_4453_534B_4453) // "SKDS"
 }
-fn skin_disp_id(kf_id: uuid::Uuid) -> uuid::Uuid {
-    uuid::Uuid::from_u128(kf_id.as_u128() ^ 0x534B_4450_534B_4450_534B_4450_534B_4450) // "SKDP"
-}
 
 /// If `layer_id` is a raster layer inside a **posed** armature (some bone moved from rest) and its
-/// current cel has painted bone weights, run GPU skinning for the cel and return the display-canvas
-/// id holding the deformed result (for the compositor to blit). `None` when no skinning applies.
+/// current cel has painted bone weights, deform the cel with its bones on the GPU and return the
+/// display-canvas id holding the result (for the compositor to blit). `None` when no skinning applies.
 ///
-/// Per-pixel backward linear-blend skinning: each influencing bone contributes `invM_b =
-/// celAffine⁻¹ · restWorld_b · posedWorld_b⁻¹ · celAffine` (posed→rest in cel space), blended by
-/// the per-pixel weights (see `skeleton_skin.wgsl`), then `apply_warp` resamples the rest pixels.
+/// Forward linear-blend skinning of a mesh over the cel (see `lightningbeam_core::skinning`): the
+/// vertices pick up the weights at their rest positions, move with the bones, and the cel's image is
+/// drawn on the moved mesh. So art can leave the area it was painted in, soft weights blend smoothly,
+/// and nothing is left behind where it came from. The cel's rest texture is the compositor's own
+/// cached one, so nothing is re-uploaded per frame.
 ///
-/// Phase 2c first cut: skins the cel's own transform space (assumes the armature group's transform
-/// is identity, matching 2a/2b), and re-uploads the rest pixels each frame it deforms (a perf TODO).
+/// Phase 2c: skins in the cel's own space (assumes the armature group's transform is identity,
+/// matching 2a/2b) and clips to the cel's canvas.
 fn skin_display_for_layer(
     document: &lightningbeam_core::document::Document,
     playback_time: f64,
@@ -3946,85 +3946,73 @@ fn skin_display_for_layer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layer_id: uuid::Uuid,
+    pose_preview: Option<&(uuid::Uuid, uuid::Uuid, lightningbeam_core::object::Transform)>,
 ) -> Option<uuid::Uuid> {
     use lightningbeam_core::layer::AnyLayer;
+    use lightningbeam_core::skinning::bone_delta;
 
     // The cel: needs resident pixels and at least one painted weight map.
-    let (kf_id, w, h, cel_affine, kf_pixels) = match document.get_layer(&layer_id) {
-        Some(AnyLayer::Raster(rl)) => {
-            let kf = rl.keyframe_at(playback_time)?;
-            if kf.raw_pixels.is_empty() || kf.bone_weights.is_empty() {
-                return None;
-            }
-            let aff = kf.transform.to_affine_about_center(document.width / 2.0, document.height / 2.0);
-            (kf.id, kf.width, kf.height, aff, kf.raw_pixels.clone())
-        }
-        _ => return None,
-    };
-    let want = (w as usize) * (h as usize);
+    let Some(AnyLayer::Raster(rl)) = document.get_layer(&layer_id) else { return None };
+    let kf = rl.keyframe_at(playback_time)?;
+    if kf.raw_pixels.is_empty() || kf.bone_weights.is_empty() {
+        return None;
+    }
+    let cel_affine = kf.transform.to_affine_about_center(document.width / 2.0, document.height / 2.0);
+    let want = (kf.width as usize) * (kf.height as usize);
 
-    // The governing armature group (ancestor with a skeleton) + its posed/rest bone worlds.
-    let (posed, rest, skel_bones, weights_by_bone) = {
-        let mut result = None;
-        for layer in document.all_layers() {
-            if let AnyLayer::Group(g) = layer {
-                if let Some(skel) = &g.skeleton {
-                    if group_subtree_contains(g, layer_id) {
-                        let posed = skel.compute_world(playback_time, &g.layer.animation_data);
-                        let rest = skel.compute_rest_world();
-                        result = Some((posed, rest, skel.bones.clone()));
-                        break;
-                    }
-                }
-            }
+    // The governing armature group (an ancestor with a skeleton) and its posed/rest bone worlds.
+    let (skel, group) = document.all_layers().into_iter().find_map(|layer| match layer {
+        AnyLayer::Group(g) if group_subtree_contains(g, layer_id) => g.skeleton.as_ref().map(|s| (s, g)),
+        _ => None,
+    })?;
+    let mut overrides = std::collections::HashMap::new();
+    if let Some((gid, bone_id, local)) = pose_preview {
+        if *gid == group.layer.id {
+            overrides.insert(*bone_id, local.clone());
         }
-        let (posed, rest, bones) = result?;
-        // Grab the cel's weight maps again (need the borrow fresh).
-        let weights = match document.get_layer(&layer_id) {
-            Some(AnyLayer::Raster(rl)) => rl.keyframe_at(playback_time).map(|kf| kf.bone_weights.clone())?,
-            _ => return None,
-        };
-        (posed, rest, bones, weights)
-    };
+    }
+    let posed = skel.compute_world_with(playback_time, &group.layer.animation_data, &overrides);
+    let rest = skel.compute_rest_world();
 
-    // Build per-bone inputs for bones that actually influence this cel.
-    let mut weight_maps: Vec<Vec<u8>> = Vec::new();
-    let mut affines: Vec<[f32; 4]> = Vec::new();
+    // Per-bone inputs for the bones that have a weight map on this cel.
+    let mut bones: Vec<uuid::Uuid> = Vec::new();
+    let mut weight_maps: Vec<&[u8]> = Vec::new();
+    let mut deltas: Vec<kurbo::Affine> = Vec::new();
     let mut any_deform = false;
-    for bone in &skel_bones {
-        let map = match weights_by_bone.get(&bone.id) {
-            Some(m) if m.len() == want && m.iter().any(|&x| x != 0) => m,
-            _ => continue,
-        };
+    for bone in &skel.bones {
+        let Some(map) = kf.bone_weights.get(&bone.id).filter(|m| m.len() == want) else { continue };
         let (Some(pw), Some(rw)) = (posed.get(&bone.id), rest.get(&bone.id)) else { continue };
         // Deform check: does the posed world differ from rest?
         let (pc, rc) = (pw.as_coeffs(), rw.as_coeffs());
         if (0..6).any(|i| (pc[i] - rc[i]).abs() > 1e-4) {
             any_deform = true;
         }
-        let inv_m = cel_affine.inverse() * (*rw) * pw.inverse() * cel_affine;
-        let c = inv_m.as_coeffs();
-        affines.push([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]);
-        affines.push([c[4] as f32, c[5] as f32, 0.0, 0.0]);
-        weight_maps.push(map.clone());
+        bones.push(bone.id);
+        weight_maps.push(map.as_slice());
+        deltas.push(bone_delta(cel_affine, *rw, *pw));
     }
     if weight_maps.is_empty() || !any_deform {
-        return None; // nothing painted, or skeleton is at rest → no skinning needed
+        return None; // nothing painted, or the skeleton is at rest → ordinary rendering
     }
 
-    // GPU: anchor (rest pixels) → skinning displacement → warp → display canvas.
-    let (anchor_id, display_id, disp_id) = (skin_anchor_id(kf_id), skin_display_id(kf_id), skin_disp_id(kf_id));
-    gpu_brush.ensure_canvas(device, anchor_id, w, h);
-    if let Some(canvas) = gpu_brush.canvases.get(&anchor_id) {
-        canvas.upload(queue, &kf_pixels); // TODO: only re-upload when the cel's pixels change
-    }
-    gpu_brush.ensure_canvas(device, display_id, w, h);
-    if !gpu_brush.displacement_bufs.contains_key(&disp_id) {
-        gpu_brush.create_displacement_buf(device, disp_id, w, h);
-    }
-    gpu_brush.compute_skin_displacement(device, queue, &disp_id, &weight_maps, &affines, w, h);
-    gpu_brush.apply_warp(device, queue, &anchor_id, &disp_id, &display_id, None, 0, 0);
-    Some(display_id)
+    // The compositor's cached rest texture for this cel (uploads only on a cache miss).
+    gpu_brush.ensure_layer_texture(device, queue, kf.id, &kf.raw_pixels, kf.width, kf.height, false);
+    let display_id = skin_display_id(kf.id);
+    let drawn = gpu_brush.skin_cel(
+        device,
+        queue,
+        &crate::gpu_brush::SkinCelInput {
+            kf_id: kf.id,
+            display_id,
+            width: kf.width,
+            height: kf.height,
+            weights_rev: kf.bone_weights.revision(),
+            bones: &bones,
+            weight_maps: &weight_maps,
+            deltas: &deltas,
+        },
+    );
+    drawn.then_some(display_id)
 }
 
 /// Colour for a bone at hierarchy `depth` (root = 0, then level 1, 2, …). Cycles for deep chains.
@@ -11837,16 +11825,9 @@ impl StagePane {
             let Some(skel) = &g.skeleton else { return };
 
             let mut overrides: HashMap<uuid::Uuid, lightningbeam_core::object::Transform> = HashMap::new();
-            if let Some(BoneDrag { group_id: gid, joint, kind: BoneDragKind::Pose { bone_id, old_local, start_angle } }) =
-                self.bone_drag.as_ref()
-            {
-                if *gid == group_id {
-                    if let Some(mouse) = self.pointer_world(ui, rect) {
-                        let cur_angle = (mouse.y - joint.y).atan2(mouse.x - joint.x);
-                        let mut posed = old_local.clone();
-                        posed.rotation = old_local.rotation + (cur_angle - start_angle).to_degrees();
-                        overrides.insert(*bone_id, posed);
-                    }
+            if let Some((gid, bone_id, posed)) = self.live_bone_pose(ui, rect) {
+                if gid == group_id {
+                    overrides.insert(bone_id, posed);
                 }
             }
             (skel.bones.clone(), skel.compute_world_with(time, &g.layer.animation_data, &overrides))
@@ -12227,6 +12208,26 @@ impl StagePane {
         } else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+    }
+
+    /// The in-progress bone-pose drag as `(armature group, bone, posed local transform)`, or `None`
+    /// when no pose drag is active. Previewed live by the skeleton overlay and the skinned art
+    /// without touching the animation curves (the drag commits one action on release).
+    fn live_bone_pose(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+    ) -> Option<(uuid::Uuid, uuid::Uuid, lightningbeam_core::object::Transform)> {
+        let BoneDrag { group_id, joint, kind: BoneDragKind::Pose { bone_id, old_local, start_angle } } =
+            self.bone_drag.as_ref()?
+        else {
+            return None;
+        };
+        let mouse = self.pointer_world(ui, rect)?;
+        let cur_angle = (mouse.y - joint.y).atan2(mouse.x - joint.x);
+        let mut posed = old_local.clone();
+        posed.rotation = old_local.rotation + (cur_angle - start_angle).to_degrees();
+        Some((*group_id, *bone_id, posed))
     }
 
     /// The current pointer position in document/world space, or `None` if the pointer is unknown.
@@ -14161,6 +14162,12 @@ impl PaneRenderer for StagePane {
                 }
             });
 
+        // A skin mesh is being built on a worker thread and the render callback collects it, so
+        // keep frames coming until it lands.
+        if crate::gpu_brush::SKIN_BUILDS_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+            ui.ctx().request_repaint();
+        }
+
         // Compute warp_display: show the warp/liquify display canvas in place of the layer
         // (for full-layer warp) or as float blit override (for float warp via transform_display).
         let warp_display = self.warp_state.as_ref()
@@ -14251,6 +14258,7 @@ impl PaneRenderer for StagePane {
             transform_display,
             pending_warp_ops: std::mem::take(&mut self.pending_warp_ops),
             warp_display,
+            bone_pose_preview: self.live_bone_pose(ui, rect),
             pending_gradient_op: self.pending_gradient_op.take(),
             instance_id_for_readback: self.instance_id,
             painting_canvas: self.painting_canvas,
@@ -14498,5 +14506,164 @@ fn bucket_color(shared: &SharedPaneState) -> egui::Color32 {
         *shared.stroke_color
     } else {
         *shared.fill_color
+    }
+}
+
+#[cfg(test)]
+mod skin_integration_tests {
+    //! The glue between a rigged document and the skinning mesh, on a real GPU: the armature lookup,
+    //! each bone's rest→posed affine, and the cel's own transform. Skips if no GPU adapter exists.
+
+    use super::*;
+    use crate::gpu_brush::{gpu_test_support::headless_gpu, GpuBrushEngine};
+    use lightningbeam_core::action::Action;
+    use lightningbeam_core::actions::TransformBoneAction;
+    use lightningbeam_core::document::Document;
+    use lightningbeam_core::layer::{AnyLayer, GroupLayer};
+    use lightningbeam_core::object::Transform;
+    use lightningbeam_core::raster_layer::{RasterKeyframe, RasterLayer};
+    use lightningbeam_core::skeleton::{Bone, Skeleton};
+    use uuid::Uuid;
+
+    const W: u32 = 128;
+    const H: u32 = 64;
+
+    struct Rig {
+        doc: Document,
+        group_id: Uuid,
+        layer_id: Uuid,
+        bone_id: Uuid,
+        bone_rest: Transform,
+    }
+
+    /// A group with one bone whose joint is at `joint` (document space) and one raster layer holding
+    /// a 16 px-tall green bar through the joint's row, weighted to the bone to the right of the
+    /// joint. `cel` positions the cel in the document; `joint_in_cel` is where the joint falls in
+    /// the cel's own pixels, which is where the bar and the weights are put.
+    fn rig(joint: (f64, f64), cel: Transform, joint_in_cel: (u32, u32)) -> Rig {
+        let (jx, jy) = joint_in_cel;
+        let mut pixels = vec![0u8; (W * H * 4) as usize];
+        for y in jy - 8..jy + 8 {
+            for x in 0..W {
+                let i = ((y * W + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        let bone_rest = Transform { x: joint.0, y: joint.1, ..Transform::default() };
+        let bone = Bone::new("arm", None, bone_rest.clone(), 64.0);
+        let bone_id = bone.id;
+
+        let mut weights = vec![0u8; (W * H) as usize];
+        for y in 0..H {
+            for x in jx..W {
+                weights[(y * W + x) as usize] = 255;
+            }
+        }
+        let mut kf = RasterKeyframe::new(0.0, W, H);
+        kf.raw_pixels = pixels;
+        kf.transform = cel;
+        kf.bone_weights.insert(bone_id, weights);
+        let mut layer = RasterLayer::new("art");
+        layer.keyframes.push(kf);
+        let layer_id = layer.layer.id;
+
+        let mut group = GroupLayer::new("rig");
+        group.add_child(AnyLayer::Raster(layer));
+        group.skeleton = Some(Skeleton { bones: vec![bone] });
+        let group_id = group.layer.id;
+        let mut doc = Document::new("t");
+        doc.root.add_child(AnyLayer::Group(group));
+        Rig { doc, group_id, layer_id, bone_id, bone_rest }
+    }
+
+    fn pose(rig: &mut Rig, time: f64, rotation_degrees: f64) {
+        let new = Transform { rotation: rotation_degrees, ..rig.bone_rest.clone() };
+        TransformBoneAction::new(rig.group_id, rig.bone_id, time, rig.bone_rest.clone(), new)
+            .execute(&mut rig.doc)
+            .unwrap();
+    }
+
+    fn render(rig: &Rig, gpu: &(wgpu::Device, wgpu::Queue), engine: &mut GpuBrushEngine, time: f64) -> Option<Vec<u8>> {
+        let id = skin_display_for_layer(&rig.doc, time, engine, &gpu.0, &gpu.1, rig.layer_id, None)?;
+        engine.readback_canvas(&gpu.0, &gpu.1, id)
+    }
+
+    fn px(buf: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+    fn green(p: [u8; 4]) -> bool {
+        p[3] >= 250 && p[1] >= 250 && p[0] <= 8 && p[2] <= 8
+    }
+    fn empty(p: [u8; 4]) -> bool {
+        p[3] <= 4
+    }
+
+    /// Swing the arm 90° about the joint: the bar to the right of the joint ends up pointing
+    /// down from it, and the half to the left (no weights) stays where it was.
+    #[test]
+    fn a_posed_bone_swings_its_art_about_the_joint() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        let mut rig = rig((64.0, 32.0), Transform::default(), (64, 32));
+        pose(&mut rig, 1.0, 90.0);
+        let mut engine = GpuBrushEngine::new(&gpu.0);
+        engine.skin_build_inline = true;
+
+        assert!(render(&rig, &gpu, &mut engine, 0.0).is_none(), "at rest there is nothing to skin");
+
+        let out = render(&rig, &gpu, &mut engine, 1.0).expect("posed: skinned");
+        // The right half rotated about (64,32): (64+d, 32) -> (64, 32+d).
+        assert!(green(px(&out, 64, 56)), "the swung bar: {:?}", px(&out, 64, 56));
+        assert!(green(px(&out, 60, 50)) && green(px(&out, 68, 50)), "…with the bar's thickness across it");
+        assert!(empty(px(&out, 110, 32)), "no ghost where the right half used to be: {:?}", px(&out, 110, 32));
+        assert!(green(px(&out, 20, 32)), "the unweighted left half stays: {:?}", px(&out, 20, 32));
+    }
+
+    /// While the bone is still being dragged nothing is committed to the animation, but the art
+    /// must already follow the mouse: the preview pose alone drives the skin, and only for the
+    /// armature being dragged.
+    #[test]
+    fn a_pose_being_dragged_skins_before_it_is_committed() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        let rig = rig((64.0, 32.0), Transform::default(), (64, 32));
+        let mut engine = GpuBrushEngine::new(&gpu.0);
+        engine.skin_build_inline = true;
+        let preview = (rig.group_id, rig.bone_id, Transform { rotation: 90.0, ..rig.bone_rest.clone() });
+
+        let id = skin_display_for_layer(&rig.doc, 0.0, &mut engine, &gpu.0, &gpu.1, rig.layer_id, Some(&preview))
+            .expect("the preview pose deforms the layer");
+        let out = engine.readback_canvas(&gpu.0, &gpu.1, id).unwrap();
+        assert!(green(px(&out, 64, 56)), "swung to follow the drag: {:?}", px(&out, 64, 56));
+        assert!(empty(px(&out, 110, 32)), "no ghost: {:?}", px(&out, 110, 32));
+
+        // A drag on some other armature changes nothing here.
+        let other = (Uuid::new_v4(), rig.bone_id, preview.2.clone());
+        assert!(
+            skin_display_for_layer(&rig.doc, 0.0, &mut engine, &gpu.0, &gpu.1, rig.layer_id, Some(&other)).is_none(),
+            "a preview for a different armature must not deform this one"
+        );
+    }
+
+    /// Same swing, but the cel is moved in the document, so the joint sits at a different place in
+    /// the cel's own pixels than in document space. The pivot must still be the joint.
+    #[test]
+    fn a_moved_cel_still_pivots_about_the_joint() {
+        let Some(gpu) = headless_gpu() else { return eprintln!("no GPU adapter: skipping") };
+        // The cel is shifted by (10, 5), so the document-space joint (64, 32) is at cel pixel (54, 27).
+        let cel = Transform { x: 10.0, y: 5.0, ..Transform::default() };
+        let mut rig = rig((64.0, 32.0), cel, (54, 27));
+        pose(&mut rig, 1.0, 90.0);
+        let mut engine = GpuBrushEngine::new(&gpu.0);
+        engine.skin_build_inline = true;
+
+        let out = render(&rig, &gpu, &mut engine, 1.0).expect("posed: skinned");
+        // About (54,27) in cel pixels: (54+d, 27) -> (54, 27+d).
+        assert!(green(px(&out, 54, 51)), "pivot is the joint in cel space: {:?}", px(&out, 54, 51));
+        // The bar is 16 px thick, so it reaches left of the painted columns (x >= 54), where the
+        // old shader clipped it: art must be drawn where it lands, not only where it was painted.
+        assert!(green(px(&out, 48, 51)), "the swung bar is not clipped to the painted area: {:?}", px(&out, 48, 51));
+        assert!(empty(px(&out, 100, 27)), "no ghost: {:?}", px(&out, 100, 27));
+        // The wrong pivot, (64,32) taken as cel pixels, would put the bar here instead.
+        assert!(empty(px(&out, 64, 56)) || !green(px(&out, 64, 56)), "bar must not be at the unshifted pivot");
     }
 }

@@ -1476,6 +1476,7 @@ impl EditorApp {
 
         // Mirror the configured stylus barrel-button actions into the tablet layer.
         tablet::set_button_actions(config.tablet_button_lower, config.tablet_button_upper);
+        gpu_brush::set_skin_quality(config.skin_quality);
 
         // One-time cleanup: earlier builds added a Recovered file to Recent on restore. Drop any
         // recovery-dir paths that leaked in (and re-save if we removed any) so they don't show in

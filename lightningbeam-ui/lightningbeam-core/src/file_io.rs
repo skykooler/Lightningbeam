@@ -904,7 +904,7 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
                 let weights_id = bone_weights_media_id(kf.id);
                 if let Ok(Some(_)) = archive.media_info(weights_id) {
                     if let Ok(bytes) = archive.read_media_full(weights_id) {
-                        kf.bone_weights = decode_weight_blob(&bytes);
+                        kf.bone_weights = decode_weight_blob(&bytes).into();
                     }
                 }
             }

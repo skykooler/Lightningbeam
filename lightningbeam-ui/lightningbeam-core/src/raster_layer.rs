@@ -105,6 +105,60 @@ pub struct RasterProxy {
     pub pixels: Vec<u8>,
 }
 
+/// Source of globally-unique [`BoneWeights`] revisions.
+static NEXT_WEIGHTS_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_weights_revision() -> u64 {
+    NEXT_WEIGHTS_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A cel's per-bone weight maps (bone id → single-channel `width * height` map), with a
+/// **revision** that changes whenever the maps may have changed.
+///
+/// It reads like the `HashMap` it wraps. Any *mutable* access (`insert`, `remove`, `entry`,
+/// `values_mut`, …) goes through `DerefMut`, which gives the map a fresh revision, so no mutation
+/// path can forget to signal a change. Revisions come from one global counter, so two different
+/// contents never share one — even if the whole value is replaced — which makes the revision a
+/// safe cache key for anything derived from the weights (the skinning mesh).
+#[derive(Clone, Debug)]
+pub struct BoneWeights {
+    maps: std::collections::HashMap<Uuid, Vec<u8>>,
+    revision: u64,
+}
+
+impl BoneWeights {
+    /// Identifies this exact content; changes on any mutable access.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl Default for BoneWeights {
+    fn default() -> Self {
+        Self { maps: std::collections::HashMap::new(), revision: next_weights_revision() }
+    }
+}
+
+impl From<std::collections::HashMap<Uuid, Vec<u8>>> for BoneWeights {
+    fn from(maps: std::collections::HashMap<Uuid, Vec<u8>>) -> Self {
+        Self { maps, revision: next_weights_revision() }
+    }
+}
+
+impl std::ops::Deref for BoneWeights {
+    type Target = std::collections::HashMap<Uuid, Vec<u8>>;
+    fn deref(&self) -> &Self::Target {
+        &self.maps
+    }
+}
+
+impl std::ops::DerefMut for BoneWeights {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.revision = next_weights_revision();
+        &mut self.maps
+    }
+}
+
 /// A single keyframe of a raster layer
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RasterKeyframe {
@@ -158,7 +212,7 @@ pub struct RasterKeyframe {
     /// normalized across bones at deform time (2c). Bulk binary — persisted alongside the pixels in
     /// the container, never in the document JSON.
     #[serde(skip)]
-    pub bone_weights: std::collections::HashMap<Uuid, Vec<u8>>,
+    pub bone_weights: BoneWeights,
 }
 
 fn default_true() -> bool { true }
@@ -198,7 +252,7 @@ impl RasterKeyframe {
             needs_fault_in: false,
             dirty: false,
             proxy: None,
-            bone_weights: std::collections::HashMap::new(),
+            bone_weights: BoneWeights::default(),
         }
     }
 

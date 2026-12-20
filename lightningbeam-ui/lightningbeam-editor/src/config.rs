@@ -63,6 +63,11 @@ pub struct AppConfig {
     #[serde(default = "defaults::waveform_stereo")]
     pub waveform_stereo: bool,
 
+    /// Detail of the mesh that deforms art bound to bones: 1 (fastest) to 5 (finest). Lower levels
+    /// suit slower machines.
+    #[serde(default = "defaults::skin_quality")]
+    pub skin_quality: u8,
+
     /// Theme mode ("light", "dark", or "system")
     #[serde(default = "defaults::theme_mode")]
     pub theme_mode: String,
@@ -148,6 +153,7 @@ impl Default for AppConfig {
             restore_layout_from_file: defaults::restore_layout_from_file(),
             debug: defaults::debug(),
             waveform_stereo: defaults::waveform_stereo(),
+            skin_quality: defaults::skin_quality(),
             theme_mode: defaults::theme_mode(),
             keybindings: KeybindingConfig::default(),
             large_media_default: LargeMediaMode::default(),
@@ -360,6 +366,7 @@ mod defaults {
     pub fn restore_layout_from_file() -> bool { true }
     pub fn debug() -> bool { false }
     pub fn waveform_stereo() -> bool { false }
+    pub fn skin_quality() -> u8 { lightningbeam_core::skinning::DEFAULT_QUALITY }
     pub fn theme_mode() -> String { "system".to_string() }
     pub fn waveform_floor_samples_per_texel() -> u32 { 256 }
 }
