@@ -484,7 +484,9 @@ jobs:
           path: Lightningbeam_Editor-*.zip
           if-no-files-found: error
 
+  # Manual runs on other branches only build and upload the packages
   release:
+    if: github.ref == 'refs/heads/release'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
