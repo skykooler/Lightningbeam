@@ -869,7 +869,7 @@ impl PaneRenderer for VirtualPianoPane {
                 egui::Align2::CENTER_CENTER,
                 "No MIDI track selected. Create a MIDI track to use the virtual piano.",
                 egui::FontId::proportional(16.0),
-                egui::Color32::from_gray(150),
+                crate::theme::color(ui.ctx(), "text-secondary"),
             );
             return;
         }

@@ -282,7 +282,7 @@ impl ExportDialog {
 
                 // Error message (if any)
                 if let Some(error) = &self.error_message {
-                    ui.colored_label(egui::Color32::RED, error);
+                    ui.colored_label(crate::theme::color(ui.ctx(), "error-text"), error);
                     ui.add_space(8.0);
                 }
 

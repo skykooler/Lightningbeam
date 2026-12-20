@@ -364,6 +364,35 @@ enum SplitPreviewMode {
 
 /// Rasterize an embedded SVG and upload it as an egui texture
 pub(crate) fn rasterize_svg(svg_data: &[u8], name: &str, render_size: u32, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    rasterize_svg_with(svg_data, name, render_size, ctx, |color| color)
+}
+
+/// Rasterize one of the pane or tool icons, which are drawn in light grays for dark buttons. On the
+/// light theme their grays are inverted; other colors stay.
+fn rasterize_ui_icon(svg_data: &[u8], name: &str, render_size: u32, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let svg = String::from_utf8_lossy(svg_data).replace("currentColor", "#bebebe");
+    if ctx.style().visuals.dark_mode {
+        rasterize_svg(svg.as_bytes(), name, render_size, ctx)
+    } else {
+        rasterize_svg_with(svg.as_bytes(), name, render_size, ctx, invert_gray)
+    }
+}
+
+fn invert_gray(color: egui::Color32) -> egui::Color32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    if r.max(g).max(b) - r.min(g).min(b) > 24 {
+        return color;
+    }
+    egui::Color32::from_rgba_unmultiplied(255 - r, 255 - g, 255 - b, a)
+}
+
+fn rasterize_svg_with(
+    svg_data: &[u8],
+    name: &str,
+    render_size: u32,
+    ctx: &egui::Context,
+    recolor: impl Fn(egui::Color32) -> egui::Color32,
+) -> Option<egui::TextureHandle> {
     let tree = resvg::usvg::Tree::from_data(svg_data, &resvg::usvg::Options::default()).ok()?;
     let pixmap_size = tree.size().to_int_size();
     let scale_x = render_size as f32 / pixmap_size.width() as f32;
@@ -384,7 +413,10 @@ pub(crate) fn rasterize_svg(svg_data: &[u8], name: &str, render_size: u32, ctx: 
 
     let rgba_data = pixmap.data();
     let size = [pixmap.width() as usize, pixmap.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba_data);
+    let mut color_image = egui::ColorImage::from_rgba_premultiplied(size, rgba_data); // as tiny-skia renders
+    for pixel in &mut color_image.pixels {
+        *pixel = recolor(*pixel);
+    }
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
@@ -429,7 +461,7 @@ mod focus_icons {
 
 /// Icon cache for pane type icons
 struct IconCache {
-    icons: HashMap<PaneType, egui::TextureHandle>,
+    icons: HashMap<(PaneType, bool), egui::TextureHandle>, // by dark mode
 }
 
 impl IconCache {
@@ -440,7 +472,8 @@ impl IconCache {
     }
 
     fn get_or_load(&mut self, pane_type: PaneType, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&pane_type) {
+        let key = (pane_type, ctx.style().visuals.dark_mode);
+        if !self.icons.contains_key(&key) {
             let svg_data = match pane_type {
                 PaneType::Stage | PaneType::Outliner | PaneType::PresetBrowser | PaneType::AssetLibrary => pane_icons::STAGE,
                 PaneType::Timeline => pane_icons::TIMELINE,
@@ -450,17 +483,17 @@ impl IconCache {
                 PaneType::VirtualPiano => pane_icons::PIANO,
                 PaneType::NodeEditor | PaneType::ScriptEditor => pane_icons::NODE_EDITOR,
             };
-            if let Some(texture) = rasterize_svg(svg_data, pane_type.icon_file(), 64, ctx) {
-                self.icons.insert(pane_type, texture);
+            if let Some(texture) = rasterize_ui_icon(svg_data, pane_type.icon_file(), 64, ctx) {
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&pane_type)
+        self.icons.get(&key)
     }
 }
 
 /// Icon cache for tool icons
 struct ToolIconCache {
-    icons: HashMap<Tool, egui::TextureHandle>,
+    icons: HashMap<(Tool, bool), egui::TextureHandle>, // by dark mode
 }
 
 impl ToolIconCache {
@@ -471,7 +504,8 @@ impl ToolIconCache {
     }
 
     fn get_or_load(&mut self, tool: Tool, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&tool) {
+        let key = (tool, ctx.style().visuals.dark_mode);
+        if !self.icons.contains_key(&key) {
             let svg_data = match tool {
                 Tool::Select => tool_icons::SELECT,
                 Tool::Draw => tool_icons::DRAW,
@@ -507,11 +541,11 @@ impl ToolIconCache {
                 | Tool::Warp
                 | Tool::Liquify => tool_icons::TODO,
             };
-            if let Some(texture) = rasterize_svg(svg_data, tool.icon_file(), 180, ctx) {
-                self.icons.insert(tool, texture);
+            if let Some(texture) = rasterize_ui_icon(svg_data, tool.icon_file(), 180, ctx) {
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&tool)
+        self.icons.get(&key)
     }
 }
 
@@ -596,7 +630,7 @@ mod start_screen_layout_tests {
 
 /// Icon cache for focus card icons (start screen)
 struct FocusIconCache {
-    icons: HashMap<FocusIcon, egui::TextureHandle>,
+    icons: HashMap<(FocusIcon, egui::Color32), egui::TextureHandle>,
 }
 
 impl FocusIconCache {
@@ -607,7 +641,8 @@ impl FocusIconCache {
     }
 
     fn get_or_load(&mut self, icon: FocusIcon, icon_color: egui::Color32, display_size: f32, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&icon) {
+        let key = (icon, icon_color);
+        if !self.icons.contains_key(&key) {
             let (svg_bytes, svg_filename) = match icon {
                 FocusIcon::Animation => (focus_icons::ANIMATION, "focus-animation.svg"),
                 FocusIcon::Music => (focus_icons::MUSIC, "focus-music.svg"),
@@ -625,10 +660,10 @@ impl FocusIconCache {
 
             let render_size = (display_size * ctx.pixels_per_point()).ceil() as u32;
             if let Some(texture) = rasterize_svg(svg_with_color.as_bytes(), svg_filename, render_size, ctx) {
-                self.icons.insert(icon, texture);
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&icon)
+        self.icons.get(&key)
     }
 }
 
@@ -1832,7 +1867,7 @@ impl EditorApp {
                 open = Some(last_file.clone());
             }
         } else {
-            ui.label(egui::RichText::new("No recent session").color(egui::Color32::from_gray(120)));
+            ui.label(egui::RichText::new("No recent session").color(crate::theme::color(ui.ctx(), "text-faint")));
         }
 
         ui.add_space(32.0);
@@ -1850,7 +1885,7 @@ impl EditorApp {
                 ui.add_space(8.0);
             }
         } else {
-            ui.label(egui::RichText::new("No other recent projects").color(egui::Color32::from_gray(120)));
+            ui.label(egui::RichText::new("No other recent projects").color(crate::theme::color(ui.ctx(), "text-faint")));
         }
 
         if let Some(file) = open {
@@ -1904,9 +1939,9 @@ impl EditorApp {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
 
         let bg_color = if response.hovered() {
-            egui::Color32::from_rgb(70, 75, 85)
+            crate::theme::color(ui.ctx(), "list-item-bg-hover")
         } else {
-            egui::Color32::from_rgb(55, 60, 70)
+            crate::theme::color(ui.ctx(), "list-item-bg")
         };
 
         let painter = ui.painter_at(rect); // clips long file names to the item
@@ -1917,7 +1952,7 @@ impl EditorApp {
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            egui::Color32::from_gray(220),
+            crate::theme::color(ui.ctx(), "control-text"),
         );
 
         response.clicked()
@@ -1926,12 +1961,12 @@ impl EditorApp {
     /// Render a focus card with icon for project creation
     fn render_focus_card_with_icon(&mut self, ui: &egui::Ui, rect: egui::Rect, hovered: bool, title: &str, icon: FocusIcon) {
         let bg_color = if hovered {
-            egui::Color32::from_rgb(55, 60, 70)
+            crate::theme::color(ui.ctx(), "card-bg-hover")
         } else {
-            egui::Color32::from_rgb(45, 50, 58)
+            crate::theme::color(ui.ctx(), "card-bg")
         };
 
-        let border_color = egui::Color32::from_rgb(80, 85, 95);
+        let border_color = crate::theme::color(ui.ctx(), "card-border");
 
         let painter = ui.painter();
 
@@ -1940,7 +1975,7 @@ impl EditorApp {
         painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.5, border_color), egui::StrokeKind::Inside);
 
         // Icon area - render SVG texture
-        let icon_color = egui::Color32::from_gray(200);
+        let icon_color = crate::theme::color(ui.ctx(), "card-icon");
         let title_area_height = 40.0;
         let icon_display_size = rect.width() - 16.0;
         let icon_center = egui::pos2(rect.center().x, rect.min.y + (rect.height() - title_area_height) * 0.5);
@@ -1967,7 +2002,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             title,
             egui::FontId::proportional(14.0),
-            egui::Color32::WHITE,
+            crate::theme::color(ui.ctx(), "card-title"),
         );
     }
 
@@ -1975,9 +2010,9 @@ impl EditorApp {
     #[allow(dead_code)]
     fn render_focus_card(&self, ui: &mut egui::Ui, rect: egui::Rect, hovered: bool, title: &str, description: &str, _layout_index: usize) {
         let bg_color = if hovered {
-            egui::Color32::from_rgb(60, 70, 90)
+            crate::theme::color(ui.ctx(), "card-bg-hover")
         } else {
-            egui::Color32::from_rgb(45, 50, 60)
+            crate::theme::color(ui.ctx(), "card-bg")
         };
 
         let painter = ui.painter();
@@ -1990,7 +2025,7 @@ impl EditorApp {
             painter.rect_stroke(
                 rect,
                 8.0,
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 140, 200)),
+                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "accent")),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2001,7 +2036,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             title,
             egui::FontId::proportional(18.0),
-            egui::Color32::WHITE,
+            crate::theme::color(ui.ctx(), "card-title"),
         );
 
         // Description
@@ -2010,7 +2045,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             description,
             egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(180),
+            crate::theme::color(ui.ctx(), "text-secondary"),
         );
     }
 
@@ -8782,9 +8817,9 @@ fn render_layout_node(
 
             // Visual feedback
             let divider_color = if response.hovered() || response.dragged() {
-                egui::Color32::from_gray(120)
+                crate::theme::color(ui.ctx(), "divider-hover")
             } else {
-                egui::Color32::from_gray(60)
+                crate::theme::color(ui.ctx(), "divider")
             };
 
             ui.painter().vline(
@@ -8904,9 +8939,9 @@ fn render_layout_node(
 
             // Visual feedback
             let divider_color = if response.hovered() || response.dragged() {
-                egui::Color32::from_gray(120)
+                crate::theme::color(ui.ctx(), "divider-hover")
             } else {
-                egui::Color32::from_gray(60)
+                crate::theme::color(ui.ctx(), "divider")
             };
 
             ui.painter().hline(
@@ -8951,7 +8986,7 @@ fn render_pane(
     let bg_color = if let Some(pane_id) = pane_id {
         ctx.shared.theme.bg_color(&[pane_id, ".pane-content"], ui.ctx(), pane_color(pane_type.unwrap()))
     } else {
-        egui::Color32::from_rgb(40, 40, 40)
+        crate::theme::color(ui.ctx(), "bg-primary")
     };
     ui.painter().rect_filled(content_rect, 0.0, bg_color);
 
@@ -9007,7 +9042,7 @@ fn render_pane(
         ui.painter().rect_stroke(
             icon_button_rect,
             4.0,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(180)),
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "control-hover-border")),
             egui::StrokeKind::Middle,
         );
     }
@@ -9078,7 +9113,7 @@ fn render_pane(
         ui.painter().rect_filled(
             selector_rect,
             corner_r,
-            egui::Color32::from_rgba_premultiplied(50, 50, 50, 200),
+            crate::theme::color(ui.ctx(), "tab-strip-bg"),
         );
 
         for (i, &tab_type) in secondary_tab_types.iter().enumerate() {
@@ -9102,16 +9137,16 @@ fn render_pane(
                 ui.painter().rect_filled(
                     tab_rect,
                     rounding,
-                    egui::Color32::from_rgba_premultiplied(60, 90, 150, 230),
+                    crate::theme::color(ui.ctx(), "tab-active-bg"),
                 );
             }
 
             // Divider lines between tabs
             if i > 0 {
                 let divider_color = if is_active || pane_type == Some(secondary_tab_types[i - 1]) {
-                    egui::Color32::from_rgba_premultiplied(80, 110, 170, 180)
+                    crate::theme::color(ui.ctx(), "tab-active-divider")
                 } else {
-                    egui::Color32::from_gray(70)
+                    crate::theme::color(ui.ctx(), "tab-divider")
                 };
                 ui.painter().vline(
                     tab_x,
@@ -9144,7 +9179,7 @@ fn render_pane(
                         ne: if i == n - 1 { corner_r as u8 } else { 0 },
                         se: if i == n - 1 { corner_r as u8 } else { 0 },
                     },
-                    egui::Color32::from_rgba_premultiplied(70, 70, 70, 180),
+                    crate::theme::color(ui.ctx(), "tab-hover-overlay"),
                 );
             }
 
@@ -9157,7 +9192,7 @@ fn render_pane(
         ui.painter().rect_stroke(
             selector_rect,
             corner_r,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "pane-border")),
             egui::StrokeKind::Middle,
         );
     }
@@ -9175,7 +9210,7 @@ fn render_pane(
         egui::Align2::LEFT_CENTER,
         title_text,
         egui::FontId::proportional(14.0),
-        egui::Color32::from_gray(220),
+        crate::theme::color(ui.ctx(), "control-text"),
     );
 
     // Create header controls area (positioned after title)
@@ -9233,7 +9268,7 @@ fn render_pane(
             egui::Align2::CENTER_CENTER,
             content_text,
             egui::FontId::proportional(16.0),
-            egui::Color32::from_gray(150),
+            crate::theme::color(ui.ctx(), "text-secondary"),
         );
     }
 

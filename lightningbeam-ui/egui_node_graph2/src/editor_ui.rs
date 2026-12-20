@@ -524,8 +524,9 @@ where
         // Handle box selection
         if let Some(box_start) = self.ongoing_box_selection {
             let selection_rect = Rect::from_two_pos(cursor_pos, box_start);
-            let bg_color = Color32::from_rgba_unmultiplied(200, 200, 200, 20);
-            let stroke_color = Color32::from_rgba_unmultiplied(200, 200, 200, 180);
+            let gray = if ui.visuals().dark_mode { 200 } else { 60 };
+            let bg_color = Color32::from_rgba_unmultiplied(gray, gray, gray, 20);
+            let stroke_color = Color32::from_rgba_unmultiplied(gray, gray, gray, 180);
             ui.painter().rect(
                 selection_rect,
                 2.0,
@@ -688,7 +689,7 @@ where
             text_color = color_from_hex("#fefefe").unwrap();
         } else {
             background_color = color_from_hex("#ffffff").unwrap();
-            text_color = color_from_hex("#505050").unwrap();
+            text_color = color_from_hex("#1e1e1e").unwrap();
         }
 
         ui.visuals_mut().widgets.noninteractive.fg_stroke =
@@ -950,7 +951,7 @@ where
             };
 
             let port_color = if close_enough {
-                Color32::WHITE
+                if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK }
             } else {
                 port_type.data_type_color(user_state)
             };
@@ -1167,7 +1168,11 @@ where
                 Shape::Rect(RectShape {
                     rect: node_rect.expand(1.0 * pan_zoom.zoom),
                     corner_radius: rounding,
-                    fill: Color32::WHITE.lighten(0.8),
+                    fill: if ui.visuals().dark_mode {
+                        Color32::WHITE.lighten(0.8)
+                    } else {
+                        ui.visuals().hyperlink_color
+                    },
                     stroke: Stroke::NONE,
                     blur_width: 0.0,
                     round_to_pixels: None,

@@ -3659,6 +3659,7 @@ dependencies = [
  "petgraph 0.6.5",
  "pollster 0.3.0",
  "rayon",
+ "regex",
  "resvg 0.42.0",
  "rfd",
  "rtrb",

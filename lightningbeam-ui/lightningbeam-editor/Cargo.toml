@@ -68,6 +68,9 @@ notify-rust = { workspace = true }
 # Debug overlay - memory tracking
 memory-stats = "1.1"
 
+[dev-dependencies]
+regex = "1"
+
 # Same versions as muda, for the native menu bar
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"

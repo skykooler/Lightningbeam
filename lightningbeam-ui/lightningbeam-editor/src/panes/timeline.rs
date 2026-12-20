@@ -2105,18 +2105,18 @@ impl TimelinePane {
                     let is_measure_boundary = beat_in_measure == 0;
 
                     // Tick height, stroke width, and brightness based on beat importance
-                    let (tick_h, stroke_w, gray) = if is_measure_boundary {
-                        (12.0, 2.0, 140u8)
+                    let (tick_h, stroke_w, tick_color) = if is_measure_boundary {
+                        (12.0, 2.0, "ruler-tick-measure")
                     } else if beat_in_measure % 2 == 0 {
-                        (8.0, 1.0, 80)
+                        (8.0, 1.0, "ruler-tick-beat")
                     } else {
-                        (5.0, 1.0, 50)
+                        (5.0, 1.0, "ruler-tick-minor")
                     };
 
                     painter.line_segment(
                         [rect.min + egui::vec2(x, rect.height() - tick_h),
                          rect.min + egui::vec2(x, rect.height())],
-                        egui::Stroke::new(stroke_w, egui::Color32::from_gray(gray)),
+                        egui::Stroke::new(stroke_w, crate::theme::color(ui.ctx(), tick_color)),
                     );
 
                     // Labels: measure numbers at boundaries, beat numbers when zoomed in
@@ -2459,7 +2459,7 @@ impl TimelinePane {
                     ui.painter().rect_stroke(
                         sw,
                         3.0,
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "indicator")),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -3107,7 +3107,7 @@ impl TimelinePane {
                         ui.painter().rect_filled(
                             lane_rect,
                             0.0,
-                            egui::Color32::from_rgb(25, 25, 30),
+                            crate::theme::color(ui.ctx(), "automation-lane-bg"),
                         );
                         // Indent line
                         let indent_rect = egui::Rect::from_min_size(
@@ -3117,7 +3117,7 @@ impl TimelinePane {
                         ui.painter().rect_filled(
                             indent_rect,
                             0.0,
-                            egui::Color32::from_rgb(15, 15, 20),
+                            crate::theme::color(ui.ctx(), "automation-lane-indent"),
                         );
                         // Curve icon (small ≈ symbol)
                         ui.painter().text(
@@ -3142,7 +3142,7 @@ impl TimelinePane {
                                 egui::pos2(lane_rect.min.x, lane_y + AUTOMATION_LANE_HEIGHT - 1.0),
                                 egui::pos2(lane_rect.max.x, lane_y + AUTOMATION_LANE_HEIGHT - 1.0),
                             ],
-                            egui::Stroke::new(1.0, egui::Color32::from_gray(30)),
+                            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "automation-lane-separator")),
                         );
                         let _ = lane_count; // suppress warning
                     }
@@ -3419,11 +3419,11 @@ impl TimelinePane {
                         let x = self.time_to_x(tm.transform(beat_idx as f64));
                         if x < 0.0 || x > rect.width() { continue; }
                         let is_measure_boundary = (beat_idx as u32) % bpm_count == 0;
-                        let gray = if is_measure_boundary { 45 } else { 25 };
+                        let (weight, gray) = if is_measure_boundary { (".measure", 45) } else { (".beat", 25) };
                         painter.line_segment(
                             [egui::pos2(rect.min.x + x, y),
                              egui::pos2(rect.min.x + x, y + LAYER_HEIGHT)],
-                            egui::Stroke::new(if is_measure_boundary { 1.5 } else { 1.0 }, theme.border_color(&["#timeline", ".grid-line"], ui.ctx(), egui::Color32::from_gray(gray))),
+                            egui::Stroke::new(if is_measure_boundary { 1.5 } else { 1.0 }, theme.border_color(&["#timeline", ".grid-line", weight], ui.ctx(), egui::Color32::from_gray(gray))),
                         );
                     }
                 }
@@ -3433,7 +3433,7 @@ impl TimelinePane {
 
                     // Per-frame column shading when frames are wide enough to see
                     if px_per_frame >= 3.0 {
-                        let shade_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+                        let shade_color = crate::theme::color(ui.ctx(), "frame-shade");
                         let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                         let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
                         for frame in start_frame..=end_frame {
@@ -5942,9 +5942,9 @@ impl PaneRenderer for TimelinePane {
                 // ruler is only shown (and only draggable) while it's armed.
                 let cycle_on = shared.action_executor.document().cycle_enabled;
                 let cycle_color = if cycle_on {
-                    egui::Color32::from_rgb(230, 190, 60)
+                    crate::theme::color(ui.ctx(), "cycle-active")
                 } else {
-                    egui::Color32::from_gray(140)
+                    crate::theme::color(ui.ctx(), "icon-inactive")
                 };
                 let cycle_button = egui::Button::new(
                     egui::RichText::new(crate::mobile::icons::REPEAT)
@@ -5969,7 +5969,7 @@ impl PaneRenderer for TimelinePane {
                     ui.add_space(4.0);
 
                     let metro_tint = if *shared.metronome_enabled {
-                        egui::Color32::from_rgb(100, 180, 255)
+                        crate::theme::color(ui.ctx(), "metronome-active")
                     } else {
                         ui.visuals().text_color()
                     };
@@ -5977,7 +5977,11 @@ impl PaneRenderer for TimelinePane {
                     // Lazy-load the metronome SVG icon
                     if self.metronome_icon.is_none() {
                         const METRONOME_SVG: &[u8] = include_bytes!("../../../../src/assets/metronome.svg");
-                        self.metronome_icon = crate::rasterize_svg(METRONOME_SVG, "metronome_icon", 64, ui.ctx());
+                        self.metronome_icon = {
+                            // White, so that the tint decides the color
+                            let svg = String::from_utf8_lossy(METRONOME_SVG).replace("currentColor", "#ffffff");
+                            crate::rasterize_svg(svg.as_bytes(), "metronome_icon", 64, ui.ctx())
+                        };
                     }
 
                     let metro_response = if let Some(icon) = &self.metronome_icon {
@@ -7071,7 +7075,7 @@ impl PaneRenderer for TimelinePane {
                                     egui::pos2(content_rect.min.x + drop_x, layer_y),
                                     egui::pos2(content_rect.min.x + drop_x, layer_y + LAYER_HEIGHT),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "indicator")),
                             );
                         }
 
@@ -7230,7 +7234,7 @@ impl PaneRenderer for TimelinePane {
                                     egui::pos2(content_rect.min.x + drop_x, layer_y),
                                     egui::pos2(content_rect.min.x + drop_x, layer_y + LAYER_HEIGHT),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "indicator")),
                             );
                         }
 

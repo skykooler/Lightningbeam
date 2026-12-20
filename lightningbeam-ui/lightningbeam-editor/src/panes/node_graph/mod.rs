@@ -2521,7 +2521,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                         clicked_level = Some(i);
                     }
                     if response.hovered() {
-                        painter.rect_stroke(text_rect.expand(2.0), 2.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Outside);
+                        painter.rect_stroke(text_rect.expand(2.0), 2.0, egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "pane-border")), egui::StrokeKind::Outside);
                     }
                 }
 
@@ -2530,8 +2530,8 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 
                 if !is_last {
                     let sep = " > ";
-                    let sep_galley = painter.layout_no_wrap(sep.to_string(), egui::FontId::proportional(13.0), egui::Color32::from_gray(100));
-                    painter.galley(egui::pos2(x, y), sep_galley, egui::Color32::from_gray(100));
+                    let sep_galley = painter.layout_no_wrap(sep.to_string(), egui::FontId::proportional(13.0), crate::theme::color(ui.ctx(), "text-faint"));
+                    painter.galley(egui::pos2(x, y), sep_galley, crate::theme::color(ui.ctx(), "text-faint"));
                     x += 20.0;
                 }
             }

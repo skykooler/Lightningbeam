@@ -666,7 +666,7 @@ impl PianoRollPane {
                     timeline_start + (temp.start_time - trim_start), temp.duration, temp.note, grid_rect);
 
                 grid_painter.rect_filled(note_rect, 1.0, Color32::from_rgba_unmultiplied(180, 255, 180, 180));
-                grid_painter.rect_stroke(note_rect, 1.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200)), StrokeKind::Middle);
+                grid_painter.rect_stroke(note_rect, 1.0, Stroke::new(1.0, crate::theme::color(ui.ctx(), "indicator")), StrokeKind::Middle);
             }
         }
 
@@ -774,7 +774,7 @@ impl PianoRollPane {
                         Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                     );
                 } else {
-                    painter.line_segment([pos2(x, roll_rect.min.y), pos2(x, roll_rect.max.y)], Stroke::new(1.0, Color32::from_gray(55)));
+                    painter.line_segment([pos2(x, roll_rect.min.y), pos2(x, roll_rect.max.y)], Stroke::new(1.0, crate::theme::color(ui.ctx(), "piano-roll-column")));
                 }
             }
 
@@ -982,7 +982,7 @@ impl PianoRollPane {
         painter.rect_filled(rect, 0.0, hdr);
         painter.line_segment(
             [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
 
         let name = shared
@@ -995,17 +995,17 @@ impl PianoRollPane {
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            Color32::from_gray(220),
+            crate::theme::color(ui.ctx(), "control-text"),
         );
 
         // REC (rightmost).
         let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
         let rec_resp = ui.interact(rec, ui.id().with("pr_rec"), egui::Sense::click());
         let recording = *shared.is_recording;
-        let rec_bg = if recording { Color32::from_rgb(0xe0, 0x3a, 0x3a) } else { Color32::from_gray(66) };
+        let rec_bg = if recording { Color32::from_rgb(0xe0, 0x3a, 0x3a) } else { crate::theme::color(ui.ctx(), "control-bg-hover") };
         painter.rect_filled(rec, 6.0, rec_bg);
         painter.circle_filled(pos2(rec.left() + 13.0, rec.center().y), 4.0, Color32::from_rgb(255, 96, 96));
-        painter.text(pos2(rec.left() + 23.0, rec.center().y), egui::Align2::LEFT_CENTER, "REC", egui::FontId::proportional(12.0), Color32::WHITE);
+        painter.text(pos2(rec.left() + 23.0, rec.center().y), egui::Align2::LEFT_CENTER, "REC", egui::FontId::proportional(12.0), if recording { Color32::WHITE } else { crate::theme::color(ui.ctx(), "control-text") });
         if rec_resp.clicked() {
             *shared.pending_record_toggle = true;
         }
@@ -1013,8 +1013,8 @@ impl PianoRollPane {
         // Presets (left of REC).
         let pre = Rect::from_min_max(pos2(rec.left() - 84.0, rect.top() + 4.0), pos2(rec.left() - 8.0, rect.bottom() - 4.0));
         let pre_resp = ui.interact(pre, ui.id().with("pr_presets"), egui::Sense::click());
-        painter.rect_filled(pre, 6.0, if pre_resp.hovered() { Color32::from_gray(56) } else { Color32::from_gray(42) });
-        painter.text(pre.center(), egui::Align2::CENTER_CENTER, "Presets", egui::FontId::proportional(12.0), Color32::from_gray(220));
+        painter.rect_filled(pre, 6.0, if pre_resp.hovered() { crate::theme::color(ui.ctx(), "control-bg-hover") } else { crate::theme::color(ui.ctx(), "control-bg") });
+        painter.text(pre.center(), egui::Align2::CENTER_CENTER, "Presets", egui::FontId::proportional(12.0), crate::theme::color(ui.ctx(), "control-text"));
         if pre_resp.clicked() {
             *shared.open_instrument_browser = true;
         }
@@ -1027,7 +1027,7 @@ impl PianoRollPane {
         painter.rect_filled(bar, 0.0, bg);
         painter.line_segment(
             [pos2(bar.left(), bar.bottom()), pos2(bar.right(), bar.bottom())],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
 
         let seg_w = 74.0;
@@ -1045,20 +1045,20 @@ impl PianoRollPane {
             (keys_rect, "Keys", self.landscape_keys),
             (notes_rect, "Notes", !self.landscape_keys),
         ] {
-            painter.rect_filled(r, 6.0, if on { accent } else { Color32::from_gray(46) });
+            painter.rect_filled(r, 6.0, if on { accent } else { crate::theme::color(ui.ctx(), "control-bg") });
             painter.text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::proportional(13.0),
-                if on { Color32::WHITE } else { Color32::from_gray(200) },
+                if on { Color32::WHITE } else { crate::theme::color(ui.ctx(), "control-text") },
             );
         }
     }
 
     fn render_keyboard(&self, painter: &egui::Painter, rect: Rect) {
         // Background
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(40, 40, 45));
+        painter.rect_filled(rect, 0.0, crate::theme::color(painter.ctx(), "piano-roll-keyboard-bg"));
 
         for note in MIN_NOTE..=MAX_NOTE {
             let y = self.note_to_y(note, rect);
@@ -1110,7 +1110,7 @@ impl PianoRollPane {
         // Right border
         painter.line_segment(
             [pos2(rect.max.x, rect.min.y), pos2(rect.max.x, rect.max.y)],
-            Stroke::new(1.0, Color32::from_gray(60)),
+            Stroke::new(1.0, crate::theme::color(painter.ctx(), "divider")),
         );
     }
 
@@ -1137,7 +1137,7 @@ impl PianoRollPane {
             let alpha = if note % 12 == 0 { 60 } else { 20 };
             painter.line_segment(
                 [pos2(grid_rect.min.x, y), pos2(grid_rect.max.x, y)],
-                Stroke::new(1.0, Color32::from_white_alpha(alpha)),
+                Stroke::new(1.0, grid_ink(painter, alpha)),
             );
         }
 
@@ -1155,7 +1155,7 @@ impl PianoRollPane {
 
             painter.line_segment(
                 [pos2(x, grid_rect.min.y), pos2(x, grid_rect.max.y)],
-                Stroke::new(1.0, Color32::from_white_alpha(alpha)),
+                Stroke::new(1.0, grid_ink(painter, alpha)),
             );
 
             // Labels at measure boundaries
@@ -1165,7 +1165,7 @@ impl PianoRollPane {
                     Align2::LEFT_TOP,
                     format!("{}", (beat / measure) as u32 + 1),
                     FontId::proportional(9.0),
-                    Color32::from_white_alpha(80),
+                    grid_ink(painter, 80),
                 );
             } else if is_beat && !is_measure && x > grid_rect.min.x + 20.0
                 && pixels_per_beat > 40.0 {
@@ -1174,7 +1174,7 @@ impl PianoRollPane {
                     Align2::LEFT_TOP,
                     format!("{}.{}", (beat / measure) as u32 + 1, (beat % measure) as u32 + 1),
                     FontId::proportional(9.0),
-                    Color32::from_white_alpha(50),
+                    grid_ink(painter, 50),
                 );
             }
         }
@@ -1495,7 +1495,7 @@ impl PianoRollPane {
             let is_c = note % 12 == 0;
             let alpha = if is_c { 50 } else { 20 };
             let radius = if is_c { 1.5 } else { 1.0 };
-            let color = Color32::from_white_alpha(alpha);
+            let color = grid_ink(painter, alpha);
 
             for &x in &time_xs {
                 painter.circle_filled(pos2(x, y), radius, color);
@@ -2612,15 +2612,21 @@ impl PianoRollPane {
 
     fn render_empty_state(&self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(30, 30, 35));
+        painter.rect_filled(rect, 0.0, crate::theme::color(painter.ctx(), "piano-roll-empty-bg"));
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "Select a MIDI or audio layer to view",
             FontId::proportional(14.0),
-            Color32::from_gray(100),
+            crate::theme::color(painter.ctx(), "text-faint"),
         );
     }
+}
+
+/// Grid lines and labels: white over a dark background, black over a light one
+fn grid_ink(painter: &egui::Painter, alpha: u8) -> Color32 {
+    let ink = crate::theme::color(painter.ctx(), "piano-roll-ink");
+    Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), alpha)
 }
 
 impl PaneRenderer for PianoRollPane {
