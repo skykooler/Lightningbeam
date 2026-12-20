@@ -121,6 +121,64 @@ impl Action for GroupLayersAction {
     }
 
     fn description(&self) -> String {
-        format!("Group {} layers", self.layer_ids.len())
+        match self.layer_ids.len() {
+            1 => "Group layer".to_string(),
+            n => format!("Group {} layers", n),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster_layer::RasterLayer;
+
+    fn doc_with_layers(n: usize) -> (Document, Vec<Uuid>) {
+        let mut doc = Document::new("t");
+        let ids = (0..n)
+            .map(|i| doc.root.add_child(AnyLayer::Raster(RasterLayer::new(format!("layer {i}")))))
+            .collect();
+        (doc, ids)
+    }
+
+    /// A single layer can be grouped (e.g. to give it an armature) and undone.
+    #[test]
+    fn groups_a_single_layer_and_rolls_back() {
+        let (mut doc, ids) = doc_with_layers(1);
+        let group_id = Uuid::new_v4();
+        let mut action = GroupLayersAction::new(ids.clone(), None, group_id);
+        action.execute(&mut doc).unwrap();
+
+        assert_eq!(doc.root.children.len(), 1, "the layer moved into the group, not alongside it");
+        let AnyLayer::Group(group) = &doc.root.children[0] else { panic!("expected a group") };
+        assert_eq!(group.layer.id, group_id);
+        assert_eq!(group.children.len(), 1);
+        assert_eq!(group.children[0].id(), ids[0]);
+
+        action.rollback(&mut doc).unwrap();
+        assert_eq!(doc.root.children.len(), 1);
+        assert_eq!(doc.root.children[0].id(), ids[0], "the original layer is back at the root");
+    }
+
+    #[test]
+    fn grouping_several_layers_keeps_their_order_and_position() {
+        let (mut doc, ids) = doc_with_layers(3);
+        // Group the first and last of three; the middle layer stays at the root.
+        let mut action = GroupLayersAction::new(vec![ids[0], ids[2]], None, Uuid::new_v4());
+        action.execute(&mut doc).unwrap();
+        assert_eq!(doc.root.children.len(), 2);
+        let group = doc.root.children.iter().find_map(|l| match l { AnyLayer::Group(g) => Some(g), _ => None }).unwrap();
+        assert_eq!(group.children.iter().map(|c| c.id()).collect::<Vec<_>>(), vec![ids[0], ids[2]]);
+
+        action.rollback(&mut doc).unwrap();
+        assert_eq!(doc.root.children.iter().map(|l| l.id()).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn description_reads_naturally_for_one_layer() {
+        let one = GroupLayersAction::new(vec![Uuid::new_v4()], None, Uuid::new_v4());
+        let two = GroupLayersAction::new(vec![Uuid::new_v4(), Uuid::new_v4()], None, Uuid::new_v4());
+        assert_eq!(one.description(), "Group layer");
+        assert_eq!(two.description(), "Group 2 layers");
     }
 }

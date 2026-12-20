@@ -1568,6 +1568,11 @@ impl EditorApp {
 
         // Extract GPU info for debug overlay
         let gpu_info = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info());
+        // Logged once so it shows up in any bug report that includes the terminal output.
+        match &gpu_info {
+            Some(info) => eprintln!("GPU: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info),
+            None => eprintln!("GPU: no wgpu render state (software or unknown renderer)"),
+        }
 
         // Get surface format (defaults to Rgba8Unorm if render_state not available)
         let target_format = cc.wgpu_render_state.as_ref()
@@ -3957,7 +3962,8 @@ impl EditorApp {
             // Modify menu
             MenuAction::Group => {
                 match &self.focus {
-                    lightningbeam_core::selection::FocusSelection::Layers(ids) if ids.len() >= 2 => {
+                    // One or more layers: a single layer can be grouped too (e.g. to rig it).
+                    lightningbeam_core::selection::FocusSelection::Layers(ids) if !ids.is_empty() => {
                         let parent_group_id = find_parent_group_id(self.action_executor.document(), &ids[0]);
                         let group_id = uuid::Uuid::new_v4();
                         let action = lightningbeam_core::actions::GroupLayersAction::new(
