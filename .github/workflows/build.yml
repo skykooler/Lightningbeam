@@ -153,6 +153,9 @@ jobs:
         shell: bash
         run: |
           sudo rm /usr/lib/x86_64-linux-gnu/{libopus,libvpx}.so
+          # Static Opus also needs libm, which opus.pc only lists under Libs.private
+          sudo sed -i 's/^Libs:.*/& -lm/' /usr/lib/x86_64-linux-gnu/pkgconfig/opus.pc
+          pkg-config --libs opus vpx
           sed -i '/^ffmpeg-next = /a ffmpeg-sys-next = { version = "8.0", features = ["build-vaapi", "build-lib-opus", "build-lib-vpx"] }' \
             lightningbeam-ui/lightningbeam-editor/Cargo.toml
           grep -n 'ffmpeg-sys-next' lightningbeam-ui/lightningbeam-editor/Cargo.toml
