@@ -701,12 +701,12 @@ impl InfopanelPane {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(full_w, cell_h), egui::Sense::click());
                 let painter = ui.painter();
                 let bg = if resp.hovered() {
-                    egui::Color32::from_rgb(50, 56, 70)
+                    crate::theme::color(ui.ctx(), "preset-bg-hover")
                 } else {
-                    egui::Color32::from_rgb(45, 65, 95)
+                    crate::theme::color(ui.ctx(), "preset-bg-selected")
                 };
                 painter.rect_filled(rect, 4.0, bg);
-                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 140, 220)), egui::StrokeKind::Middle);
+                painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "preset-border-selected")), egui::StrokeKind::Middle);
                 let preview_rect = egui::Rect::from_min_size(
                     rect.min + egui::vec2(4.0, 4.0),
                     egui::vec2(rect.width() - 8.0, cell_h - 22.0),
@@ -714,11 +714,11 @@ impl InfopanelPane {
                 if let Some(tex) = self.brush_preview_textures.get(show_idx) {
                     painter.image(tex.id(), preview_rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE);
+                        crate::theme::color(ui.ctx(), "preset-preview-tint"));
                 }
                 painter.text(egui::pos2(rect.center().x, rect.max.y - 9.0),
                     egui::Align2::CENTER_CENTER, preset.name,
-                    egui::FontId::proportional(9.5), egui::Color32::from_rgb(140, 190, 255));
+                    egui::FontId::proportional(9.5), crate::theme::color(ui.ctx(), "preset-text-selected"));
                 if resp.clicked() { expanded = true; }
             }
         } else {
@@ -732,15 +732,15 @@ impl InfopanelPane {
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(cell_w, cell_h), egui::Sense::click());
                         let painter = ui.painter();
                         let bg = if is_sel {
-                            egui::Color32::from_rgb(45, 65, 95)
+                            crate::theme::color(ui.ctx(), "preset-bg-selected")
                         } else if resp.hovered() {
-                            egui::Color32::from_rgb(45, 50, 62)
+                            crate::theme::color(ui.ctx(), "preset-bg-hover")
                         } else {
-                            egui::Color32::from_rgb(32, 36, 44)
+                            crate::theme::color(ui.ctx(), "preset-bg")
                         };
                         painter.rect_filled(rect, 4.0, bg);
                         if is_sel {
-                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 140, 220)), egui::StrokeKind::Middle);
+                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "preset-border-selected")), egui::StrokeKind::Middle);
                         }
                         let preview_rect = egui::Rect::from_min_size(
                             rect.min + egui::vec2(4.0, 4.0),
@@ -749,12 +749,12 @@ impl InfopanelPane {
                         if let Some(tex) = self.brush_preview_textures.get(idx) {
                             painter.image(tex.id(), preview_rect,
                                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                egui::Color32::WHITE);
+                                crate::theme::color(ui.ctx(), "preset-preview-tint"));
                         }
                         painter.text(egui::pos2(rect.center().x, rect.max.y - 9.0),
                             egui::Align2::CENTER_CENTER, preset.name,
                             egui::FontId::proportional(9.5),
-                            if is_sel { egui::Color32::from_rgb(140, 190, 255) } else { egui::Color32::from_gray(160) });
+                            if is_sel { crate::theme::color(ui.ctx(), "preset-text-selected") } else { crate::theme::color(ui.ctx(), "preset-text") });
                         if resp.clicked() {
                             expanded = false;
                             shared.raster_settings.brush_mut(kind).apply_preset(idx, &preset.settings);
@@ -1595,7 +1595,7 @@ impl InfopanelPane {
                     if !content.font_family.is_empty()
                         && !lightningbeam_core::fonts::family_available(&content.font_family)
                     {
-                        ui.colored_label(egui::Color32::from_rgb(230, 160, 60), "⚠ missing");
+                        ui.colored_label(crate::theme::color(ui.ctx(), "warning-text"), "⚠ missing");
                     }
                 });
 

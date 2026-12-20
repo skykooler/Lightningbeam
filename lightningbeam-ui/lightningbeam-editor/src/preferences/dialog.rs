@@ -228,7 +228,7 @@ impl PreferencesDialog {
 
         // Error message
         if let Some(error) = &self.error_message {
-            ui.colored_label(egui::Color32::from_rgb(255, 100, 100), error);
+            ui.colored_label(crate::theme::color(ui.ctx(), "error-text"), error);
             ui.add_space(8.0);
         }
 
@@ -323,7 +323,7 @@ impl PreferencesDialog {
         let conflicts = self.detect_conflicts();
         if !conflicts.is_empty() {
             ui.horizontal(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(255, 180, 50),
+                ui.colored_label(crate::theme::color(ui.ctx(), "warning-text"),
                     format!("{} conflict(s) detected", conflicts.len()));
             });
             ui.add_space(4.0);
@@ -398,9 +398,9 @@ impl PreferencesDialog {
             };
 
             let button_color = if is_rebinding {
-                egui::Color32::from_rgb(100, 150, 255)
+                crate::theme::color(ui.ctx(), "info-text")
             } else if has_conflict {
-                egui::Color32::from_rgb(255, 180, 50)
+                crate::theme::color(ui.ctx(), "warning-text")
             } else {
                 ui.visuals().widgets.inactive.text_color()
             };

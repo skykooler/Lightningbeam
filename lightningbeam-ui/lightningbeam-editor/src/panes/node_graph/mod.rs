@@ -5,12 +5,13 @@
 pub mod actions;
 pub mod audio_backend;
 pub mod backend;
+mod clipboard;
 pub mod graph_data;
 mod mobile;
 
 use backend::{BackendNodeId, GraphBackend};
 use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, PendingTone3000, ValueType};
-use super::NodePath;
+use super::{ClipboardOp, NodePath};
 use eframe::egui;
 use egui_node_graph2::*;
 use std::collections::{HashMap, HashSet};
@@ -112,6 +113,12 @@ pub struct NodeGraphPane {
 
     /// Last seen project generation (to detect project reloads)
     last_project_generation: u64,
+    /// Last seen graph topology generation (to detect undo, redo, and edits in other panes)
+    last_topology_generation: u64,
+    /// The views saved in `subgraph_stack` no longer match the backend
+    parents_stale: bool,
+    /// Selection that was last made the document-level focus
+    focused_nodes: Vec<NodeId>,
 
     /// Node currently being dragged (for insert-on-connection-drop)
     dragging_node: Option<NodeId>,
@@ -166,6 +173,9 @@ impl NodeGraphPane {
             pending_node_addition: None,
             parameter_values: HashMap::new(),
             last_project_generation: 0,
+            last_topology_generation: 0,
+            parents_stale: false,
+            focused_nodes: Vec::new(),
             dragging_node: None,
             insert_target: None,
             subgraph_stack: Vec::new(),
@@ -633,29 +643,11 @@ impl NodeGraphPane {
                         continue;
                     }
 
-                    // Node was deleted
-                    if let Some(track_id) = self.track_id {
-                        if let Some(&backend_id) = self.node_id_map.get(&node_id) {
-                            if let Some(va_id) = self.va_context() {
-                                // Inside VA template
-                                if let Some(&backend_track_id) = shared.layer_to_track_map.get(&track_id) {
-                                    if let Some(audio_controller) = &shared.audio_controller {
-                                        let mut controller = audio_controller.lock().unwrap();
-                                        controller.graph_remove_node_from_template(
-                                            backend_track_id, va_id, backend_id.index(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                let action = Box::new(actions::NodeGraphAction::RemoveNode(
-                                    actions::RemoveNodeAction::new(track_id, backend_id)
-                                ));
-                                self.pending_action = Some(action);
-                            }
-
-                            // Remove from ID map
-                            self.node_id_map.remove(&node_id);
-                            self.backend_to_frontend_map.remove(&backend_id);
+                    // The editor already removed the node
+                    if let Some(backend_id) = self.node_id_map.remove(&node_id) {
+                        self.backend_to_frontend_map.remove(&backend_id);
+                        if let Err(e) = self.delete_nodes(vec![backend_id.index()], "Delete node", shared) {
+                            eprintln!("Failed to delete node: {e}");
                         }
                     }
                 }
@@ -663,13 +655,14 @@ impl NodeGraphPane {
                     self.user_state.active_node = Some(node);
                     self.dragging_node = Some(node);
 
-                    // Update group placeholder position (frontend-only, no backend sync)
+                    // Update group placeholder position
                     if let Some(&group_id) = self.group_placeholder_map.get(&node) {
                         if let Some(pos) = self.state.node_positions.get(node) {
                             if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
                                 group.position = (pos.x, pos.y);
                             }
                         }
+                        self.sync_groups_to_backend(shared);
                         continue;
                     }
 
@@ -763,7 +756,11 @@ impl NodeGraphPane {
                     eprintln!("Failed to execute node graph action: {}", e);
                 } else {
                     // Notify other panes (e.g. timeline automation cache) that graph topology changed
+                    let up_to_date = self.last_topology_generation == *shared.graph_topology_generation;
                     *shared.graph_topology_generation += 1;
+                    if up_to_date {
+                        self.last_topology_generation = *shared.graph_topology_generation;
+                    }
 
                     // If this was a node addition, query backend to get the new node's ID
                     if let Some((frontend_id, node_type, position)) = self.pending_node_addition.take() {
@@ -1494,6 +1491,9 @@ impl NodeGraphPane {
         while self.subgraph_stack.len() > target_depth {
             self.exit_subgraph();
         }
+        if self.parents_stale {
+            self.refresh_view();
+        }
     }
 
     /// Load graph state from a JSON string (used for both track graphs and subgraphs)
@@ -1522,49 +1522,7 @@ impl NodeGraphPane {
         self.pending_script_resolutions.clear();
         self.user_state.pending_automation_name_queries.clear();
         for node in &graph_state.nodes {
-            let node_template = match NodeTemplate::from_backend_name(&node.node_type) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Unknown node type: {}", node.node_type);
-                    continue;
-                }
-            };
-
-            let frontend_id = self.add_node_to_editor(node_template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names);
-
-            // For Script nodes: rebuild ports now (before connections), defer script_id resolution
-            if node.node_type == "Script" {
-                if let Some(ref source) = node.script_source {
-                    if let Some(fid) = frontend_id {
-                        // Rebuild ports/params immediately so connections map correctly
-                        if let Ok(compiled) = beamdsp::compile(source) {
-                            self.rebuild_script_node_ports(fid, &compiled);
-                        }
-                        // Defer script_id resolution to render loop (needs document access)
-                        self.pending_script_resolutions.push((fid, source.clone()));
-                    }
-                }
-            }
-
-            // For AutomationInput nodes: queue a name query to populate the edit buffer
-            if node.node_type == "AutomationInput" {
-                if let Some(fid) = frontend_id {
-                    self.user_state.pending_automation_name_queries.push((fid, node.id));
-                }
-            }
-
-            // For AmpSim nodes: only the model's path survives in the backend, so restore the
-            // label (and the TONE3000 reference behind the mark and tooltip) from it. Without this
-            // a reopened node editor shows "Select Model..." for every amp.
-            if node.node_type == "AmpSim" {
-                if let (Some(fid), Some(path)) = (frontend_id, node.nam_model_path.as_deref()) {
-                    let (name, reference) = crate::t3k::model_display(path);
-                    if let Some(n) = self.state.graph.nodes.get_mut(fid) {
-                        n.user_data.nam_model_name = Some(name);
-                        n.user_data.nam_model_ref = reference;
-                    }
-                }
-            }
+            self.restore_node(node);
         }
 
         // Create connections in frontend
@@ -1573,52 +1531,57 @@ impl NodeGraphPane {
         }
 
         // Restore groups from preset
-        self.groups.clear();
         self.group_placeholder_map.clear();
-        self.next_group_id = 1;
-        if !graph_state.groups.is_empty() {
-            for sg in &graph_state.groups {
-                let group = GroupDef {
-                    id: sg.id,
-                    name: sg.name.clone(),
-                    member_nodes: sg.member_nodes.clone(),
-                    position: sg.position,
-                    boundary_inputs: sg.boundary_inputs.iter().map(|bc| BoundaryConnection {
-                        external_node: bc.external_node,
-                        external_port: bc.external_port,
-                        internal_node: bc.internal_node,
-                        internal_port: bc.internal_port,
-                        port_name: bc.port_name.clone(),
-                        data_type: match bc.data_type.as_str() {
-                            "Midi" => DataType::Midi,
-                            "CV" => DataType::CV,
-                            _ => DataType::Audio,
-                        },
-                    }).collect(),
-                    boundary_outputs: sg.boundary_outputs.iter().map(|bc| BoundaryConnection {
-                        external_node: bc.external_node,
-                        external_port: bc.external_port,
-                        internal_node: bc.internal_node,
-                        internal_port: bc.internal_port,
-                        port_name: bc.port_name.clone(),
-                        data_type: match bc.data_type.as_str() {
-                            "Midi" => DataType::Midi,
-                            "CV" => DataType::CV,
-                            _ => DataType::Audio,
-                        },
-                    }).collect(),
-                    parent_group_id: sg.parent_group_id,
-                };
-                if sg.id >= self.next_group_id {
-                    self.next_group_id = sg.id + 1;
-                }
-                self.groups.push(group);
-            }
+        self.set_groups(&graph_state.groups);
+        if !self.groups.is_empty() {
             // Rebuild the view to show group placeholders instead of member nodes
             self.rebuild_view();
         }
 
         Ok(())
+    }
+
+    /// Replace the group definitions with the backend's.
+    fn set_groups(&mut self, groups: &[daw_backend::audio::node_graph::SerializedGroup]) {
+        self.groups.clear();
+        self.next_group_id = 1;
+        for sg in groups {
+            let group = GroupDef {
+                id: sg.id,
+                name: sg.name.clone(),
+                member_nodes: sg.member_nodes.clone(),
+                position: sg.position,
+                boundary_inputs: sg.boundary_inputs.iter().map(|bc| BoundaryConnection {
+                    external_node: bc.external_node,
+                    external_port: bc.external_port,
+                    internal_node: bc.internal_node,
+                    internal_port: bc.internal_port,
+                    port_name: bc.port_name.clone(),
+                    data_type: match bc.data_type.as_str() {
+                        "Midi" => DataType::Midi,
+                        "CV" => DataType::CV,
+                        _ => DataType::Audio,
+                    },
+                }).collect(),
+                boundary_outputs: sg.boundary_outputs.iter().map(|bc| BoundaryConnection {
+                    external_node: bc.external_node,
+                    external_port: bc.external_port,
+                    internal_node: bc.internal_node,
+                    internal_port: bc.internal_port,
+                    port_name: bc.port_name.clone(),
+                    data_type: match bc.data_type.as_str() {
+                        "Midi" => DataType::Midi,
+                        "CV" => DataType::CV,
+                        _ => DataType::Audio,
+                    },
+                }).collect(),
+                parent_group_id: sg.parent_group_id,
+            };
+            if sg.id >= self.next_group_id {
+                self.next_group_id = sg.id + 1;
+            }
+            self.groups.push(group);
+        }
     }
 
     /// Serialize a GroupDef to backend format
@@ -1979,6 +1942,8 @@ impl NodeGraphPane {
         self.backend_to_frontend_map.clear();
         self.group_placeholder_map.clear();
         self.parameter_values.clear();
+        self.pending_script_resolutions.clear();
+        self.user_state.pending_automation_name_queries.clear();
 
         // Add visible nodes: in scope, not hidden by sub-groups
         for node in &graph_state.nodes {
@@ -1993,15 +1958,7 @@ impl NodeGraphPane {
                 continue;
             }
 
-            let node_template = match NodeTemplate::from_backend_name(&node.node_type) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Unknown node type: {}", node.node_type);
-                    continue;
-                }
-            };
-
-            self.add_node_to_editor(node_template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names);
+            self.restore_node(node);
         }
 
         // Add sub-group placeholder nodes
@@ -2258,6 +2215,63 @@ impl NodeGraphPane {
         }
     }
 
+    /// Add a node from the backend's state to the editor, with everything it can tell about it.
+    fn restore_node(&mut self, node: &daw_backend::SerializedNode) {
+        use daw_backend::audio::node_graph::preset::SampleData;
+
+        let Some(template) = NodeTemplate::from_backend_name(&node.node_type) else {
+            eprintln!("Unknown node type: {}", node.node_type);
+            return;
+        };
+        let Some(fid) = self.add_node_to_editor(template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names) else {
+            return;
+        };
+
+        if let Some(source) = node.script_source.as_ref().filter(|_| node.node_type == "Script") {
+            // Rebuild ports/params immediately so connections map correctly
+            if let Ok(compiled) = beamdsp::compile(source) {
+                self.rebuild_script_node_ports(fid, &compiled);
+            }
+            // Defer script_id resolution to render loop (needs document access)
+            self.pending_script_resolutions.push((fid, source.clone()));
+        }
+
+        if node.node_type == "AutomationInput" {
+            match &node.automation_display_name {
+                Some(name) => { self.user_state.automation_name_edits.insert(fid, name.clone()); }
+                None => self.user_state.pending_automation_name_queries.push((fid, node.id)),
+            }
+        }
+
+        let stem = |path: &str| std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned());
+        let data = &mut self.state.graph.nodes[fid].user_data;
+        // Only the model's path survives in the backend, so restore the label (and the TONE3000
+        // reference behind the mark and tooltip) from it; otherwise a reopened editor would show
+        // "Select Model..." for every amp.
+        if let Some(path) = node.nam_model_path.as_deref() {
+            let (name, reference) = crate::t3k::model_display(path);
+            data.nam_model_name = Some(name);
+            data.nam_model_ref = reference;
+        }
+        match &node.sample_data {
+            Some(SampleData::SimpleSampler { file_path, embedded_data, root_note }) => {
+                data.sample_display_name = file_path.as_deref().and_then(stem)
+                    .or_else(|| embedded_data.as_ref().map(|_| "Sample".to_string()));
+                if let Some(root_note) = root_note {
+                    data.root_note = *root_note;
+                }
+            }
+            Some(SampleData::MultiSampler { layers }) => {
+                data.sample_display_name = match layers.as_slice() {
+                    [] => None,
+                    [layer] => layer.file_path.as_deref().and_then(stem).or_else(|| Some("1 layer".to_string())),
+                    _ => Some(format!("{} layers", layers.len())),
+                };
+            }
+            None => {}
+        }
+    }
+
     /// Helper: add a node to the editor state and return its frontend ID.
     /// `num_ports` overrides the static port count for dynamic-port nodes (Mixer, SubtrackInputs).
     /// `port_names` provides per-port display names for SubtrackInputs nodes.
@@ -2447,6 +2461,14 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             }
         }
 
+        // Undo, redo, or another pane changed a graph
+        if self.last_topology_generation != *shared.graph_topology_generation {
+            self.last_topology_generation = *shared.graph_topology_generation;
+            if self.track_id.is_some() {
+                self.refresh_view();
+            }
+        }
+
         // Check if we have a valid track
         if self.track_id.is_none() || self.backend.is_none() {
             // Show message that no valid track is selected
@@ -2469,6 +2491,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             self.render_mobile(ui, rect, shared);
             return;
         }
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, false);
 
         // Poll oscilloscope data at ~20 FPS
         let has_oscilloscopes;
@@ -2584,7 +2607,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                         clicked_level = Some(i);
                     }
                     if response.hovered() {
-                        painter.rect_stroke(text_rect.expand(2.0), 2.0, egui::Stroke::new(1.0, egui::Color32::from_gray(80)), egui::StrokeKind::Outside);
+                        painter.rect_stroke(text_rect.expand(2.0), 2.0, egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "pane-border")), egui::StrokeKind::Outside);
                     }
                 }
 
@@ -2593,8 +2616,8 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 
                 if !is_last {
                     let sep = " > ";
-                    let sep_galley = painter.layout_no_wrap(sep.to_string(), egui::FontId::proportional(13.0), egui::Color32::from_gray(100));
-                    painter.galley(egui::pos2(x, y), sep_galley, egui::Color32::from_gray(100));
+                    let sep_galley = painter.layout_no_wrap(sep.to_string(), egui::FontId::proportional(13.0), crate::theme::color(ui.ctx(), "text-faint"));
+                    painter.galley(egui::pos2(x, y), sep_galley, crate::theme::color(ui.ctx(), "text-faint"));
                     x += 20.0;
                 }
             }
@@ -2614,35 +2637,16 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 
         // Allocate the rect and render the graph editor within it
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph_rect), |ui| {
-            // Check for scroll input to override library's default zoom behavior
-            // Only handle scroll when mouse is over the node graph area
-            let pointer_over_graph = ui.rect_contains_pointer(rect);
-            let modifiers = ui.input(|i| i.modifiers);
-            let has_ctrl = modifiers.ctrl || modifiers.command;
-
-            // When ctrl is held, check for raw scroll events in the events list
-            let scroll_delta = if !pointer_over_graph {
-                egui::Vec2::ZERO
-            } else if has_ctrl {
-                // Sum up scroll events from the raw event list
-                ui.input(|i| {
-                    let mut total_scroll = egui::Vec2::ZERO;
-                    for event in &i.events {
-                        if let egui::Event::MouseWheel { delta, .. } = event {
-                            total_scroll += *delta;
-                        }
-                    }
-                    total_scroll
-                })
-            } else {
-                ui.input(|i| i.smooth_scroll_delta)
-            };
-            let has_scroll = scroll_delta != egui::Vec2::ZERO;
-
-
-            // Save current zoom to detect if library changed it
-            let zoom_before = self.state.pan_zoom.zoom;
-            let pan_before = self.state.pan_zoom.pan;
+            // Scroll pans, Ctrl/Cmd+scroll or pinch zooms. Done before drawing, so that the grid,
+            // nodes and scroll bars all agree.
+            if ui.rect_contains_pointer(graph_rect) {
+                self.state.pan_zoom.pan += crate::panes::scroll_pan_delta(ui);
+                let zoom_factor = crate::panes::scroll_zoom_factor(ui);
+                if zoom_factor != 1.0 {
+                    ui.set_clip_rect(graph_rect.intersect(ui.clip_rect())); // zooms about its centre
+                    self.state.zoom(ui, zoom_factor);
+                }
+            }
 
             // Populate sampler clip list and node backend ID map for bottom_ui()
             {
@@ -2744,13 +2748,17 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             self.handle_graph_response(graph_response, shared, graph_rect);
 
             // Sync document-level focus with node graph selection
-            if !self.state.selected_nodes.is_empty() {
-                let node_indices: Vec<u32> = self.state.selected_nodes.iter()
-                    .filter_map(|nid| self.node_id_map.get(nid))
-                    .map(|bid| bid.index())
-                    .collect();
-                if !node_indices.is_empty() {
-                    *shared.focus = lightningbeam_core::selection::FocusSelection::Nodes(node_indices);
+            // when it changes or is clicked. Otherwise leave the focus to what was selected since
+            // in another pane, as it decides what the Edit menu acts on.
+            use lightningbeam_core::selection::FocusSelection;
+            let pressed_here = ui.rect_contains_pointer(graph_rect) && ui.input(|i| i.pointer.any_pressed());
+            if pressed_here || self.state.selected_nodes != self.focused_nodes {
+                self.focused_nodes = self.state.selected_nodes.clone();
+                let ids = self.selected_backend_ids();
+                if !ids.is_empty() {
+                    *shared.focus = FocusSelection::Nodes(ids);
+                } else if matches!(shared.focus, FocusSelection::Nodes(_)) {
+                    *shared.focus = FocusSelection::None;
                 }
             }
 
@@ -2880,7 +2888,8 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                             controller.automation_set_name(backend_track_id, backend_node_id, name);
                         }
                         // Invalidate timeline automation cache so renamed lanes appear immediately
-                        *shared.graph_topology_generation += 1;
+                        drop(controller);
+                        self.graph_changed(shared);
                     }
                 }
             }
@@ -3085,6 +3094,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 let group_id = self.group_placeholder_map.get(&ctx_node_id).copied();
                 let mut close_menu = false;
                 let mut action_delete = false;
+                let mut clipboard_op = None;
                 let mut action_ungroup = false;
                 let mut action_rename = false;
                 let mut action_edit_script = false;
@@ -3116,6 +3126,12 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                                     close_menu = true;
                                 }
                                 ui.separator();
+                            }
+                            for (label, op) in [("Cut", ClipboardOp::Cut), ("Copy", ClipboardOp::Copy)] {
+                                if ui.button(label).clicked() {
+                                    clipboard_op = Some(op);
+                                    close_menu = true;
+                                }
                             }
                             if ui.button("Delete").clicked() {
                                 action_delete = true;
@@ -3156,31 +3172,15 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                             self.sync_groups_to_backend(shared);
                         }
                     } else {
-                        // Delete the node via the graph - queue the deletion
-                        if let Some(track_id) = self.track_id {
-                            if let Some(&backend_id) = self.node_id_map.get(&ctx_node_id) {
-                                if let Some(va_id) = self.va_context() {
-                                    if let Some(&backend_track_id) = shared.layer_to_track_map.get(&track_id) {
-                                        if let Some(audio_controller) = &shared.audio_controller {
-                                            let mut controller = audio_controller.lock().unwrap();
-                                            controller.graph_remove_node_from_template(
-                                                backend_track_id, va_id, backend_id.index(),
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    let action = Box::new(actions::NodeGraphAction::RemoveNode(
-                                        actions::RemoveNodeAction::new(track_id, backend_id)
-                                    ));
-                                    self.pending_action = Some(action);
-                                }
-                                // Remove from editor state
-                                self.state.graph.nodes.remove(ctx_node_id);
-                                self.node_id_map.remove(&ctx_node_id);
-                                self.backend_to_frontend_map.remove(&backend_id);
-                            }
-                        }
+                        clipboard_op = Some(ClipboardOp::Delete);
                     }
+                }
+                if let Some(op) = clipboard_op {
+                    // Act on the whole selection if the clicked node is part of it
+                    if !self.state.selected_nodes.contains(&ctx_node_id) {
+                        self.state.selected_nodes = vec![ctx_node_id];
+                    }
+                    self.run_clipboard_op(op, egui::Pos2::ZERO, shared);
                 }
                 if action_edit_script {
                     if let Some(script_id) = self.state.graph.nodes.get(ctx_node_id)
@@ -3264,6 +3264,18 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             }
 
+            // Handle clipboard commands, unless they were meant for a text field
+            if let Some(op) = shared.pending_node_clipboard.take() {
+                if !ui.ctx().wants_keyboard_input() {
+                    // Paste at the pointer, or in the middle of the pane if it's elsewhere
+                    let at = ui.input(|i| i.pointer.hover_pos())
+                        .filter(|&p| graph_rect.contains(p) && ui.rect_contains_pointer(graph_rect))
+                        .unwrap_or(graph_rect.center());
+                    let at = (at - graph_rect.min - self.state.pan_zoom.pan) / self.state.pan_zoom.zoom;
+                    self.run_clipboard_op(op, at.to_pos2(), shared);
+                }
+            }
+
             // Handle pane-local keyboard shortcuts (only when pointer is over this pane)
             if ui.rect_contains_pointer(rect) {
                 // F2 to rename selected group
@@ -3308,33 +3320,6 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             }
 
-            // Override library's default scroll behavior:
-            // - Library uses scroll for zoom
-            // - We want: scroll = pan, ctrl+scroll = zoom
-            if has_scroll {
-                if has_ctrl {
-                    // Ctrl+scroll: zoom (explicitly handle it instead of relying on library)
-                    // First undo any zoom the library applied
-                    if self.state.pan_zoom.zoom != zoom_before {
-                        let undo_zoom = zoom_before / self.state.pan_zoom.zoom;
-                        self.state.zoom(ui, undo_zoom);
-                    }
-                    // Now apply zoom based on scroll
-                    let zoom_delta = (scroll_delta.y * 0.002).exp();
-                    self.state.zoom(ui, zoom_delta);
-                } else {
-                    // Scroll without ctrl: library zoomed, but we want pan instead
-                    // Undo the zoom and apply pan
-                    if self.state.pan_zoom.zoom != zoom_before {
-                        // Library changed zoom - revert it
-                        let undo_zoom = zoom_before / self.state.pan_zoom.zoom;
-                        self.state.zoom(ui, undo_zoom);
-                    }
-                    // Apply pan
-                    self.state.pan_zoom.pan = pan_before + scroll_delta;
-                }
-            }
-
             // Draw menu button in top-left corner
             let button_pos = rect.min + egui::vec2(8.0, 8.0);
             ui.scope_builder(
@@ -3348,6 +3333,32 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             );
         });
 
+        // Scroll bars span all the nodes, in graph coordinates that don't change while panning
+        let pan = self.state.pan_zoom.pan;
+        let nodes = self
+            .last_node_rects
+            .values()
+            .copied()
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(egui::Rect::from_min_size(graph_rect.min + pan, egui::Vec2::ZERO))
+            .translate(-graph_rect.min.to_vec2() - pan);
+        let axis = |range: egui::Rangef, pan: f32, visible: f32| {
+            crate::widgets::ScrollAxis::with_margin((range.min as f64, range.max as f64), -pan as f64, visible as f64)
+        };
+        let (new_x, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((_path, "node_graph")),
+            graph_rect,
+            axis(nodes.x_range(), pan.x, graph_rect.width()),
+            axis(nodes.y_range(), pan.y, graph_rect.height()),
+        );
+        if let Some(x) = new_x {
+            self.state.pan_zoom.pan.x = -x as f32;
+        }
+        if let Some(y) = new_y {
+            self.state.pan_zoom.pan.y = -y as f32;
+        }
+
         // TODO: Handle node responses and sync with backend
     }
 
@@ -3359,5 +3370,107 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 impl Default for NodeGraphPane {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod pan_tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, Modifiers, PointerButton, Pos2, Vec2};
+
+    const ON_NODE: Pos2 = pos2(130.0, 112.0);
+    const ON_BACKGROUND: Pos2 = pos2(600.0, 450.0);
+
+    /// Drag by (60, 40) and return how far the view panned and the node moved.
+    fn drag(from: Pos2, button: PointerButton, modifiers: Modifiers) -> (Vec2, Vec2) {
+        let ctx = egui::Context::default();
+        let mut state: GraphEditorState<NodeData, DataType, ValueType, NodeTemplate, GraphState> =
+            GraphEditorState::new(1.0);
+        let mut user = GraphState::default();
+        let template = NodeTemplate::Oscillator;
+        let node = state.graph.add_node(
+            template.node_graph_label(&mut user),
+            template.user_data(&mut user),
+            |graph, id| template.build_node(graph, &mut user, id),
+        );
+        state.node_positions.insert(node, pos2(100.0, 100.0));
+        state.node_order.push(node);
+
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    state.draw_graph_editor(ui, AllNodeTemplates, &mut user, Vec::default());
+                });
+            });
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![press(from, true)]);
+        for step in 1..=4 {
+            frame(vec![Event::PointerMoved(from + vec2(15.0, 10.0) * step as f32)]);
+        }
+        frame(vec![press(from + vec2(60.0, 40.0), false)]);
+        frame(vec![]);
+        (state.pan_zoom.pan, state.node_positions[node] - pos2(100.0, 100.0))
+    }
+
+    #[test]
+    fn alt_or_middle_drag_pans_from_anywhere() {
+        for (button, modifiers) in [
+            (PointerButton::Primary, Modifiers::ALT),
+            (PointerButton::Middle, Modifiers::NONE),
+        ] {
+            for from in [ON_NODE, ON_BACKGROUND] {
+                let (pan, moved) = drag(from, button, modifiers);
+                assert_eq!(pan, vec2(60.0, 40.0), "{button:?} {modifiers:?} from {from:?}");
+                assert_eq!(moved, Vec2::ZERO, "{button:?} {modifiers:?} from {from:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_drag_moves_nodes_and_never_pans() {
+        assert_eq!(drag(ON_NODE, PointerButton::Primary, Modifiers::NONE), (Vec2::ZERO, vec2(60.0, 40.0)));
+        assert_eq!(drag(ON_BACKGROUND, PointerButton::Primary, Modifiers::NONE), (Vec2::ZERO, Vec2::ZERO));
+    }
+    /// Scroll one wheel notch; returns the total pan and zoom applied over the following frames.
+    fn wheel(modifiers: Modifiers) -> (Vec2, f32) {
+        let ctx = egui::Context::default();
+        let (mut pan, mut zoom) = (Vec2::ZERO, 1.0);
+        for n in 0..60 {
+            let notch = Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), modifiers };
+            let input = egui::RawInput {
+                time: Some(n as f64 / 60.0),
+                modifiers,
+                events: if n == 1 { vec![notch] } else { vec![] },
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pan += crate::panes::scroll_pan_delta(ui);
+                    zoom *= crate::panes::scroll_zoom_factor(ui);
+                });
+            });
+        }
+        (pan, zoom)
+    }
+
+    #[test]
+    fn wheel_pans_or_zooms_but_never_both() {
+        let (pan, zoom) = wheel(Modifiers::NONE);
+        assert!(pan.x == 0.0 && pan.y > 30.0 && zoom == 1.0, "{pan:?} {zoom}");
+        let (pan, zoom) = wheel(Modifiers::SHIFT);
+        assert!(pan.x > 30.0 && pan.y == 0.0 && zoom == 1.0, "{pan:?} {zoom}");
+        for ctrl in [Modifiers::CTRL, Modifiers::COMMAND, Modifiers::CTRL | Modifiers::COMMAND] {
+            let (pan, zoom) = wheel(ctrl);
+            assert!(pan == Vec2::ZERO && (1.1..1.4).contains(&zoom), "{ctrl:?} {pan:?} {zoom}");
+        }
     }
 }

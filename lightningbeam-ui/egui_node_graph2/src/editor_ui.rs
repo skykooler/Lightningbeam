@@ -138,21 +138,13 @@ where
         prepend_responses: Vec<NodeResponse<UserResponse, NodeData>>,
     ) -> GraphResponse<UserResponse, NodeData> {
         ui.set_clip_rect(ui.max_rect());
-        let clip_rect = ui.clip_rect();
         // Zoom may have never taken place, so ensure we use parent style
         if !self.pan_zoom.started {
             self.zoom(ui, 1.0);
             self.pan_zoom.started = true;
         }
 
-        // Zoom only within area where graph is shown
-        if ui.rect_contains_pointer(clip_rect) {
-            let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_delta != 0.0 {
-                let zoom_delta = (scroll_delta * 0.002).exp();
-                self.zoom(ui, zoom_delta);
-            }
-        }
+        // Scrolling and zooming are left to the caller, via `pan_zoom.pan` and `zoom()`
 
         // Render graph zoomed
         let zoomed_style = self.pan_zoom.zoomed_style.clone();
@@ -268,8 +260,33 @@ where
             }
             .show(&self.pan_zoom, ui, user_state);
 
-            // Actions executed later
-            delayed_responses.extend(responses);
+            // Middle-dragging a node pans the graph instead of moving the node
+            for response in responses {
+                match response {
+                    NodeResponse::MoveNode { drag_delta, .. }
+                        if ui.input(|i| i.pointer.middle_down()) =>
+                    {
+                        self.pan_zoom.pan += drag_delta;
+                    }
+                    // Actions executed later
+                    response => delayed_responses.push(response),
+                }
+            }
+        }
+
+        // Alt+drag pans from anywhere, for mice and touchpads with no middle button or sideways
+        // scrolling. While Alt is held this covers the nodes so they don't take the drag.
+        let pan_id = ui.id().with("alt_pan");
+        if ui.ctx().is_being_dragged(pan_id)
+            || (ui.input(|i| i.modifiers.alt) && self.connection_in_progress.is_none())
+        {
+            let pan = ui.interact(editor_rect, pan_id, Sense::drag());
+            if pan.dragged() {
+                self.pan_zoom.pan += pan.drag_delta();
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if pan.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
         }
 
         /* Draw the node finder, if open */
@@ -507,8 +524,9 @@ where
         // Handle box selection
         if let Some(box_start) = self.ongoing_box_selection {
             let selection_rect = Rect::from_two_pos(cursor_pos, box_start);
-            let bg_color = Color32::from_rgba_unmultiplied(200, 200, 200, 20);
-            let stroke_color = Color32::from_rgba_unmultiplied(200, 200, 200, 180);
+            let gray = if ui.visuals().dark_mode { 200 } else { 60 };
+            let bg_color = Color32::from_rgba_unmultiplied(gray, gray, gray, 20);
+            let stroke_color = Color32::from_rgba_unmultiplied(gray, gray, gray, 180);
             ui.painter().rect(
                 selection_rect,
                 2.0,
@@ -558,10 +576,12 @@ where
             self.pan_zoom.pan += ui.ctx().input(|i| i.pointer.delta());
         }
 
-        // Deselect and deactivate finder if the editor background is clicked,
-        // *or* if the the mouse clicks off the ui
-        if click_on_background || (mouse.any_click() && !cursor_in_editor) {
+        // Deselect and deactivate finder if the editor background is clicked. A click off the ui
+        // keeps the selection, as it may be on a menu item that acts on it.
+        if click_on_background {
             self.selected_nodes = Vec::new();
+        }
+        if click_on_background || (mouse.any_click() && !cursor_in_editor) {
             self.node_finder = None;
         }
 
@@ -669,7 +689,7 @@ where
             text_color = color_from_hex("#fefefe").unwrap();
         } else {
             background_color = color_from_hex("#ffffff").unwrap();
-            text_color = color_from_hex("#505050").unwrap();
+            text_color = color_from_hex("#1e1e1e").unwrap();
         }
 
         ui.visuals_mut().widgets.noninteractive.fg_stroke =
@@ -931,7 +951,7 @@ where
             };
 
             let port_color = if close_enough {
-                Color32::WHITE
+                if ui.visuals().dark_mode { Color32::WHITE } else { Color32::BLACK }
             } else {
                 port_type.data_type_color(user_state)
             };
@@ -1148,7 +1168,11 @@ where
                 Shape::Rect(RectShape {
                     rect: node_rect.expand(1.0 * pan_zoom.zoom),
                     corner_radius: rounding,
-                    fill: Color32::WHITE.lighten(0.8),
+                    fill: if ui.visuals().dark_mode {
+                        Color32::WHITE.lighten(0.8)
+                    } else {
+                        ui.visuals().hyperlink_color
+                    },
                     stroke: Stroke::NONE,
                     blur_width: 0.0,
                     round_to_pixels: None,

@@ -21,6 +21,8 @@ mod tools;
 mod widgets;
 
 mod menu;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 use menu::{MenuAction, MenuSystem};
 
 mod theme;
@@ -173,15 +175,6 @@ fn main() -> eframe::Result {
     println!("✅ Loaded {} layouts", layouts.len());
     for layout in &layouts {
         println!("   - {}: {}", layout.name, layout.description);
-    }
-
-    // Initialize native menus for macOS (app-wide, doesn't need window)
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(menu_system) = MenuSystem::new() {
-            menu_system.init_for_macos();
-            println!("✅ Native macOS menus initialized");
-        }
     }
 
     // Load window icon
@@ -374,6 +367,35 @@ enum SplitPreviewMode {
 
 /// Rasterize an embedded SVG and upload it as an egui texture
 pub(crate) fn rasterize_svg(svg_data: &[u8], name: &str, render_size: u32, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    rasterize_svg_with(svg_data, name, render_size, ctx, |color| color)
+}
+
+/// Rasterize one of the pane or tool icons, which are drawn in light grays for dark buttons. On the
+/// light theme their grays are inverted; other colors stay.
+fn rasterize_ui_icon(svg_data: &[u8], name: &str, render_size: u32, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let svg = String::from_utf8_lossy(svg_data).replace("currentColor", "#bebebe");
+    if ctx.style().visuals.dark_mode {
+        rasterize_svg(svg.as_bytes(), name, render_size, ctx)
+    } else {
+        rasterize_svg_with(svg.as_bytes(), name, render_size, ctx, invert_gray)
+    }
+}
+
+fn invert_gray(color: egui::Color32) -> egui::Color32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    if r.max(g).max(b) - r.min(g).min(b) > 24 {
+        return color;
+    }
+    egui::Color32::from_rgba_unmultiplied(255 - r, 255 - g, 255 - b, a)
+}
+
+fn rasterize_svg_with(
+    svg_data: &[u8],
+    name: &str,
+    render_size: u32,
+    ctx: &egui::Context,
+    recolor: impl Fn(egui::Color32) -> egui::Color32,
+) -> Option<egui::TextureHandle> {
     let tree = resvg::usvg::Tree::from_data(svg_data, &resvg::usvg::Options::default()).ok()?;
     let pixmap_size = tree.size().to_int_size();
     let scale_x = render_size as f32 / pixmap_size.width() as f32;
@@ -394,7 +416,10 @@ pub(crate) fn rasterize_svg(svg_data: &[u8], name: &str, render_size: u32, ctx: 
 
     let rgba_data = pixmap.data();
     let size = [pixmap.width() as usize, pixmap.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba_data);
+    let mut color_image = egui::ColorImage::from_rgba_premultiplied(size, rgba_data); // as tiny-skia renders
+    for pixel in &mut color_image.pixels {
+        *pixel = recolor(*pixel);
+    }
     Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
 }
 
@@ -439,7 +464,7 @@ mod focus_icons {
 
 /// Icon cache for pane type icons
 struct IconCache {
-    icons: HashMap<PaneType, egui::TextureHandle>,
+    icons: HashMap<(PaneType, bool), egui::TextureHandle>, // by dark mode
 }
 
 impl IconCache {
@@ -450,7 +475,8 @@ impl IconCache {
     }
 
     fn get_or_load(&mut self, pane_type: PaneType, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&pane_type) {
+        let key = (pane_type, ctx.style().visuals.dark_mode);
+        if !self.icons.contains_key(&key) {
             let svg_data = match pane_type {
                 PaneType::Stage | PaneType::Outliner | PaneType::PresetBrowser | PaneType::AssetLibrary => pane_icons::STAGE,
                 PaneType::Timeline => pane_icons::TIMELINE,
@@ -460,17 +486,17 @@ impl IconCache {
                 PaneType::VirtualPiano => pane_icons::PIANO,
                 PaneType::NodeEditor | PaneType::ScriptEditor => pane_icons::NODE_EDITOR,
             };
-            if let Some(texture) = rasterize_svg(svg_data, pane_type.icon_file(), 64, ctx) {
-                self.icons.insert(pane_type, texture);
+            if let Some(texture) = rasterize_ui_icon(svg_data, pane_type.icon_file(), 64, ctx) {
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&pane_type)
+        self.icons.get(&key)
     }
 }
 
 /// Icon cache for tool icons
 struct ToolIconCache {
-    icons: HashMap<Tool, egui::TextureHandle>,
+    icons: HashMap<(Tool, bool), egui::TextureHandle>, // by dark mode
 }
 
 impl ToolIconCache {
@@ -481,7 +507,8 @@ impl ToolIconCache {
     }
 
     fn get_or_load(&mut self, tool: Tool, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&tool) {
+        let key = (tool, ctx.style().visuals.dark_mode);
+        if !self.icons.contains_key(&key) {
             let svg_data = match tool {
                 Tool::Select => tool_icons::SELECT,
                 Tool::Draw => tool_icons::DRAW,
@@ -518,17 +545,96 @@ impl ToolIconCache {
                 | Tool::Liquify
                 | Tool::Bone => tool_icons::TODO,
             };
-            if let Some(texture) = rasterize_svg(svg_data, tool.icon_file(), 180, ctx) {
-                self.icons.insert(tool, texture);
+            if let Some(texture) = rasterize_ui_icon(svg_data, tool.icon_file(), 180, ctx) {
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&tool)
+        self.icons.get(&key)
+    }
+}
+
+/// Start screen sizing for a given window width: recent projects beside the project cards when both
+/// fit (shrinking, then wrapping the cards as needed), otherwise stacked.
+#[derive(Debug, PartialEq)]
+struct StartScreenLayout {
+    stacked: bool,
+    recent_width: f32,
+    card_size: f32,
+    cards_per_row: usize,
+    content_width: f32,
+}
+
+impl StartScreenLayout {
+    const CARD_COUNT: usize = 4;
+    const CARD_GAP: f32 = 24.0;
+    const COLUMN_GAP: f32 = 60.0;
+    const MAX_CARD: f32 = 180.0;
+    const MIN_CARD: f32 = 130.0;
+    const RECENT_WIDTH: f32 = 350.0;
+    const MARGIN: f32 = 32.0;
+
+    fn for_width(available: f32) -> Self {
+        let usable = (available - 2.0 * Self::MARGIN).max(1.0);
+        // Largest card that lets `n` sit side by side in `width`
+        let card_for = |width: f32, n: usize| {
+            ((width - Self::CARD_GAP * (n - 1) as f32) / n as f32).min(Self::MAX_CARD)
+        };
+        let beside = usable - Self::RECENT_WIDTH - Self::COLUMN_GAP;
+
+        let (stacked, width, cards_per_row) = if card_for(beside, 4) >= Self::MIN_CARD {
+            (false, beside, 4)
+        } else if card_for(beside, 2) >= Self::MIN_CARD {
+            (false, beside, 2)
+        } else if card_for(usable, 4) >= Self::MIN_CARD {
+            (true, usable, 4)
+        } else {
+            (true, usable, 2)
+        };
+
+        let mut layout = Self {
+            stacked,
+            recent_width: Self::RECENT_WIDTH.min(usable),
+            card_size: card_for(width, cards_per_row).max(1.0),
+            cards_per_row,
+            content_width: 0.0,
+        };
+        layout.content_width = if stacked {
+            layout.cards_width().max(layout.recent_width)
+        } else {
+            layout.recent_width + Self::COLUMN_GAP + layout.cards_width()
+        };
+        layout
+    }
+
+    fn cards_width(&self) -> f32 {
+        let n = self.cards_per_row as f32;
+        n * self.card_size + (n - 1.0) * Self::CARD_GAP
+    }
+}
+
+#[cfg(test)]
+mod start_screen_layout_tests {
+    use super::StartScreenLayout;
+
+    #[test]
+    fn start_screen_fits_every_window_width() {
+        for width in 360..=3840 {
+            let layout = StartScreenLayout::for_width(width as f32);
+            assert!(layout.content_width <= width as f32, "cut off at {width}: {layout:?}");
+        }
+    }
+
+    #[test]
+    fn start_screen_shows_full_size_cards_on_a_macbook_air() {
+        let layout = StartScreenLayout::for_width(1470.0);
+        assert!(!layout.stacked);
+        assert_eq!((layout.cards_per_row, layout.card_size), (4, StartScreenLayout::MAX_CARD));
     }
 }
 
 /// Icon cache for focus card icons (start screen)
 struct FocusIconCache {
-    icons: HashMap<FocusIcon, egui::TextureHandle>,
+    icons: HashMap<(FocusIcon, egui::Color32), egui::TextureHandle>,
 }
 
 impl FocusIconCache {
@@ -539,7 +645,8 @@ impl FocusIconCache {
     }
 
     fn get_or_load(&mut self, icon: FocusIcon, icon_color: egui::Color32, display_size: f32, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if !self.icons.contains_key(&icon) {
+        let key = (icon, icon_color);
+        if !self.icons.contains_key(&key) {
             let (svg_bytes, svg_filename) = match icon {
                 FocusIcon::Animation => (focus_icons::ANIMATION, "focus-animation.svg"),
                 FocusIcon::Music => (focus_icons::MUSIC, "focus-music.svg"),
@@ -557,10 +664,10 @@ impl FocusIconCache {
 
             let render_size = (display_size * ctx.pixels_per_point()).ceil() as u32;
             if let Some(texture) = rasterize_svg(svg_with_color.as_bytes(), svg_filename, render_size, ctx) {
-                self.icons.insert(icon, texture);
+                self.icons.insert(key, texture);
             }
         }
-        self.icons.get(&icon)
+        self.icons.get(&key)
     }
 }
 
@@ -1209,7 +1316,7 @@ struct EditorApp {
     brush_preview_pixels: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, Vec<u8>)>>>,
     // Audio engine integration
     #[allow(dead_code)] // Must be kept alive to maintain audio output
-    audio_stream: Option<cpal::Stream>,
+    audio_stream: Option<daw_backend::OutputStream>,
     audio_controller: Option<std::sync::Arc<std::sync::Mutex<daw_backend::EngineController>>>,
     /// Holds `input_tx` and device info needed to open the microphone stream on
     /// demand (when the user selects an audio input track).
@@ -1229,6 +1336,9 @@ struct EditorApp {
     pending_node_group: bool,
     /// Set by MenuAction::Ungroup when focus is Nodes — consumed by node graph pane next frame
     pending_node_ungroup: bool,
+    /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane next frame
+    pending_node_clipboard: Option<panes::ClipboardOp>,
+    pending_note_clipboard: Option<panes::ClipboardOp>,
     #[allow(dead_code)] // Stored for future export/recording configuration
     audio_sample_rate: u32,
     #[allow(dead_code)]
@@ -1431,6 +1541,8 @@ struct EditorApp {
     app_mode: AppMode,
     /// Pending auto-reopen file path (set on startup if reopen_last_session is enabled)
     pending_auto_reopen: Option<std::path::PathBuf>,
+    /// Quit or Close Window was chosen; acted on in the next update
+    close_requested: bool,
 }
 
 /// Import filter types for the file dialog
@@ -1503,6 +1615,9 @@ impl EditorApp {
         if let Some(ref mut menu_sys) = menu_system {
             let recent_files = config.get_recent_files();
             menu_sys.update_recent_files(&recent_files);
+            menu_sys.apply_keybindings(&KeymapManager::new(&config.keybindings));
+            #[cfg(target_os = "macos")]
+            menu_sys.install_macos_menu_bar(&cc.egui_ctx);
         }
 
         // Create default document with a simple test scene
@@ -1607,6 +1722,7 @@ impl EditorApp {
             stroke_color: egui::Color32::from_rgb(0, 0, 0), // Default black stroke
             pane_instances: HashMap::new(), // Initialize empty, panes created on-demand
             menu_system,
+            close_requested: false,
             pending_view_action: None,
             theme,
             action_executor,
@@ -1631,6 +1747,8 @@ impl EditorApp {
             commit_raster_floating_if_any: false,
             pending_node_group: false,
             pending_node_ungroup: false,
+            pending_node_clipboard: None,
+            pending_note_clipboard: None,
             audio_sample_rate,
             audio_channels,
             video_manager: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1736,140 +1854,52 @@ impl EditorApp {
     /// Render the start screen with recent projects and new project options
     fn render_start_screen(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let available = ui.available_rect_before_wrap();
+            let available = ui.available_size();
+            let layout = StartScreenLayout::for_width(available.x);
 
-            // Calculate content dimensions
-            let card_size: f32 = 180.0;
-            let card_spacing: f32 = 24.0;
-            let left_width: f32 = 350.0;
-            let right_width = (card_size * 3.0) + (card_spacing * 2.0);
-            let content_width = (left_width + right_width + 80.0).min(available.width() - 100.0);
-            let content_height: f32 = 450.0; // Approximate height of content
+            // Scrolls only when the window is too short for the content
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // Center vertically using the height measured last frame
+                let height_id = egui::Id::new("start_screen_content_height");
+                let last_height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(450.0);
+                ui.add_space(((available.y - last_height) / 2.0).max(0.0));
+                let top = ui.cursor().top();
 
-            // Center content both horizontally and vertically
-            let content_rect = egui::Rect::from_center_size(
-                available.center(),
-                egui::vec2(content_width, content_height),
-            );
-
-            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                 ui.vertical_centered(|ui| {
-                    // Title
                     ui.heading(egui::RichText::new("Welcome to Lightningbeam!")
                         .size(42.0)
                         .strong());
-
-                    ui.add_space(50.0);
-
-                    // Main content area - two columns side by side
-                    let recent_files = self.config.get_recent_files();
-
-                    // Use columns for proper two-column layout
-                    ui.columns(2, |columns| {
-                        // Left column: Recent projects (stacked vertically)
-                        columns[0].vertical(|ui| {
-                            // Reopen last session section
-                            ui.label(egui::RichText::new("Reopen last session")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(16.0);
-
-                            if let Some(last_file) = recent_files.first() {
-                                let file_name = last_file.file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "Unknown".to_string());
-                                if self.render_file_item(ui, &file_name, left_width) {
-                                    self.load_from_file(last_file.clone());
-                                    self.app_mode = AppMode::Editor;
-                                }
-                            } else {
-                                ui.label(egui::RichText::new("No recent session")
-                                    .color(egui::Color32::from_gray(120)));
-                            }
-
-                            ui.add_space(32.0);
-
-                            // Recent projects section
-                            ui.label(egui::RichText::new("Recent projects")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(16.0);
-
-                            if recent_files.len() > 1 {
-                                for file in recent_files.iter().skip(1).take(5) {
-                                    let file_name = file.file_name()
-                                        .map(|s| s.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| "Unknown".to_string());
-                                    if self.render_file_item(ui, &file_name, left_width) {
-                                        self.load_from_file(file.clone());
-                                        self.app_mode = AppMode::Editor;
-                                    }
-                                    ui.add_space(8.0);
-                                }
-                            } else {
-                                ui.label(egui::RichText::new("No other recent projects")
-                                    .color(egui::Color32::from_gray(120)));
-                            }
-                        });
-
-                        // Right column: Create new project
-                        columns[1].vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Create a new project")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(24.0);
-
-                            // Focus cards in a horizontal row
-                            ui.horizontal(|ui| {
-                                // Animation
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Animation", FocusIcon::Animation);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(0);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Music
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Music", FocusIcon::Music);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(2);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Video editing
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Video editing", FocusIcon::Video);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(1);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Painting
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Painting", FocusIcon::Painting);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(5);
-                                }
-                            });
-                        });
-                    });
                 });
+                ui.add_space(50.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0; // gaps below are explicit
+                    ui.add_space(((ui.available_width() - layout.content_width) / 2.0).max(0.0));
+                    if layout.stacked {
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.content_width);
+                            self.render_start_screen_cards(ui, &layout);
+                            ui.add_space(32.0);
+                            self.render_start_screen_recent(ui, layout.recent_width);
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.recent_width);
+                            self.render_start_screen_recent(ui, layout.recent_width);
+                        });
+                        ui.add_space(StartScreenLayout::COLUMN_GAP);
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.cards_width());
+                            self.render_start_screen_cards(ui, &layout);
+                        });
+                    }
+                });
+
+                let height = ui.min_rect().bottom() - top;
+                if (height - last_height).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(height_id, height));
+                    ui.ctx().request_repaint();
+                }
             });
         });
     }
@@ -1885,18 +1915,99 @@ impl EditorApp {
         }
     }
 
+    /// Start screen: last session and recent projects (stacked vertically)
+    fn render_start_screen_recent(&mut self, ui: &mut egui::Ui, width: f32) {
+        let recent_files = self.config.get_recent_files();
+        let mut open = None;
+
+        ui.label(egui::RichText::new("Reopen last session").size(18.0).strong());
+        ui.add_space(16.0);
+        if let Some(last_file) = recent_files.first() {
+            let file_name = last_file.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
+            if self.render_file_item(ui, &file_name, width) {
+                open = Some(last_file.clone());
+            }
+        } else {
+            ui.label(egui::RichText::new("No recent session").color(crate::theme::color(ui.ctx(), "text-faint")));
+        }
+
+        ui.add_space(32.0);
+
+        ui.label(egui::RichText::new("Recent projects").size(18.0).strong());
+        ui.add_space(16.0);
+        if recent_files.len() > 1 {
+            for file in recent_files.iter().skip(1).take(5) {
+                let file_name = file.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                if self.render_file_item(ui, &file_name, width) {
+                    open = Some(file.clone());
+                }
+                ui.add_space(8.0);
+            }
+        } else {
+            ui.label(egui::RichText::new("No other recent projects").color(crate::theme::color(ui.ctx(), "text-faint")));
+        }
+
+        if let Some(file) = open {
+            self.load_from_file(file);
+            self.app_mode = AppMode::Editor;
+        }
+    }
+
+    /// Start screen: one card per project type, wrapped to the layout's cards per row
+    fn render_start_screen_cards(&mut self, ui: &mut egui::Ui, layout: &StartScreenLayout) {
+        // (title, icon, layout index)
+        const CARDS: [(&str, FocusIcon, usize); StartScreenLayout::CARD_COUNT] = [
+            ("Animation", FocusIcon::Animation, 0),
+            ("Music", FocusIcon::Music, 2),
+            ("Video editing", FocusIcon::Video, 1),
+            ("Painting", FocusIcon::Painting, 5),
+        ];
+
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("Create a new project").size(18.0).strong());
+        });
+        ui.add_space(24.0);
+
+        let mut chosen = None;
+        for (row, cards) in CARDS.chunks(layout.cards_per_row).enumerate() {
+            if row > 0 {
+                ui.add_space(StartScreenLayout::CARD_GAP);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = StartScreenLayout::CARD_GAP;
+                for &(title, icon, layout_index) in cards {
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(layout.card_size, layout.card_size + 40.0),
+                        egui::Sense::click(),
+                    );
+                    self.render_focus_card_with_icon(ui, rect, response.hovered(), title, icon);
+                    if response.clicked() {
+                        chosen = Some(layout_index);
+                    }
+                }
+            });
+        }
+        if let Some(layout_index) = chosen {
+            self.create_new_project_with_focus(layout_index);
+        }
+    }
+
     /// Render a clickable file item (for recent projects list)
     fn render_file_item(&self, ui: &mut egui::Ui, name: &str, width: f32) -> bool {
         let height = 36.0;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
 
         let bg_color = if response.hovered() {
-            egui::Color32::from_rgb(70, 75, 85)
+            crate::theme::color(ui.ctx(), "list-item-bg-hover")
         } else {
-            egui::Color32::from_rgb(55, 60, 70)
+            crate::theme::color(ui.ctx(), "list-item-bg")
         };
 
-        let painter = ui.painter();
+        let painter = ui.painter_at(rect); // clips long file names to the item
         painter.rect_filled(rect, 4.0, bg_color);
 
         painter.text(
@@ -1904,7 +2015,7 @@ impl EditorApp {
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            egui::Color32::from_gray(220),
+            crate::theme::color(ui.ctx(), "control-text"),
         );
 
         response.clicked()
@@ -1913,12 +2024,12 @@ impl EditorApp {
     /// Render a focus card with icon for project creation
     fn render_focus_card_with_icon(&mut self, ui: &egui::Ui, rect: egui::Rect, hovered: bool, title: &str, icon: FocusIcon) {
         let bg_color = if hovered {
-            egui::Color32::from_rgb(55, 60, 70)
+            crate::theme::color(ui.ctx(), "card-bg-hover")
         } else {
-            egui::Color32::from_rgb(45, 50, 58)
+            crate::theme::color(ui.ctx(), "card-bg")
         };
 
-        let border_color = egui::Color32::from_rgb(80, 85, 95);
+        let border_color = crate::theme::color(ui.ctx(), "card-border");
 
         let painter = ui.painter();
 
@@ -1927,14 +2038,14 @@ impl EditorApp {
         painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.5, border_color), egui::StrokeKind::Inside);
 
         // Icon area - render SVG texture
-        let icon_color = egui::Color32::from_gray(200);
+        let icon_color = crate::theme::color(ui.ctx(), "card-icon");
         let title_area_height = 40.0;
         let icon_display_size = rect.width() - 16.0;
         let icon_center = egui::pos2(rect.center().x, rect.min.y + (rect.height() - title_area_height) * 0.5);
 
         // Get or load the SVG icon texture
         let ctx = ui.ctx().clone();
-        if let Some(texture) = self.focus_icon_cache.get_or_load(icon, icon_color, icon_display_size, &ctx) {
+        if let Some(texture) = self.focus_icon_cache.get_or_load(icon, icon_color, StartScreenLayout::MAX_CARD, &ctx) {
             let texture_size = texture.size_vec2();
             let scale = icon_display_size / texture_size.x.max(texture_size.y);
             let scaled_size = texture_size * scale;
@@ -1954,7 +2065,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             title,
             egui::FontId::proportional(14.0),
-            egui::Color32::WHITE,
+            crate::theme::color(ui.ctx(), "card-title"),
         );
     }
 
@@ -1962,9 +2073,9 @@ impl EditorApp {
     #[allow(dead_code)]
     fn render_focus_card(&self, ui: &mut egui::Ui, rect: egui::Rect, hovered: bool, title: &str, description: &str, _layout_index: usize) {
         let bg_color = if hovered {
-            egui::Color32::from_rgb(60, 70, 90)
+            crate::theme::color(ui.ctx(), "card-bg-hover")
         } else {
-            egui::Color32::from_rgb(45, 50, 60)
+            crate::theme::color(ui.ctx(), "card-bg")
         };
 
         let painter = ui.painter();
@@ -1977,7 +2088,7 @@ impl EditorApp {
             painter.rect_stroke(
                 rect,
                 8.0,
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 140, 200)),
+                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "accent")),
                 egui::StrokeKind::Inside,
             );
         }
@@ -1988,7 +2099,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             title,
             egui::FontId::proportional(18.0),
-            egui::Color32::WHITE,
+            crate::theme::color(ui.ctx(), "card-title"),
         );
 
         // Description
@@ -1997,7 +2108,7 @@ impl EditorApp {
             egui::Align2::CENTER_CENTER,
             description,
             egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(180),
+            crate::theme::color(ui.ctx(), "text-secondary"),
         );
     }
 
@@ -2903,6 +3014,14 @@ impl EditorApp {
         }
     }
 
+    fn nodes_focused(&self) -> bool {
+        matches!(self.focus, lightningbeam_core::selection::FocusSelection::Nodes(_))
+    }
+
+    fn notes_focused(&self) -> bool {
+        matches!(self.focus, lightningbeam_core::selection::FocusSelection::Notes { .. })
+    }
+
     /// Copy the current selection to the clipboard
     fn clipboard_copy_selection(&mut self) {
         use lightningbeam_core::clipboard::{ClipboardContent, ClipboardLayerType};
@@ -3297,11 +3416,10 @@ impl EditorApp {
                 // TODO: insert copied layers as siblings at the current selection point.
             }
             ClipboardContent::AudioNodes { .. } => {
-                // TODO: add nodes to the target layer's audio graph with new IDs and
-                // sync to the DAW backend.
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Paste);
             }
             ClipboardContent::MidiNotes { .. } => {
-                // MIDI notes are pasted directly in the piano roll pane, not here
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Paste);
             }
             ClipboardContent::RasterPixels { pixels, width, height } => {
                 let Some(layer_id) = self.active_layer_id else { return };
@@ -3821,8 +3939,8 @@ impl EditorApp {
                 );
             }
             MenuAction::Quit => {
-                println!("Menu: Quit");
-                std::process::exit(0);
+                // Goes through the unsaved-changes prompt, like closing the window
+                self.close_requested = true;
             }
 
             // Edit menu
@@ -3837,6 +3955,7 @@ impl EditorApp {
                 // Page in the target raster frame first so its dirty-rect diff has a
                 // resident base to apply onto.
                 let hint = self.action_executor.peek_undo_raster_hint();
+                let changes_node_graph = self.action_executor.peek_undo_changes_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let undo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -3865,6 +3984,7 @@ impl EditorApp {
                 };
                 // Rebuild MIDI cache after undo (backend_context dropped, borrows released)
                 if undo_succeeded {
+                    self.graph_topology_generation += changes_node_graph as u64;
                     let multi = self.action_executor.last_redo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -3888,6 +4008,7 @@ impl EditorApp {
             }
             MenuAction::Redo => {
                 let hint = self.action_executor.peek_redo_raster_hint();
+                let changes_node_graph = self.action_executor.peek_redo_changes_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let redo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -3916,6 +4037,7 @@ impl EditorApp {
                 };
                 // Rebuild MIDI cache after redo (backend_context dropped, borrows released)
                 if redo_succeeded {
+                    self.graph_topology_generation += changes_node_graph as u64;
                     let multi = self.action_executor.last_undo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -3934,6 +4056,24 @@ impl EditorApp {
                     }
                     self.selection.clear_geometry_selection();
                 }
+            }
+            MenuAction::Cut if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Cut);
+            }
+            MenuAction::Copy if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Copy);
+            }
+            MenuAction::Delete if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Delete);
+            }
+            MenuAction::Cut if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Cut);
+            }
+            MenuAction::Copy if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Copy);
+            }
+            MenuAction::Delete if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Delete);
             }
             MenuAction::Cut => {
                 self.clipboard_copy_selection();
@@ -4414,12 +4554,10 @@ impl EditorApp {
 
             // Lightningbeam menu (macOS)
             MenuAction::Settings => {
-                println!("Menu: Settings");
-                // TODO: Implement settings
+                self.preferences_dialog.open(&self.config, &self.theme);
             }
             MenuAction::CloseWindow => {
-                println!("Menu: Close Window");
-                // TODO: Implement close window
+                self.close_requested = true;
             }
         }
     }
@@ -4585,6 +4723,44 @@ impl EditorApp {
         self.media_modified = false;
     }
 
+    /// Keep the window's title and the title bar's light or dark look up to date
+    fn update_title_bar(&self, ctx: &egui::Context) {
+        let title = match self.app_mode {
+            AppMode::StartScreen => "Lightningbeam Editor".to_string(),
+            AppMode::Editor => {
+                let document = self.document_title();
+                // The Mac menu bar already has the app's name
+                if cfg!(target_os = "macos") { document } else { format!("{document} - Lightningbeam Editor") }
+            }
+        };
+        let theme = match self.theme.mode() {
+            ThemeMode::Light => egui::SystemTheme::Light,
+            ThemeMode::Dark => egui::SystemTheme::Dark,
+            ThemeMode::System => egui::SystemTheme::SystemDefault,
+        };
+
+        let id = egui::Id::new("title_bar");
+        let current = ctx.data(|d| d.get_temp::<(String, egui::SystemTheme)>(id));
+        let (current_title, current_theme) = current.unzip();
+        if current_title.as_ref() != Some(&title) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+        }
+        if current_theme != Some(theme) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (title, theme)));
+    }
+
+    /// The name of the document's file, or of the document itself until it has been saved
+    fn document_title(&self) -> String {
+        self.current_file_path
+            .as_ref()
+            .filter(|path| !AutosaveState::is_recovery_path(path))
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.action_executor.document().name.clone())
+    }
+
     /// Whether the document has unsaved changes vs. the user's file (edits since the last manual
     /// save, or an import/recording that `epoch` doesn't track). Recovered work counts as unsaved
     /// until the user gives it a real home — its only copy is the transient recovery container.
@@ -4738,6 +4914,9 @@ impl EditorApp {
     /// discards; Cancel stays put.
     fn render_unsaved_prompt(&mut self, ctx: &egui::Context) {
         // Intercept a window-close request with unsaved work → veto it and queue the Quit prompt.
+        if std::mem::take(&mut self.close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_close {
             if self.document_modified() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -6255,6 +6434,7 @@ impl eframe::App for EditorApp {
         // Apply the theme's palette to egui's global visuals so the standard widgets (dialogs, pane
         // chrome, text) share the same colors as the mobile UI and respond to light/dark/user themes.
         self.theme.apply_to_egui(ctx);
+        self.update_title_bar(ctx);
         // On mobile, enlarge egui spacing/sizing so widgets in panes/dialogs are touch-friendly.
         if self.mobile_active() {
             mobile::apply_touch_style(ctx);
@@ -6445,10 +6625,17 @@ impl eframe::App for EditorApp {
         }
 
         // Check for native menu events (macOS)
-        if let Some(menu_system) = &self.menu_system {
-            if let Some(action) = menu_system.check_events() {
-                self.handle_menu_action(action);
+        #[cfg(target_os = "macos")]
+        while let Some(action) = self.menu_system.as_ref().and_then(|m| m.next_click()) {
+            let typing = ctx.wants_keyboard_input();
+            match action {
+                // In a text field, these mean the text
+                MenuAction::Cut if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut),
+                MenuAction::Copy if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy),
+                MenuAction::Paste if typing => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                action => self.handle_menu_action(action),
             }
+            ctx.request_repaint();
         }
 
         // Handle pending auto-reopen (first frame only)
@@ -7865,47 +8052,55 @@ impl eframe::App for EditorApp {
             }
         }
 
-        // Top menu bar (egui-rendered on desktop). On mobile the shell's ⌕ palette + ⋯ overflow
-        // expose every command, so the desktop menu bar is suppressed.
-        if !self.mobile_active() {
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            if let Some(menu_system) = &self.menu_system {
-                let recent_files = self.config.get_recent_files();
-                let layout_names: Vec<String> = self.layouts.iter().map(|l| l.name.clone()).collect();
+        // Menu bar: the system's on macOS, egui-rendered on other desktops. On mobile the shell's
+        // ⌕ palette + ⋯ overflow expose every command, so the desktop menu bar is suppressed.
+        if cfg!(target_os = "macos") || !self.mobile_active() {
+            let layout_names: Vec<String> = self.layouts.iter().map(|l| l.name.clone()).collect();
 
-                // Determine timeline measures mode for conditional menu items
-                let timeline_is_measures = self.pane_instances.values().any(|p| {
-                    if let panes::PaneInstance::Timeline(t) = p { t.is_measures_mode() } else { false }
-                });
+            // Determine timeline measures mode for conditional menu items
+            let timeline_is_measures = self.pane_instances.values().any(|p| {
+                if let panes::PaneInstance::Timeline(t) = p { t.is_measures_mode() } else { false }
+            });
+            let master_track_shown = self.pane_instances.values().any(|p| {
+                if let panes::PaneInstance::Timeline(t) = p { t.show_master_track } else { false }
+            });
 
-                // Checked actions show "✔ Label"; hidden actions are not rendered at all
-                let master_track_shown = self.pane_instances.values().any(|p| {
-                    if let panes::PaneInstance::Timeline(t) = p { t.show_master_track } else { false }
-                });
-                let checked: &[crate::menu::MenuAction] = match (self.count_in_enabled && self.metronome_enabled, master_track_shown) {
-                    (true, true) => &[crate::menu::MenuAction::ToggleCountIn, crate::menu::MenuAction::ShowMasterTrack],
-                    (true, false) => &[crate::menu::MenuAction::ToggleCountIn],
-                    (false, true) => &[crate::menu::MenuAction::ShowMasterTrack],
-                    (false, false) => &[],
-                };
-                let mut hidden: Vec<crate::menu::MenuAction> = Vec::new();
-                if !(timeline_is_measures && self.metronome_enabled) {
-                    hidden.push(crate::menu::MenuAction::ToggleCountIn);
-                }
-                // Only offered while the project actually contains TONE3000 models.
-                if !t3k::project_has_tone3000_models() {
-                    hidden.push(crate::menu::MenuAction::SaveCopyWithoutTone3000);
-                }
-
-                if let Some(action) = menu_system.render_egui_menu_bar(
-                    ui, &recent_files, Some(&self.keymap),
-                    &layout_names, self.current_layout_index,
-                    checked, &hidden,
-                ) {
-                    self.handle_menu_action(action);
-                }
+            // Checked actions show a check mark; unavailable ones are hidden (greyed out on macOS)
+            let mut checked = Vec::new();
+            if self.count_in_enabled && self.metronome_enabled {
+                checked.push(MenuAction::ToggleCountIn);
             }
-        });
+            if master_track_shown {
+                checked.push(MenuAction::ShowMasterTrack);
+            }
+            let mut unavailable: Vec<MenuAction> = Vec::new();
+            if !(timeline_is_measures && self.metronome_enabled) {
+                unavailable.push(MenuAction::ToggleCountIn);
+            }
+            // Only offered while the project actually contains TONE3000 models.
+            if !t3k::project_has_tone3000_models() {
+                unavailable.push(MenuAction::SaveCopyWithoutTone3000);
+            }
+            let unavailable: &[MenuAction] = &unavailable;
+
+            #[cfg(target_os = "macos")]
+            if let Some(menu_system) = &mut self.menu_system {
+                menu_system.sync_state(&layout_names, self.current_layout_index, &checked, unavailable);
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+                if let Some(menu_system) = &self.menu_system {
+                    let recent_files = self.config.get_recent_files();
+                    if let Some(action) = menu_system.render_egui_menu_bar(
+                        ui, &recent_files, Some(&self.keymap),
+                        &layout_names, self.current_layout_index,
+                        &checked, unavailable,
+                    ) {
+                        self.handle_menu_action(action);
+                    }
+                }
+            });
         }
 
         // Render start screen or editor based on app mode
@@ -7942,8 +8137,6 @@ impl eframe::App for EditorApp {
         // Main pane area (editor mode)
         let mut layout_action: Option<LayoutAction> = None;
         // Per-frame scratch consumed by the post-render drain (see FrameScratch).
-        // Declared outside the closure because some of it (clipboard_consumed) is read
-        // after the panel closes.
         let mut scratch = FrameScratch::default();
         #[cfg(debug_assertions)]
         {
@@ -7956,7 +8149,8 @@ impl eframe::App for EditorApp {
         let central = if self.mobile_active() {
             central.frame(egui::Frame::default())
         } else {
-            central
+            // Panes run to the window's edges: egui's default margin looks like a thick window border
+            central.frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
         };
         central.show(ctx, |ui| {
             let available_rect = ui.available_rect_before_wrap();
@@ -8340,6 +8534,10 @@ impl eframe::App for EditorApp {
             }
         });
 
+        // Panes have had their chance to act on this; don't let it wait for one to be opened
+        self.pending_node_clipboard = None;
+        self.pending_note_clipboard = None;
+
         // Handle ESC key and click-outside to cancel split preview
         if let SplitPreviewMode::Active { hovered_pane, .. } = &self.split_preview_mode {
             let should_cancel = ctx.input(|i| {
@@ -8385,36 +8583,33 @@ impl eframe::App for EditorApp {
             // Handle clipboard events (Ctrl+C/X/V) — winit converts these to
             // Event::Copy/Cut/Paste instead of regular key events, so
             // check_shortcuts won't see them via key_pressed().
-            // Skip if a pane (e.g. piano roll) already handled the clipboard event.
-            let mut clipboard_handled = scratch.clipboard_consumed;
-            if !scratch.clipboard_consumed {
-                for event in &i.events {
-                    match event {
-                        egui::Event::Copy => {
-                            self.handle_menu_action(MenuAction::Copy);
-                            clipboard_handled = true;
-                        }
-                        egui::Event::Cut => {
-                            self.handle_menu_action(MenuAction::Cut);
-                            clipboard_handled = true;
-                        }
-                        egui::Event::Paste(_) => {
-                            self.handle_menu_action(MenuAction::Paste);
-                            clipboard_handled = true;
-                        }
-                        // When text/plain is absent from the system clipboard egui-winit
-                        // falls through to a Key event instead of Event::Paste.
-                        egui::Event::Key {
-                            key: egui::Key::V,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if modifiers.ctrl || modifiers.command => {
-                            self.handle_menu_action(MenuAction::Paste);
-                            clipboard_handled = true;
-                        }
-                        _ => {}
+            let mut clipboard_handled = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Copy => {
+                        self.handle_menu_action(MenuAction::Copy);
+                        clipboard_handled = true;
                     }
+                    egui::Event::Cut => {
+                        self.handle_menu_action(MenuAction::Cut);
+                        clipboard_handled = true;
+                    }
+                    egui::Event::Paste(_) => {
+                        self.handle_menu_action(MenuAction::Paste);
+                        clipboard_handled = true;
+                    }
+                    // When text/plain is absent from the system clipboard egui-winit
+                    // falls through to a Key event instead of Event::Paste.
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command => {
+                        self.handle_menu_action(MenuAction::Paste);
+                        clipboard_handled = true;
+                    }
+                    _ => {}
                 }
             }
 
@@ -8464,6 +8659,9 @@ impl eframe::App for EditorApp {
                 }
             }
         });
+        if self.pending_node_clipboard.is_some() || self.pending_note_clipboard.is_some() {
+            ctx.request_repaint(); // the pane acts on it next frame
+        }
 
         // Record tool changes for test mode (debug builds only)
         #[cfg(debug_assertions)]
@@ -8565,7 +8763,6 @@ struct FrameScratch {
     pending_actions: Vec<Box<dyn lightningbeam_core::action::Action>>,
     pending_menu_actions: Vec<MenuAction>,
     effect_thumbnail_requests: Vec<Uuid>,
-    clipboard_consumed: bool,
     empty_thumbnail_cache: HashMap<Uuid, Vec<u8>>,
     #[cfg(debug_assertions)]
     synthetic_input: Option<test_mode::SyntheticInput>,
@@ -8696,10 +8893,11 @@ impl EditorApp {
                     region_select_mode: &mut self.region_select_mode,
                     lasso_mode: &mut self.lasso_mode,
                     pending_graph_loads: &self.pending_graph_loads,
-                    clipboard_consumed: &mut scratch.clipboard_consumed,
                     keymap: &self.keymap,
                     pending_node_group: &mut self.pending_node_group,
                     pending_node_ungroup: &mut self.pending_node_ungroup,
+                    pending_node_clipboard: &mut self.pending_node_clipboard,
+                    pending_note_clipboard: &mut self.pending_note_clipboard,
                     #[cfg(debug_assertions)]
                     test_mode: &mut self.test_mode,
                     #[cfg(debug_assertions)]
@@ -8867,9 +9065,9 @@ fn render_layout_node(
 
             // Visual feedback
             let divider_color = if response.hovered() || response.dragged() {
-                egui::Color32::from_gray(120)
+                crate::theme::color(ui.ctx(), "divider-hover")
             } else {
-                egui::Color32::from_gray(60)
+                crate::theme::color(ui.ctx(), "divider")
             };
 
             ui.painter().vline(
@@ -8989,9 +9187,9 @@ fn render_layout_node(
 
             // Visual feedback
             let divider_color = if response.hovered() || response.dragged() {
-                egui::Color32::from_gray(120)
+                crate::theme::color(ui.ctx(), "divider-hover")
             } else {
-                egui::Color32::from_gray(60)
+                crate::theme::color(ui.ctx(), "divider")
             };
 
             ui.painter().hline(
@@ -9036,7 +9234,7 @@ fn render_pane(
     let bg_color = if let Some(pane_id) = pane_id {
         ctx.shared.theme.bg_color(&[pane_id, ".pane-content"], ui.ctx(), pane_color(pane_type.unwrap()))
     } else {
-        egui::Color32::from_rgb(40, 40, 40)
+        crate::theme::color(ui.ctx(), "bg-primary")
     };
     ui.painter().rect_filled(content_rect, 0.0, bg_color);
 
@@ -9092,7 +9290,7 @@ fn render_pane(
         ui.painter().rect_stroke(
             icon_button_rect,
             4.0,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(180)),
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "control-hover-border")),
             egui::StrokeKind::Middle,
         );
     }
@@ -9163,7 +9361,7 @@ fn render_pane(
         ui.painter().rect_filled(
             selector_rect,
             corner_r,
-            egui::Color32::from_rgba_premultiplied(50, 50, 50, 200),
+            crate::theme::color(ui.ctx(), "tab-strip-bg"),
         );
 
         for (i, &tab_type) in secondary_tab_types.iter().enumerate() {
@@ -9187,16 +9385,16 @@ fn render_pane(
                 ui.painter().rect_filled(
                     tab_rect,
                     rounding,
-                    egui::Color32::from_rgba_premultiplied(60, 90, 150, 230),
+                    crate::theme::color(ui.ctx(), "tab-active-bg"),
                 );
             }
 
             // Divider lines between tabs
             if i > 0 {
                 let divider_color = if is_active || pane_type == Some(secondary_tab_types[i - 1]) {
-                    egui::Color32::from_rgba_premultiplied(80, 110, 170, 180)
+                    crate::theme::color(ui.ctx(), "tab-active-divider")
                 } else {
-                    egui::Color32::from_gray(70)
+                    crate::theme::color(ui.ctx(), "tab-divider")
                 };
                 ui.painter().vline(
                     tab_x,
@@ -9229,7 +9427,7 @@ fn render_pane(
                         ne: if i == n - 1 { corner_r as u8 } else { 0 },
                         se: if i == n - 1 { corner_r as u8 } else { 0 },
                     },
-                    egui::Color32::from_rgba_premultiplied(70, 70, 70, 180),
+                    crate::theme::color(ui.ctx(), "tab-hover-overlay"),
                 );
             }
 
@@ -9242,7 +9440,7 @@ fn render_pane(
         ui.painter().rect_stroke(
             selector_rect,
             corner_r,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(80)),
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "pane-border")),
             egui::StrokeKind::Middle,
         );
     }
@@ -9260,7 +9458,7 @@ fn render_pane(
         egui::Align2::LEFT_CENTER,
         title_text,
         egui::FontId::proportional(14.0),
-        egui::Color32::from_gray(220),
+        crate::theme::color(ui.ctx(), "control-text"),
     );
 
     // Create header controls area (positioned after title)
@@ -9325,7 +9523,7 @@ fn render_pane(
             egui::Align2::CENTER_CENTER,
             content_text,
             egui::FontId::proportional(16.0),
-            egui::Color32::from_gray(150),
+            crate::theme::color(ui.ctx(), "text-secondary"),
         );
     }
 

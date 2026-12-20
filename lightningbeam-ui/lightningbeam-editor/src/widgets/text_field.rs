@@ -156,14 +156,14 @@ impl<'a> ImeTextField<'a> {
 
         // Draw the text field background
         let bg_color = if has_focus {
-            egui::Color32::from_rgb(50, 50, 55)
+            crate::theme::color(ui.ctx(), "input-bg-focus")
         } else {
-            egui::Color32::from_rgb(40, 40, 45)
+            crate::theme::color(ui.ctx(), "input-bg")
         };
         let stroke = if has_focus {
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 150, 255))
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "input-border-focus"))
         } else {
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 60, 65))
+            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "input-border"))
         };
         ui.painter().rect(rect, 3.0, bg_color, stroke, egui::StrokeKind::Middle);
 
@@ -176,7 +176,7 @@ impl<'a> ImeTextField<'a> {
                     egui::Align2::LEFT_TOP,
                     placeholder,
                     egui::FontId::proportional(self.font_size),
-                    egui::Color32::from_gray(100),
+                    crate::theme::color(ui.ctx(), "input-placeholder"),
                 );
             }
         } else {
@@ -185,7 +185,7 @@ impl<'a> ImeTextField<'a> {
                 egui::Align2::LEFT_TOP,
                 self.text.as_str(),
                 egui::FontId::proportional(self.font_size),
-                egui::Color32::from_gray(220),
+                crate::theme::color(ui.ctx(), "control-text"),
             );
 
             // Draw cursor when focused
@@ -204,7 +204,7 @@ impl<'a> ImeTextField<'a> {
                             egui::pos2(cursor_x, rect.min.y + 4.0),
                             egui::pos2(cursor_x, rect.max.y - 4.0),
                         ],
-                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "indicator")),
                     );
                 }
                 ui.ctx().request_repaint(); // For cursor blinking

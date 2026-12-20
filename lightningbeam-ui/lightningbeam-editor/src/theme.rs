@@ -10,8 +10,31 @@
 use eframe::egui;
 use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
 use lightningcss::traits::ToCss;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The active theme's color variables, kept in egui's memory for [`color`]
+#[derive(Clone)]
+struct ActiveColors(Arc<HashMap<String, egui::Color32>>);
+
+/// A color variable from the stylesheet (without the leading `--`) for the active light or dark
+/// mode. Works wherever there's an egui context, so widgets don't need a `Theme` passed in.
+pub fn color(ctx: &egui::Context, name: &str) -> egui::Color32 {
+    let colors = ctx.data(|d| d.get_temp::<ActiveColors>(egui::Id::NULL));
+    let color = colors.as_ref().and_then(|c| c.0.get(name).copied());
+    debug_assert!(colors.is_none() || color.is_some(), "no color --{name} in the stylesheet");
+    color.unwrap_or_else(|| ctx.style().visuals.text_color())
+}
+
+/// Darken a color picked to stand out on a dark background, when it's drawn on a light one
+pub fn legible(ctx: &egui::Context, color: egui::Color32) -> egui::Color32 {
+    if ctx.style().visuals.dark_mode {
+        return color;
+    }
+    let dim = |c: u8| (c as f32 * 0.6) as u8;
+    egui::Color32::from_rgba_premultiplied(dim(color.r()), dim(color.g()), dim(color.b()), color.a())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -279,6 +302,8 @@ pub struct Theme {
     current_mode: ThemeMode,
     /// Cache: (context_key, is_dark) -> Style
     cache: RefCell<HashMap<(Vec<String>, bool), Style>>,
+    /// The variables that are colors, for light and dark mode, parsed on first use
+    colors: [OnceCell<Arc<HashMap<String, egui::Color32>>>; 2],
 }
 
 impl Theme {
@@ -407,6 +432,7 @@ impl Theme {
             dark_rules,
             current_mode: ThemeMode::System,
             cache: RefCell::new(HashMap::new()),
+            colors: Default::default(),
         })
     }
 
@@ -467,7 +493,8 @@ impl Theme {
         match self.current_mode {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
-            ThemeMode::System => ctx.style().visuals.dark_mode,
+            // Not the current visuals: those are what `apply_to_egui` last set
+            ThemeMode::System => ctx.theme() == egui::Theme::Dark,
         }
     }
 
@@ -522,12 +549,18 @@ impl Theme {
     /// Look up a CSS custom property (variable) as a color, respecting the active light/dark mode.
     /// `name` is given without the leading `--` (e.g. `"bg-surface"`). Dark overrides light.
     pub fn var(&self, name: &str, ctx: &egui::Context) -> Option<egui::Color32> {
-        let mut vars = self.light_variables.clone();
-        if self.is_dark(ctx) {
-            vars.extend(self.dark_variables.clone());
-        }
-        let raw = vars.get(name)?.clone();
-        parse_color_value(&raw, &vars)
+        self.colors(self.is_dark(ctx)).get(name).copied()
+    }
+
+    fn colors(&self, is_dark: bool) -> &Arc<HashMap<String, egui::Color32>> {
+        self.colors[is_dark as usize].get_or_init(|| {
+            let mut vars = self.light_variables.clone();
+            if is_dark {
+                vars.extend(self.dark_variables.clone());
+            }
+            let colors = vars.iter().filter_map(|(name, value)| Some((name.clone(), parse_color_value(value, &vars)?)));
+            Arc::new(colors.collect())
+        })
     }
 
     /// Apply the theme's core palette variables to egui's global `Visuals`, so the standard egui
@@ -574,7 +607,8 @@ impl Theme {
         w.active.bg_fill = accent;
         w.active.weak_bg_fill = accent;
         w.active.bg_stroke = stroke(accent);
-        w.active.fg_stroke = stroke(on_accent);
+        // Also the color of all `strong` text, so it has to suit the background, not just the accent
+        w.active.fg_stroke = stroke(if is_dark { on_accent } else { text });
         w.open.bg_fill = surface;
         w.open.weak_bg_fill = surface;
         w.open.bg_stroke = stroke(border);
@@ -584,6 +618,7 @@ impl Theme {
         visuals.selection.stroke = stroke(on_accent);
 
         ctx.set_visuals(visuals);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, ActiveColors(self.colors(is_dark).clone())));
     }
 
     /// Convenience: resolve and extract a dimension with fallback
@@ -851,16 +886,15 @@ fn parse_linear_gradient(value: &str, variables: &HashMap<String, String>) -> Op
     Some(Background::LinearGradient { angle_degrees, stops })
 }
 
-/// Parse a CSS color value (hex or var())
+/// Parse a CSS color value (a color or var())
 fn parse_color_value(value: &str, variables: &HashMap<String, String>) -> Option<egui::Color32> {
     let value = value.trim();
 
     if let Some(var_name) = parse_var_reference(value) {
-        let resolved = variables.get(&var_name)?;
-        return parse_hex_color(resolved);
+        return parse_color(variables.get(&var_name)?);
     }
 
-    parse_hex_color(value)
+    parse_color(value)
 }
 
 /// Parse a CSS dimension value (px or var())
@@ -887,34 +921,12 @@ fn parse_var_reference(value: &str) -> Option<String> {
     }
 }
 
-/// Parse hex color string to egui::Color32
-fn parse_hex_color(value: &str) -> Option<egui::Color32> {
-    let value = value.trim();
-    if !value.starts_with('#') {
-        return None;
-    }
-
-    let hex = value.trim_start_matches('#');
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
-            Some(egui::Color32::from_rgb(r, g, b))
-        }
-        6 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(egui::Color32::from_rgb(r, g, b))
-        }
-        8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
-        }
+/// Parse a color in any CSS notation. Colors read from a stylesheet aren't necessarily as they were
+/// written: lightningcss prints `#808080` as `gray`, for one.
+fn parse_color(value: &str) -> Option<egui::Color32> {
+    use lightningcss::{traits::Parse, values::color::CssColor};
+    match CssColor::parse_string(value.trim()).ok()?.to_rgb().ok()? {
+        CssColor::RGBA(c) => Some(egui::Color32::from_rgba_unmultiplied(c.red, c.green, c.blue, c.alpha)),
         _ => None,
     }
 }
@@ -937,6 +949,89 @@ mod tests {
     fn test_load_default_theme() {
         let theme = Theme::load_default().expect("Failed to load default theme");
         assert!(!theme.is_empty(), "Theme should have styles loaded");
+    }
+
+    /// Every color the code asks the stylesheet for must be there in both modes: a missing one
+    /// falls back to a color meant for the dark theme, or panics in debug builds.
+    #[test]
+    fn stylesheet_has_every_color_the_code_uses() {
+        use regex::Regex;
+        fn sources(dir: &std::path::Path, out: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if entry.is_dir() {
+                    sources(&entry, out);
+                } else if entry.extension().is_some_and(|e| e == "rs") && !entry.ends_with("theme.rs") {
+                    out.push_str(&std::fs::read_to_string(entry).unwrap());
+                }
+            }
+        }
+        let mut code = String::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut code);
+
+        let theme = Theme::from_css(include_str!("../assets/styles.css")).unwrap();
+        let ctx = egui::Context::default();
+        let variables = Regex::new(r#"theme::color\([^"]*?, "([\w-]+)"\)"#).unwrap();
+        let selectors = Regex::new(r#"\.(bg|text|border)_color\(\s*&\[([^\]]*)\]"#).unwrap();
+        let single = Regex::new(r#"\.style\("([^"]+)""#).unwrap();
+        let quoted = Regex::new(r#""([^"]+)""#).unwrap();
+
+        let mut missing = std::collections::BTreeSet::new();
+        let mut checked = 0;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut theme = theme.clone();
+            theme.set_mode(mode);
+            for c in variables.captures_iter(&code) {
+                checked += 1;
+                if theme.var(&c[1], &ctx).is_none() {
+                    missing.insert(format!("{mode:?} --{}", &c[1]));
+                }
+            }
+            for c in selectors.captures_iter(&code) {
+                checked += 1;
+                let context: Vec<&str> = quoted.captures_iter(&c[2]).map(|q| q.get(1).unwrap().as_str()).collect();
+                let style = theme.resolve(&context, &ctx);
+                let found = match &c[1] {
+                    "bg" => style.background_color(),
+                    "text" => style.text_color,
+                    _ => style.border_color,
+                };
+                // A selector chosen at run time isn't a literal, so can't be checked
+                if found.is_none() && !(c[2].contains("weight")) {
+                    missing.insert(format!("{mode:?} {} {}", &c[1], context.join(" ")));
+                }
+            }
+            for c in single.captures_iter(&code) {
+                checked += 1;
+                let style = theme.style(&c[1], &ctx);
+                if style.background.is_none() && style.text_color.is_none() {
+                    missing.insert(format!("{mode:?} {}", &c[1]));
+                }
+            }
+        }
+        assert!(checked > 300, "only found {checked} uses: has the code's style changed?");
+        assert!(missing.is_empty(), "missing from styles.css: {missing:#?}");
+    }
+
+    #[test]
+    fn colors_parse_in_any_notation() {
+        let gray = Some(egui::Color32::from_gray(128));
+        assert_eq!([parse_color("#808080"), parse_color("gray"), parse_color("rgb(128, 128, 128)")], [gray; 3]);
+        assert_eq!(parse_color("#f00"), Some(egui::Color32::RED));
+        let translucent = Some(egui::Color32::from_rgba_unmultiplied(0x11, 0x22, 0x33, 0x88));
+        assert_eq!([parse_color("#11223388"), parse_color("#1238")], [translucent; 2]);
+        assert_eq!(parse_color("40px"), None);
+    }
+
+    #[test]
+    fn system_mode_follows_the_system_after_another_mode() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        let mut theme = Theme::from_css(include_str!("../assets/styles.css")).unwrap();
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::System, true)] {
+            theme.set_mode(mode);
+            let _ = ctx.run(input.clone(), |ctx| theme.apply_to_egui(ctx));
+            assert_eq!(ctx.style().visuals.dark_mode, dark, "{mode:?}");
+        }
     }
 
     #[test]

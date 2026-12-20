@@ -656,7 +656,7 @@ impl ShaderEditorPane {
             }
 
             if self.has_unsaved_changes() {
-                ui.label(egui::RichText::new("*").color(egui::Color32::YELLOW));
+                ui.label(egui::RichText::new("*").color(crate::theme::color(ui.ctx(), "warning-text")));
             }
             if self.is_editing_existing() {
                 ui.label(egui::RichText::new("(Editing)").weak());
@@ -670,7 +670,7 @@ impl ShaderEditorPane {
     fn render_error_panel(&self, ui: &mut Ui) {
         if let Some(error) = &self.compile_error {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Error:").color(egui::Color32::RED));
+                ui.label(egui::RichText::new("Error:").color(crate::theme::color(ui.ctx(), "error-text")));
                 ui.label(error);
             });
             ui.separator();
@@ -833,7 +833,7 @@ impl PaneRenderer for ShaderEditorPane {
                     .id_source("script_code_editor")
                     .with_rows(50)
                     .with_fontsize(13.0)
-                    .with_theme(ColorTheme::GRUVBOX_DARK)
+                    .with_theme(if ui.visuals().dark_mode { ColorTheme::GRUVBOX_DARK } else { ColorTheme::GRUVBOX_LIGHT })
                     .with_syntax(syntax)
                     .with_numlines(true)
                     .show(ui, &mut self.code);

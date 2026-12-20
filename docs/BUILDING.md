@@ -159,7 +159,7 @@ cd lightningbeam-ui
 cargo build --release
 ```
 
-**Note**: Windows uses WASAPI for audio I/O (via cpal), which is built into Windows.
+**Note**: Windows uses WASAPI for audio I/O, which is built into Windows: directly for low-latency output, otherwise via cpal.
 
 ## TONE3000 logos (fetched at build time)
 

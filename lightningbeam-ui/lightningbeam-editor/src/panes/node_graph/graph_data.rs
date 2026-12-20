@@ -854,8 +854,13 @@ impl NodeTemplateTrait for NodeTemplate {
                     ValueType::float_param(1.0, 0.0, 1.0, "", 3,
                         Some(&["Off", "On"])),
                     InputParamKind::ConstantOnly, true);
+                graph.add_input_param(node_id, "No Phase".into(), DataType::CV,
+                    ValueType::float_param(1.0, 0.0, 1.0, "", 4,
+                        Some(&["Hold", "Run 1/16"])),
+                    InputParamKind::ConstantOnly, true);
                 graph.add_output_param(node_id, "V/Oct".into(), DataType::CV);
                 graph.add_output_param(node_id, "Gate".into(), DataType::CV);
+                graph.add_output_param(node_id, "MIDI Out".into(), DataType::Midi);
             }
             NodeTemplate::Sequencer => {
                 graph.add_input_param(node_id, "Phase".into(), DataType::CV, ValueType::float(0.0), InputParamKind::ConnectionOnly, true);
@@ -1201,13 +1206,13 @@ impl NodeDataTrait for NodeData {
             let painter = ui.painter_at(rect);
 
             // Background
-            painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(0x1a, 0x1a, 0x1a));
+            painter.rect_filled(rect, 2.0, crate::theme::color(ui.ctx(), "display-bg"));
 
             // Center line
             let center_y = rect.center().y;
             painter.line_segment(
                 [egui::pos2(rect.left(), center_y), egui::pos2(rect.right(), center_y)],
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2a, 0x2a, 0x2a)),
+                egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "display-line")),
             );
 
             if let Some(cache) = user_state.oscilloscope_data.get(&node_id) {
@@ -1317,12 +1322,12 @@ impl NodeDataTrait for NodeData {
             );
 
             // Background
-            painter.rect_filled(grid_rect, 0.0, egui::Color32::from_rgb(0x1a, 0x1a, 0x1a));
+            painter.rect_filled(grid_rect, 0.0, crate::theme::color(ui.ctx(), "display-bg"));
 
             // Draw cells (bottom row = row 0 = lowest pitch)
             let active_color = egui::Color32::from_rgb(0x4C, 0xAF, 0x50);
             let hover_color = egui::Color32::from_rgb(0x66, 0xBB, 0x6A);
-            let grid_line_color = egui::Color32::from_rgb(0x33, 0x33, 0x33);
+            let grid_line_color = crate::theme::color(ui.ctx(), "display-grid");
 
             // Get hover position
             let hover_cell = response.hover_pos().and_then(|pos| {
@@ -1356,7 +1361,7 @@ impl NodeDataTrait for NodeData {
                         let color = if hovered { hover_color } else { active_color };
                         painter.rect_filled(cell_rect.shrink(0.5), 1.0, color);
                     } else if hovered {
-                        painter.rect_filled(cell_rect.shrink(0.5), 1.0, egui::Color32::from_rgb(0x2a, 0x2a, 0x2a));
+                        painter.rect_filled(cell_rect.shrink(0.5), 1.0, crate::theme::color(ui.ctx(), "display-line"));
                     }
                 }
             }
@@ -1364,7 +1369,7 @@ impl NodeDataTrait for NodeData {
             // Grid lines
             for i in 0..=num_steps {
                 let x = grid_rect.left() + i as f32 * cell_size;
-                let color = if i % 4 == 0 { egui::Color32::from_rgb(0x55, 0x55, 0x55) } else { grid_line_color };
+                let color = if i % 4 == 0 { crate::theme::color(ui.ctx(), "display-grid-strong") } else { grid_line_color };
                 painter.line_segment(
                     [egui::pos2(x, grid_rect.top()), egui::pos2(x, grid_rect.bottom())],
                     egui::Stroke::new(1.0, color),
@@ -1388,7 +1393,7 @@ impl NodeDataTrait for NodeData {
                     egui::Align2::RIGHT_CENTER,
                     &label,
                     egui::FontId::monospace(8.0),
-                    egui::Color32::from_rgb(0x99, 0x99, 0x99),
+                    crate::theme::color(ui.ctx(), "display-label"),
                 );
             }
 
@@ -1676,7 +1681,7 @@ fn render_script_ui_elements(
                 let painter = ui.painter_at(rect);
 
                 // Dark background
-                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(0x1a, 0x1a, 0x1a));
+                painter.rect_filled(rect, 2.0, crate::theme::color(ui.ctx(), "script-canvas-bg"));
 
                 if let Some(draw_vm) = draw_vms.get_mut(&node_id) {
                     // Set mouse state

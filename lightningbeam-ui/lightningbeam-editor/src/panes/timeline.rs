@@ -183,12 +183,73 @@ fn draw_ghost_knobs(
 /// Appended to a header slider's tooltip when other selected layers can move with it.
 const GANG_SLIDER_HINT: &str = "\nShift-drag: set all selected layers\nCtrl-drag: move all selected layers together";
 
+/// Spacing to aim for between labelled ruler ticks
+const RULER_TARGET_PX: f64 = 75.0;
+
+/// Seconds between labelled ruler ticks, and how many minor divisions to split that into.
+fn ruler_interval(pixels_per_second: f32) -> (f64, u32) {
+    const INTERVALS: [(f64, u32); 17] = [
+        (0.1, 5), (0.2, 4), (0.5, 5), (1.0, 5), (2.0, 4), (5.0, 5), (10.0, 5), (20.0, 4), (30.0, 3),
+        (60.0, 4), (120.0, 4), (300.0, 5), (600.0, 5), (1200.0, 4), (1800.0, 3),
+        (3600.0, 4), (7200.0, 4),
+    ];
+    let target = RULER_TARGET_PX / pixels_per_second as f64;
+    INTERVALS
+        .into_iter()
+        .min_by(|a, b| (a.0 - target).abs().total_cmp(&(b.0 - target).abs()))
+        .unwrap_or((1.0, 5))
+}
+
+/// Label for a ruler tick, in the unit that suits the tick spacing: seconds, minutes or hours.
+fn ruler_label(time: f64, interval: f64) -> String {
+    if interval < 60.0 {
+        return format!("{:.1}s", time);
+    }
+    let minutes = (time / 60.0).round() as i64;
+    match (minutes / 60, minutes % 60) {
+        (h, 0) if h > 0 || interval >= 3600.0 => format!("{h}h"),
+        (0, m) => format!("{m}m"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// Frames between labelled ruler ticks: 1, 2, 5, 10, 20, 50, ...
+fn ruler_interval_frames(pixels_per_second: f32, framerate: f64) -> i64 {
+    let target = (RULER_TARGET_PX * framerate / pixels_per_second as f64).round() as i64;
+    (0..7)
+        .flat_map(|power| [1, 2, 5].map(|n| n * 10i64.pow(power)))
+        .min_by_key(|interval| (interval - target).abs())
+        .unwrap_or(1)
+}
+
+/// The labelled frame at or before `start_frame`, so that the minor ticks between the edge of the
+/// view and the first visible label get drawn too. Frames are numbered from 1 on screen, and labels
+/// fall on multiples of `interval` (5, 10, 15...).
+fn first_ruler_frame(start_frame: i64, interval: i64) -> i64 {
+    (start_frame + 1) / interval * interval - 1
+}
+
+/// How densely to draw the measures ruler: `(beats between ticks, measures between labels)`.
+/// Drops to whole measures, then every 4th, 16th..., so that zooming far out neither fills the
+/// ruler solid nor draws hundreds of thousands of lines.
+fn measure_ruler_steps(px_per_beat: f32, beats_per_measure: u32) -> (usize, u32) {
+    let beats_per_measure = beats_per_measure.max(1);
+    let measure_px = (px_per_beat * beats_per_measure as f32).max(1e-4);
+    let measures_at_least = |min_px: f32| {
+        let mut n = 1u32;
+        while measure_px * (n as f32) < min_px { n *= 4; }
+        n
+    };
+    let beats = if px_per_beat >= 4.0 { 1 } else { measures_at_least(8.0) * beats_per_measure };
+    (beats as usize, measures_at_least(60.0))
+}
+
 const RULER_HEIGHT: f32 = 30.0;
 const LAYER_HEIGHT: f32 = 60.0;
 const LAYER_HEADER_WIDTH: f32 = 200.0;
 /// On mobile the header collapses to a minimal color swatch with a 1:2 width:height aspect.
 const MOBILE_LAYER_HEADER_WIDTH: f32 = LAYER_HEIGHT * 0.5;
-const MIN_PIXELS_PER_SECOND: f32 = 1.0;  // Allow zooming out to see 10+ minutes
+const MIN_PIXELS_PER_SECOND: f32 = 0.02; // About 14 hours in 1000 px
 const MAX_PIXELS_PER_SECOND: f32 = 500.0;
 const EDGE_DETECTION_PIXELS: f32 = 8.0; // Distance from edge to detect trim handles
 /// Height of the cycle lane carved off the *bottom* of the ruler. Dragging here edits the cycle
@@ -2128,34 +2189,6 @@ impl TimelinePane {
         (start + self.snapped_move_offset(tempo_map, time_sig, framerate)).max(Beats::ZERO)
     }
 
-    /// Calculate appropriate interval for time ruler based on zoom level
-    fn calculate_ruler_interval(&self) -> f64 {
-        // Target: 50-100px between major ticks
-        let target_px = 75.0;
-        let target_seconds = target_px / self.pixels_per_second;
-
-        // Standard intervals: 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100...
-        let intervals = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
-
-        // Find the interval closest to our target
-        intervals.iter()
-            .min_by_key(|&&interval| ((interval - target_seconds as f64).abs() * 1000.0) as i32)
-            .copied()
-            .unwrap_or(1.0)
-    }
-
-    /// Calculate appropriate interval for frames ruler based on zoom level
-    fn calculate_ruler_interval_frames(&self, framerate: f64) -> i64 {
-        let target_px = 75.0;
-        let px_per_frame = self.pixels_per_second / framerate as f32;
-        let target_frames = (target_px / px_per_frame).round() as i64;
-        let intervals = [1i64, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
-        intervals.iter()
-            .min_by_key(|&&i| (i - target_frames).abs())
-            .copied()
-            .unwrap_or(1)
-    }
-
     /// Render the time ruler at the top
     fn render_ruler(&self, ui: &mut egui::Ui, rect: egui::Rect, theme: &crate::theme::Theme,
                     tempo_map: &daw_backend::TempoMap, time_sig: &lightningbeam_core::document::TimeSignature, framerate: f64,
@@ -2178,7 +2211,7 @@ impl TimelinePane {
 
         match self.time_display_format {
             TimelineMode::Seconds => {
-                let interval = self.calculate_ruler_interval();
+                let (interval, divisions) = ruler_interval(self.pixels_per_second);
                 let start_time = (self.viewport_start_time / interval).floor() * interval;
                 let end_time = self.x_to_time(rect.width());
 
@@ -2193,11 +2226,11 @@ impl TimelinePane {
                         );
                         painter.text(
                             rect.min + egui::vec2(x + 2.0, 5.0), egui::Align2::LEFT_TOP,
-                            format!("{:.1}s", time), egui::FontId::proportional(12.0), text_color,
+                            ruler_label(time, interval), egui::FontId::proportional(12.0), text_color,
                         );
                     }
-                    let minor_interval = interval / 5.0;
-                    for i in 1..5 {
+                    let minor_interval = interval / divisions as f64;
+                    for i in 1..divisions {
                         let minor_x = self.time_to_x(time + minor_interval * i as f64);
                         if minor_x >= 0.0 && minor_x <= rect.width() {
                             painter.line_segment(
@@ -2222,11 +2255,10 @@ impl TimelinePane {
                 let ref_beat = start_beat.max(0) as f64;
                 let px_per_beat = (self.time_to_x(tempo_map.transform(ref_beat + 1.0))
                     - self.time_to_x(tempo_map.transform(ref_beat))).abs();
-                let measure_px = px_per_beat * bpm_count as f32;
-                let label_every = if measure_px > 60.0 { 1u32 } else if measure_px > 20.0 { 4 } else { 16 };
+                let (beat_step, label_every) = measure_ruler_steps(px_per_beat, bpm_count);
+                let start_beat = start_beat.max(0) / beat_step as i64 * beat_step as i64;
 
-                for beat_idx in start_beat..=end_beat {
-                    if beat_idx < 0 { continue; }
+                for beat_idx in (start_beat..=end_beat).step_by(beat_step) {
                     let x = self.time_to_x(tempo_map.transform(beat_idx as f64));
                     if x < 0.0 || x > rect.width() { continue; }
 
@@ -2235,18 +2267,18 @@ impl TimelinePane {
                     let is_measure_boundary = beat_in_measure == 0;
 
                     // Tick height, stroke width, and brightness based on beat importance
-                    let (tick_h, stroke_w, gray) = if is_measure_boundary {
-                        (12.0, 2.0, 140u8)
+                    let (tick_h, stroke_w, tick_color) = if is_measure_boundary {
+                        (12.0, 2.0, "ruler-tick-measure")
                     } else if beat_in_measure % 2 == 0 {
-                        (8.0, 1.0, 80)
+                        (8.0, 1.0, "ruler-tick-beat")
                     } else {
-                        (5.0, 1.0, 50)
+                        (5.0, 1.0, "ruler-tick-minor")
                     };
 
                     painter.line_segment(
                         [rect.min + egui::vec2(x, rect.height() - tick_h),
                          rect.min + egui::vec2(x, rect.height())],
-                        egui::Stroke::new(stroke_w, egui::Color32::from_gray(gray)),
+                        egui::Stroke::new(stroke_w, crate::theme::color(ui.ctx(), tick_color)),
                     );
 
                     // Labels: measure numbers at boundaries, beat numbers when zoomed in
@@ -2266,11 +2298,10 @@ impl TimelinePane {
                 }
             }
             TimelineMode::Frames => {
-                let interval = self.calculate_ruler_interval_frames(framerate);
+                let interval = ruler_interval_frames(self.pixels_per_second, framerate);
                 let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                 let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
-                // Align so labels fall on display multiples of interval (5, 10, 15...)
-                let start_frame = ((start_frame + interval) / interval) * interval - 1;
+                let start_frame = first_ruler_frame(start_frame, interval);
 
                 let mut frame = start_frame;
                 while frame <= end_frame {
@@ -2820,7 +2851,7 @@ impl TimelinePane {
                     ui.painter().rect_stroke(
                         sw,
                         3.0,
-                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                        egui::Stroke::new(1.5, crate::theme::color(ui.ctx(), "indicator")),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -3450,7 +3481,7 @@ impl TimelinePane {
                         ui.painter().rect_filled(
                             lane_rect,
                             0.0,
-                            egui::Color32::from_rgb(25, 25, 30),
+                            crate::theme::color(ui.ctx(), "automation-lane-bg"),
                         );
                         // Indent line
                         let indent_rect = egui::Rect::from_min_size(
@@ -3460,7 +3491,7 @@ impl TimelinePane {
                         ui.painter().rect_filled(
                             indent_rect,
                             0.0,
-                            egui::Color32::from_rgb(15, 15, 20),
+                            crate::theme::color(ui.ctx(), "automation-lane-indent"),
                         );
                         // Curve icon (small ≈ symbol)
                         ui.painter().text(
@@ -3485,7 +3516,7 @@ impl TimelinePane {
                                 egui::pos2(lane_rect.min.x, lane_y + AUTOMATION_LANE_HEIGHT - 1.0),
                                 egui::pos2(lane_rect.max.x, lane_y + AUTOMATION_LANE_HEIGHT - 1.0),
                             ],
-                            egui::Stroke::new(1.0, egui::Color32::from_gray(30)),
+                            egui::Stroke::new(1.0, crate::theme::color(ui.ctx(), "automation-lane-separator")),
                         );
                         let _ = lane_count; // suppress warning
                     }
@@ -3736,7 +3767,7 @@ impl TimelinePane {
             // Grid lines matching ruler
             match self.time_display_format {
                 TimelineMode::Seconds => {
-                    let interval = self.calculate_ruler_interval();
+                    let (interval, _) = ruler_interval(self.pixels_per_second);
                     let start_time = (self.viewport_start_time / interval).floor() * interval;
                     let end_time = self.x_to_time(rect.width());
                     let mut time = start_time;
@@ -3758,16 +3789,21 @@ impl TimelinePane {
                     let viewport_end_secs = self.viewport_start_time + (rect.width() / self.pixels_per_second) as f64;
                     let start_beat = tm.inverse_transform(self.viewport_start_time.max(0.0)).floor() as i64;
                     let end_beat = tm.inverse_transform(viewport_end_secs).ceil() as i64 + 1;
-                    for beat_idx in start_beat..=end_beat {
-                        if beat_idx < 0 { continue; }
+                    // Same density as the ruler
+                    let ref_beat = start_beat.max(0) as f64;
+                    let px_per_beat = (self.time_to_x(tm.transform(ref_beat + 1.0))
+                        - self.time_to_x(tm.transform(ref_beat))).abs();
+                    let (beat_step, _) = measure_ruler_steps(px_per_beat, bpm_count);
+                    let start_beat = start_beat.max(0) / beat_step as i64 * beat_step as i64;
+                    for beat_idx in (start_beat..=end_beat).step_by(beat_step) {
                         let x = self.time_to_x(tm.transform(beat_idx as f64));
                         if x < 0.0 || x > rect.width() { continue; }
                         let is_measure_boundary = (beat_idx as u32) % bpm_count == 0;
-                        let gray = if is_measure_boundary { 45 } else { 25 };
+                        let (weight, gray) = if is_measure_boundary { (".measure", 45) } else { (".beat", 25) };
                         painter.line_segment(
                             [egui::pos2(rect.min.x + x, y),
                              egui::pos2(rect.min.x + x, y + LAYER_HEIGHT)],
-                            egui::Stroke::new(if is_measure_boundary { 1.5 } else { 1.0 }, theme.border_color(&["#timeline", ".grid-line"], ui.ctx(), egui::Color32::from_gray(gray))),
+                            egui::Stroke::new(if is_measure_boundary { 1.5 } else { 1.0 }, theme.border_color(&["#timeline", ".grid-line", weight], ui.ctx(), egui::Color32::from_gray(gray))),
                         );
                     }
                 }
@@ -3777,7 +3813,7 @@ impl TimelinePane {
 
                     // Per-frame column shading when frames are wide enough to see
                     if px_per_frame >= 3.0 {
-                        let shade_color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+                        let shade_color = crate::theme::color(ui.ctx(), "frame-shade");
                         let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                         let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
                         for frame in start_frame..=end_frame {
@@ -3801,7 +3837,7 @@ impl TimelinePane {
                     }
 
                     // Grid lines at ruler interval
-                    let interval = self.calculate_ruler_interval_frames(framerate);
+                    let interval = ruler_interval_frames(self.pixels_per_second, framerate);
                     let start_frame = (self.viewport_start_time.max(0.0) * framerate).floor() as i64;
                     let end_frame = (self.x_to_time(rect.width()) * framerate).ceil() as i64;
                     // Align so grid lines fall on display multiples of interval (5, 10, 15...)
@@ -5129,13 +5165,13 @@ impl TimelinePane {
             return;
         }
 
-        let alt_held = ui.input(|i| i.modifiers.alt);
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        // Alt+drag or middle-drag pans, so neither may select, drag clips or scrub
+        let pan_held = super::pan_drag_held(ui);
         let shift_held = ui.input(|i| i.modifiers.shift);
 
         // Handle clip instance selection by clicking on clip rectangles
         let mut clicked_clip_instance = false;
-        if response.clicked() && !alt_held {
+        if response.clicked() && !pan_held {
             if let Some(pos) = response.interact_pointer_pos() {
                 // Check if click is in content area (not ruler or header column)
                 if pos.y >= header_rect.min.y && pos.x >= content_rect.min.x {
@@ -5223,7 +5259,7 @@ impl TimelinePane {
         let primary_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
 
         // Handle layer header selection on mousedown (immediate, not on release)
-        if primary_pressed && !alt_held && !self.layer_control_clicked {
+        if primary_pressed && !pan_held && !self.layer_control_clicked {
             if let Some(pos) = pointer_pos {
                 if header_rect.contains(pos) {
                     let relative_y = pos.y - header_rect.min.y + self.viewport_scroll_y;
@@ -5447,7 +5483,7 @@ impl TimelinePane {
         }
 
         // Handle clip dragging (only if not panning or scrubbing)
-        if !alt_held && !self.is_scrubbing && !self.is_panning {
+        if !pan_held && !self.is_scrubbing && !self.is_panning {
             if response.drag_started() {
                 // Use cached mousedown position for edge detection
                 if let Some(mousedown_pos) = self
@@ -5876,7 +5912,7 @@ impl TimelinePane {
         }
 
         // Handle layer selection by clicking on layer header or content (only if no clip was clicked)
-        if response.clicked() && !alt_held && !clicked_clip_instance {
+        if response.clicked() && !pan_held && !clicked_clip_instance {
             if let Some(pos) = response.interact_pointer_pos() {
                 // Check if click is in header or content area (not ruler)
                 if pos.y >= header_rect.min.y {
@@ -5920,7 +5956,7 @@ impl TimelinePane {
         // Click a keyframe diamond → snap the playhead exactly to that keyframe.
         // (Hit targets come from the previous frame's render_layers; diamonds don't
         // move between frames, so a click lands on the right one.)
-        if response.clicked() && !alt_held {
+        if response.clicked() && !pan_held {
             if let Some(pos) = response.interact_pointer_pos() {
                 if let Some(&(_, kf_time)) =
                     self.keyframe_diamond_hits.iter().find(|(r, _)| r.contains(pos))
@@ -5967,7 +6003,7 @@ impl TimelinePane {
 
         if cycle_armed {
             // Begin: press inside the lane. Three-zone hit test picks resize / move / draw-new.
-            if self.cycle_drag.is_none() && !alt_held && !self.is_panning && primary_pressed {
+            if self.cycle_drag.is_none() && !pan_held && !self.is_panning && primary_pressed {
                 if let Some(pos) = interact_pos.filter(|p| cycle_lane.contains(*p)) {
                     let beat = self.x_to_beats_cycle_snapped(pos.x - content_rect.min.x, document);
                     self.cycle_drag =
@@ -6053,7 +6089,7 @@ impl TimelinePane {
         }) && self.cycle_drag.is_none();
 
         // Start scrubbing if cursor is over ruler and we click/drag
-        if cursor_over_ruler && !alt_held && (response.clicked() || (response.dragged() && !self.is_panning)) {
+        if cursor_over_ruler && !pan_held && (response.clicked() || (response.dragged() && !self.is_panning)) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let x = (pos.x - content_rect.min.x).max(0.0);
                 let new_time = self.snap_to_grid(self.x_to_time(x).max(0.0), document.tempo_map(), &document.time_signature, document.framerate, SNAP_PX_FINE);
@@ -6083,17 +6119,12 @@ impl TimelinePane {
             self.is_scrubbing = false;
         }
 
-        // Distinguish between mouse wheel (discrete) and trackpad (smooth)
         // Only handle scroll when mouse is over the timeline area
-        let mut handled = false;
         let pointer_over_timeline = response.hovered() || ui.rect_contains_pointer(header_rect);
 
-        // Unified pinch / Ctrl+scroll time-zoom: `zoom_delta()` folds in touch-pinch (on device) AND
-        // Ctrl+wheel/trackpad (on desktop). Multiplicative factor (1.0 = no change); apply_zoom_at_point
-        // wants an additive delta. This is the single path for factor-zoom — the raw MouseWheel branch
-        // below only handles plain (non-Ctrl) mouse-wheel zoom and non-Ctrl trackpad pan.
+        // Pinch or Ctrl/Cmd+scroll zooms. apply_zoom_at_point wants an additive delta.
         if pointer_over_timeline {
-            let zoom_factor = ui.input(|i| i.zoom_delta());
+            let zoom_factor = super::scroll_zoom_factor(ui);
             if (zoom_factor - 1.0).abs() > f32::EPSILON {
                 let center_x = ui
                     .input(|i| i.multi_touch().map(|m| m.center_pos.x))
@@ -6103,33 +6134,9 @@ impl TimelinePane {
             }
         }
 
-        if pointer_over_timeline { ui.input(|i| {
-            for event in &i.raw.events {
-                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event {
-                    match unit {
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                            // Plain mouse wheel zooms; Ctrl+wheel handled above via zoom_delta().
-                            // Consume the event either way so the pan fallback doesn't also fire.
-                            if !(ctrl_held || modifiers.ctrl) {
-                                self.apply_zoom_at_point(delta.y * 0.005, mouse_x);
-                            }
-                            handled = true;
-                        }
-                        egui::MouseWheelUnit::Point => {
-                            // Trackpad: Ctrl-zoom handled above (consume it); non-Ctrl falls through
-                            // to scroll_delta panning below.
-                            if ctrl_held || modifiers.ctrl {
-                                handled = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }); }
-
-        // Handle scroll_delta for trackpad panning (when Ctrl not held)
-        if pointer_over_timeline && !handled {
-            let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+        // Plain scrolling pans
+        if pointer_over_timeline {
+            let scroll_delta = super::scroll_pan_delta(ui);
             if scroll_delta.x.abs() > 0.0 || scroll_delta.y.abs() > 0.0 {
                 // Horizontal scroll: pan timeline (inverted: positive delta scrolls left/earlier in time)
                 let delta_time = scroll_delta.x / self.pixels_per_second;
@@ -6140,8 +6147,8 @@ impl TimelinePane {
             }
         }
 
-        // Handle panning with Alt+Drag (timeline scrolls left/right, layers scroll up/down)
-        if alt_held && response.dragged() && !self.is_scrubbing {
+        // Handle panning with Alt+Drag or middle-drag (timeline scrolls left/right, layers scroll up/down)
+        if pan_held && response.dragged() && !self.is_scrubbing {
             if let Some(last_pos) = self.last_pan_pos {
                 if let Some(current_pos) = response.interact_pointer_pos() {
                     let delta = current_pos - last_pos;
@@ -6315,9 +6322,9 @@ impl PaneRenderer for TimelinePane {
                 // ruler is only shown (and only draggable) while it's armed.
                 let cycle_on = shared.action_executor.document().cycle_enabled;
                 let cycle_color = if cycle_on {
-                    egui::Color32::from_rgb(230, 190, 60)
+                    crate::theme::color(ui.ctx(), "cycle-active")
                 } else {
-                    egui::Color32::from_gray(140)
+                    crate::theme::color(ui.ctx(), "icon-inactive")
                 };
                 let cycle_button = egui::Button::new(
                     egui::RichText::new(crate::mobile::icons::REPEAT)
@@ -6342,7 +6349,7 @@ impl PaneRenderer for TimelinePane {
                     ui.add_space(4.0);
 
                     let metro_tint = if *shared.metronome_enabled {
-                        egui::Color32::from_rgb(100, 180, 255)
+                        crate::theme::color(ui.ctx(), "metronome-active")
                     } else {
                         ui.visuals().text_color()
                     };
@@ -6350,7 +6357,11 @@ impl PaneRenderer for TimelinePane {
                     // Lazy-load the metronome SVG icon
                     if self.metronome_icon.is_none() {
                         const METRONOME_SVG: &[u8] = include_bytes!("../../../../src/assets/metronome.svg");
-                        self.metronome_icon = crate::rasterize_svg(METRONOME_SVG, "metronome_icon", 64, ui.ctx());
+                        self.metronome_icon = {
+                            // White, so that the tint decides the color
+                            let svg = String::from_utf8_lossy(METRONOME_SVG).replace("currentColor", "#ffffff");
+                            crate::rasterize_svg(svg.as_bytes(), "metronome_icon", 64, ui.ctx())
+                        };
                     }
 
                     let metro_response = if let Some(icon) = &self.metronome_icon {
@@ -6438,7 +6449,11 @@ impl PaneRenderer for TimelinePane {
             ui.separator();
 
             // Zoom display
-            ui.colored_label(text_color, format!("Zoom: {:.0}px/s", self.pixels_per_second));
+            ui.colored_label(text_color, if self.pixels_per_second < 10.0 {
+                format!("Zoom: {:.2}px/s", self.pixels_per_second)
+            } else {
+                format!("Zoom: {:.0}px/s", self.pixels_per_second)
+            });
 
             ui.separator();
 
@@ -6590,6 +6605,8 @@ impl PaneRenderer for TimelinePane {
         path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
+
         // Reset layer control click flag at start of frame
         self.layer_control_clicked = false;
 
@@ -6969,6 +6986,30 @@ impl PaneRenderer for TimelinePane {
             }
         }
         ui.set_clip_rect(original_clip_rect);
+
+        // Leave half a view past the last clip, so there's room to add more
+        let visible_time = (content_rect.width() / self.pixels_per_second) as f64;
+        let (new_time, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((path, "timeline")),
+            content_rect,
+            crate::widgets::ScrollAxis {
+                content: (0.0, self.duration + visible_time / 2.0),
+                start: self.viewport_start_time,
+                visible: visible_time,
+            },
+            crate::widgets::ScrollAxis {
+                content: (0.0, (layer_count as f32 * LAYER_HEIGHT) as f64),
+                start: self.viewport_scroll_y as f64,
+                visible: content_rect.height() as f64,
+            },
+        );
+        if let Some(time) = new_time {
+            self.viewport_start_time = time;
+        }
+        if let Some(y) = new_y {
+            self.viewport_scroll_y = y as f32;
+        }
 
         // Context menu: detect right-click on clips or empty timeline space (desktop only — mobile
         // uses the long-press menu below).
@@ -7415,7 +7456,7 @@ impl PaneRenderer for TimelinePane {
                                     egui::pos2(content_rect.min.x + drop_x, layer_y),
                                     egui::pos2(content_rect.min.x + drop_x, layer_y + LAYER_HEIGHT),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "indicator")),
                             );
                         }
 
@@ -7574,7 +7615,7 @@ impl PaneRenderer for TimelinePane {
                                     egui::pos2(content_rect.min.x + drop_x, layer_y),
                                     egui::pos2(content_rect.min.x + drop_x, layer_y + LAYER_HEIGHT),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0, crate::theme::color(ui.ctx(), "indicator")),
                             );
                         }
 
@@ -7707,5 +7748,63 @@ impl PaneRenderer for TimelinePane {
 
     fn name(&self) -> &str {
         "Timeline"
+    }
+}
+
+#[cfg(test)]
+mod ruler_tests {
+    use super::*;
+
+    /// Every zoom level the timeline allows, in small steps
+    fn zoom_levels() -> impl Iterator<Item = f32> {
+        std::iter::successors(Some(MIN_PIXELS_PER_SECOND), |z| Some(z * 1.05))
+            .take_while(|&z| z <= MAX_PIXELS_PER_SECOND)
+    }
+
+    #[test]
+    fn labels_use_seconds_then_minutes_then_hours() {
+        assert_eq!(ruler_label(50.0, 10.0), "50.0s");
+        assert_eq!(ruler_label(0.0, 60.0), "0m");
+        assert_eq!(ruler_label(300.0, 60.0), "5m");
+        assert_eq!(ruler_label(3600.0, 300.0), "1h");
+        assert_eq!(ruler_label(3900.0, 300.0), "1h 5m");
+        assert_eq!(ruler_label(0.0, 3600.0), "0h");
+        assert_eq!(ruler_label(7200.0, 3600.0), "2h");
+        // The old ruler's 50 s and 100 s steps, and the new furthest zoom
+        assert_eq!(ruler_interval(1.5).0, 60.0);
+        assert_eq!(ruler_interval(0.75).0, 120.0);
+        assert_eq!(ruler_interval(MIN_PIXELS_PER_SECOND).0, 3600.0);
+    }
+
+    #[test]
+    fn frames_ruler_starts_at_or_before_the_view() {
+        for interval in [1, 2, 5, 10, 50] {
+            for start in 0..200 {
+                let first = first_ruler_frame(start, interval);
+                assert!(first <= start && start < first + interval, "{first} for {start} by {interval}");
+                assert_eq!((first + 1) % interval, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_stay_readable_at_every_zoom() {
+        for zoom in zoom_levels() {
+            let spacing = ruler_interval(zoom).0 * zoom as f64;
+            assert!((40.0..=120.0).contains(&spacing), "seconds: {spacing} px at {zoom}");
+
+            let spacing = ruler_interval_frames(zoom, 60.0) as f64 * zoom as f64 / 60.0;
+            assert!(spacing >= 40.0 && (spacing <= 120.0 || zoom > 60.0), "frames: {spacing} px at {zoom}");
+
+            // 120 BPM in 4/4 and 7/8
+            for beats in [4, 7] {
+                let px_per_beat = zoom * 0.5;
+                let (step, label_every) = measure_ruler_steps(px_per_beat, beats);
+                assert!(step as f32 * px_per_beat >= 4.0, "measures: {step} beats at {zoom}");
+                assert!(label_every as f32 * beats as f32 * px_per_beat >= 60.0);
+                // Labels are only drawn on ticks
+                assert_eq!((label_every * beats) as usize % step, 0);
+            }
+        }
     }
 }

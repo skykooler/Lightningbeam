@@ -2429,6 +2429,7 @@ impl Engine {
                         if let Some(graph_node) = graph.get_graph_node_mut(node_idx) {
                             if let Some(multi_node) = graph_node.node.as_any_mut().downcast_mut::<MultiSamplerNode>() {
                                 multi_node.add_layer(
+                                    None,
                                     mono_samples, sample_rate,
                                     key_min, key_max, root_key,
                                     0, 127, None, None, LoopMode::OneShot,
@@ -2840,6 +2841,15 @@ impl Engine {
                         QueryResponse::GraphState(Err(format!("Track {} not found", track_id)))
                     }
                 }
+            }
+            Query::CopyNodes(track_id, va_id, ids) => {
+                QueryResponse::GraphNodes(self.edit_graph(track_id, va_id, false, |graph| Box::new(graph.copy_nodes(&ids))))
+            }
+            Query::TakeNodes(track_id, va_id, ids) => {
+                QueryResponse::GraphNodes(self.edit_graph(track_id, va_id, true, |graph| Box::new(graph.take_nodes(&ids))))
+            }
+            Query::InsertNodes(track_id, va_id, fragment, groups) => {
+                QueryResponse::NodesInserted(self.edit_graph(track_id, va_id, true, |graph| graph.insert_nodes(*fragment, &groups)))
             }
             Query::GetTemplateState(track_id, voice_allocator_id) => {
                 if let Some(TrackNode::Midi(track)) = self.project.get_track_mut(track_id) {
@@ -3256,6 +3266,40 @@ impl Engine {
             Ok(_) => {},
             Err(_) => eprintln!("❌ [ENGINE] FAILED to send query response - queue full!"),
         }
+    }
+
+    /// Run `edit` on a track's graph, or on the template of one of its voice allocators.
+    fn edit_graph<R>(
+        &mut self,
+        track_id: TrackId,
+        voice_allocator_id: Option<u32>,
+        modifies: bool,
+        edit: impl FnOnce(&mut AudioGraph) -> R,
+    ) -> Result<R, String> {
+        let graph = match self.project.get_track_mut(track_id) {
+            Some(TrackNode::Midi(track)) => &mut track.instrument_graph,
+            Some(TrackNode::Audio(track)) => &mut track.effects_graph,
+            Some(TrackNode::Group(track)) => &mut track.audio_graph,
+            None => return Err(format!("Track {} not found", track_id)),
+        };
+        let result = match voice_allocator_id {
+            None => edit(graph),
+            Some(id) => {
+                let va = graph.get_node_mut(NodeIndex::new(id as usize))
+                    .and_then(|node| node.as_any_mut().downcast_mut::<VoiceAllocatorNode>())
+                    .ok_or("Voice allocator node not found")?;
+                let result = edit(va.template_graph_mut());
+                if modifies {
+                    va.rebuild_voices();
+                }
+                result
+            }
+        };
+        if modifies {
+            self.set_track_graph_is_default(track_id, false);
+            let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
+        }
+        Ok(result)
     }
 
     /// Set graph_is_default on any track type.
@@ -4529,6 +4573,60 @@ impl EngineController {
         }
 
         Err("Query timeout".to_string())
+    }
+
+    /// Send a query and wait for the response that `accept` recognizes
+    fn query_nodes<R>(&mut self, query: Query, accept: impl Fn(QueryResponse) -> Option<Result<R, String>>) -> Result<R, String> {
+        self.query_tx.push(query).map_err(|_| "Failed to send query - queue full".to_string())?;
+
+        // Nodes can carry large samples
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            match self.query_response_rx.pop() {
+                Ok(response) => if let Some(result) = accept(response) {
+                    return result;
+                },
+                Err(_) => std::thread::sleep(std::time::Duration::from_micros(100)),
+            }
+        }
+        Err("Query timeout".to_string())
+    }
+
+    /// Copy nodes, with every connection that touches them, from a track's graph or from the
+    /// template of one of its voice allocators.
+    pub fn copy_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, ids: Vec<u32>) -> Result<crate::audio::node_graph::GraphPreset, String> {
+        self.query_nodes(Query::CopyNodes(track_id, voice_allocator_id, ids), |r| match r {
+            QueryResponse::GraphNodes(nodes) => Some(nodes.map(|n| *n)),
+            _ => None,
+        })
+    }
+
+    /// Remove nodes. The result can be passed to `restore_graph_nodes`.
+    pub fn take_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, ids: Vec<u32>) -> Result<crate::audio::node_graph::GraphPreset, String> {
+        self.query_nodes(Query::TakeNodes(track_id, voice_allocator_id, ids), |r| match r {
+            QueryResponse::GraphNodes(nodes) => Some(nodes.map(|n| *n)),
+            _ => None,
+        })
+    }
+
+    /// Insert copies of nodes, as members of the given groups. Returns their new ids, in order.
+    pub fn insert_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, nodes: &crate::audio::node_graph::GraphPreset, groups: Vec<u32>) -> Result<Vec<u32>, String> {
+        // Samples and models are loaded here rather than on the audio thread
+        let fragment = crate::audio::node_graph::NodeFragment::copying(nodes, self.sample_rate, 8192)?;
+        self.send_graph_nodes(track_id, voice_allocator_id, fragment, groups)
+    }
+
+    /// Put nodes back after `take_graph_nodes`, with their connections and groups. Returns their ids.
+    pub fn restore_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, nodes: &crate::audio::node_graph::GraphPreset) -> Result<Vec<u32>, String> {
+        let fragment = crate::audio::node_graph::NodeFragment::restoring(nodes, self.sample_rate, 8192)?;
+        self.send_graph_nodes(track_id, voice_allocator_id, fragment, Vec::new())
+    }
+
+    fn send_graph_nodes(&mut self, track_id: TrackId, voice_allocator_id: Option<u32>, fragment: crate::audio::node_graph::NodeFragment, groups: Vec<u32>) -> Result<Vec<u32>, String> {
+        self.query_nodes(Query::InsertNodes(track_id, voice_allocator_id, Box::new(fragment), groups), |r| match r {
+            QueryResponse::NodesInserted(ids) => Some(ids),
+            _ => None,
+        })
     }
 
     /// Query a template graph state

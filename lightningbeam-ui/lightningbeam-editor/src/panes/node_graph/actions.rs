@@ -14,7 +14,7 @@ use uuid::Uuid;
 /// execute_backend() and rollback_backend().
 pub enum NodeGraphAction {
     AddNode(AddNodeAction),
-    RemoveNode(RemoveNodeAction),
+    NodeSet(NodeSetAction),
     #[allow(dead_code)]
     MoveNode(MoveNodeAction),
     Connect(ConnectAction),
@@ -32,10 +32,14 @@ impl Action for NodeGraphAction {
         Ok(())
     }
 
+    fn changes_node_graph(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> String {
         match self {
             NodeGraphAction::AddNode(a) => a.description(),
-            NodeGraphAction::RemoveNode(a) => a.description(),
+            NodeGraphAction::NodeSet(a) => a.description(),
             NodeGraphAction::MoveNode(a) => a.description(),
             NodeGraphAction::Connect(a) => a.description(),
             NodeGraphAction::Disconnect(a) => a.description(),
@@ -50,7 +54,7 @@ impl Action for NodeGraphAction {
     ) -> Result<(), String> {
         match self {
             NodeGraphAction::AddNode(a) => a.execute_backend(backend, document),
-            NodeGraphAction::RemoveNode(a) => a.execute_backend(backend, document),
+            NodeGraphAction::NodeSet(a) => a.execute_backend(backend, document),
             NodeGraphAction::MoveNode(a) => a.execute_backend(backend, document),
             NodeGraphAction::Connect(a) => a.execute_backend(backend, document),
             NodeGraphAction::Disconnect(a) => a.execute_backend(backend, document),
@@ -65,7 +69,7 @@ impl Action for NodeGraphAction {
     ) -> Result<(), String> {
         match self {
             NodeGraphAction::AddNode(a) => a.rollback_backend(backend, document),
-            NodeGraphAction::RemoveNode(a) => a.rollback_backend(backend, document),
+            NodeGraphAction::NodeSet(a) => a.rollback_backend(backend, document),
             NodeGraphAction::MoveNode(a) => a.rollback_backend(backend, document),
             NodeGraphAction::Connect(a) => a.rollback_backend(backend, document),
             NodeGraphAction::Disconnect(a) => a.rollback_backend(backend, document),
@@ -185,62 +189,61 @@ impl AddNodeAction {
 }
 
 // ============================================================================
-// RemoveNodeAction
+// NodeSetAction
 // ============================================================================
 
-pub struct RemoveNodeAction {
+/// Pasting or deleting a set of nodes, at track level or in a voice allocator's template
+pub struct NodeSetAction {
     layer_id: Uuid,
-    backend_node_id: BackendNodeId,
-
-    // Store node state for undo (TODO: implement when we have graph state query)
-    #[allow(dead_code)]
-    node_type: Option<String>,
-    #[allow(dead_code)]
-    position: Option<(f32, f32)>,
+    voice_allocator_id: Option<u32>,
+    description: &'static str,
+    /// Whether doing (rather than undoing) this action adds the nodes
+    adds: bool,
+    nodes: NodeSet,
 }
 
-impl RemoveNodeAction {
-    pub fn new(layer_id: Uuid, backend_node_id: BackendNodeId) -> Self {
-        Self {
-            layer_id,
-            backend_node_id,
-            node_type: None,
-            position: None,
-        }
+enum NodeSet {
+    /// In the graph, with these ids
+    Present(Vec<u32>),
+    /// Taken out of the graph
+    Taken(daw_backend::GraphPreset),
+}
+
+impl NodeSetAction {
+    /// Nodes that were just pasted
+    pub fn pasted(layer_id: Uuid, voice_allocator_id: Option<u32>, ids: Vec<u32>) -> Self {
+        Self { layer_id, voice_allocator_id, description: "Paste nodes", adds: true, nodes: NodeSet::Present(ids) }
+    }
+
+    /// Nodes that were just taken out of the graph
+    pub fn deleted(layer_id: Uuid, voice_allocator_id: Option<u32>, taken: daw_backend::GraphPreset, description: &'static str) -> Self {
+        Self { layer_id, voice_allocator_id, description, adds: false, nodes: NodeSet::Taken(taken) }
     }
 
     fn description(&self) -> String {
-        "Remove node".to_string()
+        self.description.to_string()
     }
 
-    fn execute_backend(
-        &mut self,
-        backend: &mut BackendContext,
-        _document: &Document,
-    ) -> Result<(), String> {
-        // TODO: Query and store node state before removing for undo
-
-        let controller = backend
-            .audio_controller
-            .as_mut()
-            .ok_or("Audio controller not available")?;
-
-        let track_id = backend
-            .layer_to_track_map
-            .get(&self.layer_id)
-            .ok_or("Track not found")?;
-
-        controller.graph_remove_node(*track_id, self.backend_node_id.index());
-
-        Ok(())
+    fn execute_backend(&mut self, backend: &mut BackendContext, _document: &Document) -> Result<(), String> {
+        self.set_present(self.adds, backend)
     }
 
-    fn rollback_backend(
-        &mut self,
-        _backend: &mut BackendContext,
-        _document: &Document,
-    ) -> Result<(), String> {
-        // TODO: Re-add node using stored state
+    fn rollback_backend(&mut self, backend: &mut BackendContext, _document: &Document) -> Result<(), String> {
+        self.set_present(!self.adds, backend)
+    }
+
+    fn set_present(&mut self, present: bool, backend: &mut BackendContext) -> Result<(), String> {
+        let controller = backend.audio_controller.as_mut().ok_or("Audio controller not available")?;
+        let track_id = *backend.layer_to_track_map.get(&self.layer_id).ok_or("Track not found")?;
+        self.nodes = match &self.nodes {
+            NodeSet::Present(ids) if !present => {
+                NodeSet::Taken(controller.take_graph_nodes(track_id, self.voice_allocator_id, ids.clone())?)
+            }
+            NodeSet::Taken(nodes) if present => {
+                NodeSet::Present(controller.restore_graph_nodes(track_id, self.voice_allocator_id, nodes)?)
+            }
+            _ => return Ok(()),
+        };
         Ok(())
     }
 }

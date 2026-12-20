@@ -3,12 +3,17 @@ use crate::audio::node_graph::{AudioNode, NodeCategory, NodePort, Parameter, Par
 
 const PARAM_PITCH_BEND_RANGE: u32 = 0;
 
+/// ~1ms at 48kHz, as in the arpeggiator
+const GATE_GAP_SAMPLES: u32 = 48;
+
 /// MIDI to CV converter
 /// Converts MIDI note events to control voltage signals
 pub struct MidiToCVNode {
     name: String,
     note: u8,               // Current MIDI note number
     gate: f32,              // Gate CV (1.0 when note on, 0.0 when off)
+    /// Samples left of the gap in the gate that separates two notes
+    gate_gap: u32,
     velocity: f32,          // Velocity CV (0.0-1.0)
     pitch_cv: f32,          // Pitch CV (V/Oct: 0V = A4, ±1V per octave), without bend
     pitch_bend_range: f32,  // Pitch bend range in semitones (default 2.0)
@@ -50,6 +55,7 @@ impl MidiToCVNode {
             name,
             note: 60,
             gate: 0.0,
+            gate_gap: 0,
             velocity: 0.0,
             pitch_cv: Self::midi_note_to_voct(60),
             pitch_bend_range: 2.0,
@@ -145,10 +151,18 @@ impl AudioNode for MidiToCVNode {
         _sample_rate: u32,
     ) {
         // Process MIDI events from input buffer
+        let was_on = self.gate > 0.0;
+        let mut released = false;
         if !midi_inputs.is_empty() {
             for event in midi_inputs[0] {
                 self.apply_midi_event(event);
+                released |= self.gate == 0.0;
             }
+        }
+        if was_on && released && self.gate > 0.0 {
+            // One note ended and another began within this block. Without a gap, the gate would
+            // stay high and envelopes wouldn't restart.
+            self.gate_gap = GATE_GAP_SAMPLES;
         }
 
         if outputs.len() < 5 {
@@ -185,7 +199,8 @@ impl AudioNode for MidiToCVNode {
         // Output constant CV values for the entire buffer
         for frame in 0..frames {
             pitch_out[frame]    = pitch_out_val;
-            gate_out[frame]     = self.gate;
+            gate_out[frame]     = if self.gate_gap > 0 { 0.0 } else { self.gate };
+            self.gate_gap = self.gate_gap.saturating_sub(1);
             velocity_out[frame] = self.velocity;
             bend_out[frame]     = bend_semitones;
             mod_out[frame]      = total_mod;
@@ -194,6 +209,7 @@ impl AudioNode for MidiToCVNode {
 
     fn reset(&mut self) {
         self.gate = 0.0;
+        self.gate_gap = 0;
         self.velocity = 0.0;
         self.current_bend = 0.0;
         self.current_mod = 0.0;
@@ -212,6 +228,7 @@ impl AudioNode for MidiToCVNode {
             name: self.name.clone(),
             note: 60,
             gate: 0.0,
+            gate_gap: 0,
             velocity: 0.0,
             pitch_cv: Self::midi_note_to_voct(60),
             pitch_bend_range: self.pitch_bend_range,

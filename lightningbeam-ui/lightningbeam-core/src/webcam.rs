@@ -568,8 +568,14 @@ impl FrameRecorder {
             encoder.set_gop(fps as u32);
         }
 
+        let mut options = ffmpeg::Dictionary::new();
+        if ffmpeg_codec.name().ends_with("_videotoolbox") {
+            // Fall back to Apple's software encoder when no hardware one is available.
+            options.set("allow_sw", "1");
+        }
+
         let encoder = encoder
-            .open_as(ffmpeg_codec)
+            .open_as_with(ffmpeg_codec, options)
             .map_err(|e| format!("Failed to open encoder: {e}"))?;
 
         let mut stream = output
@@ -657,6 +663,10 @@ impl FrameRecorder {
 
         while self.encoder.receive_packet(&mut packet).is_ok() {
             packet.set_stream(0);
+            // Without a duration the MP4 track ends where the last frame starts, so players drop it.
+            if packet.duration() == 0 {
+                packet.set_duration((encoder_tb.denominator() as f64 / self.fps) as i64);
+            }
             packet.rescale_ts(encoder_tb, stream_tb);
             packet
                 .write_interleaved(&mut self.output)
@@ -687,5 +697,37 @@ impl FrameRecorder {
             file_path: self.path,
             duration,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// H.264 webcam recording must produce a decodable file with every frame in it.
+    #[test]
+    fn h264_recording_roundtrip() {
+        ffmpeg::init().unwrap();
+        let path = std::env::temp_dir().join(format!("lb_webcam_roundtrip_{}.mp4", std::process::id()));
+        let mut rec = FrameRecorder::new(&path, RecordingCodec::H264, 1280, 720, 30.0).unwrap();
+        let rgba = [200u8, 80, 40, 255].repeat(1280 * 720);
+        for i in 0..10 {
+            rec.encode_rgba(&rgba, 1280, 720, 5.0 + i as f64 / 30.0).unwrap();
+        }
+        rec.finish().unwrap();
+
+        let mut input = ffmpeg::format::input(&path).unwrap();
+        let params = input.streams().best(ffmpeg::media::Type::Video).unwrap().parameters();
+        let mut dec = ffmpeg::codec::Context::from_parameters(params).unwrap().decoder().video().unwrap();
+        let mut frame = ffmpeg::frame::Video::empty();
+        let mut count = 0;
+        for (_, packet) in input.packets() {
+            dec.send_packet(&packet).unwrap();
+            while dec.receive_frame(&mut frame).is_ok() { count += 1; }
+        }
+        dec.send_eof().unwrap();
+        while dec.receive_frame(&mut frame).is_ok() { count += 1; }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(count, 10);
     }
 }

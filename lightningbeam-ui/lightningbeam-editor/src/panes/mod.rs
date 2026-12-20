@@ -96,6 +96,33 @@ impl Default for ColorMode {
 
 /// Helper functions for layer/clip type matching and creation
 
+/// How far to pan for scrolling this frame. Scrolling only ever pans; with Ctrl/Cmd held it zooms
+/// instead (see [`scroll_zoom_factor`]). egui has already made Shift horizontal and Alt vertical.
+pub fn scroll_pan_delta(ui: &egui::Ui) -> egui::Vec2 {
+    ui.input(|i| {
+        if i.modifiers.ctrl || i.modifiers.command { egui::Vec2::ZERO } else { i.smooth_scroll_delta }
+    })
+}
+
+/// Zoom factor for this frame from pinching or Ctrl/Cmd+scroll (1.0 = no change).
+pub fn scroll_zoom_factor(ui: &egui::Ui) -> f32 {
+    ui.input(|i| {
+        if i.modifiers.ctrl && !i.modifiers.command {
+            // macOS: egui only zooms on Cmd, but accept Ctrl as on other platforms
+            i.zoom_delta() * (i.smooth_scroll_delta.y / 200.0).exp()
+        } else {
+            i.zoom_delta()
+        }
+    })
+}
+
+/// Whether a drag right now should pan the view: Alt+drag, or a middle-button drag.
+///
+/// Every canvas pane needs a drag gesture, as many mice and touchpads can't scroll sideways.
+pub fn pan_drag_held(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.alt || i.pointer.middle_down())
+}
+
 /// Check if a clip type matches a layer type
 pub fn layer_matches_clip_type(layer: &lightningbeam_core::layer::AnyLayer, clip_type: DragClipType) -> bool {
     use lightningbeam_core::layer::*;
@@ -173,6 +200,15 @@ impl OnionSkinSettings {
         let falloff = 1.0 - (n.saturating_sub(1) as f32) / (total as f32);
         self.opacity * falloff.clamp(0.15, 1.0)
     }
+}
+
+/// A clipboard operation for a pane to carry out on its own selection
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipboardOp {
+    Copy,
+    Cut,
+    Paste,
+    Delete,
 }
 
 pub struct SharedPaneState<'a> {
@@ -341,15 +377,16 @@ pub struct SharedPaneState<'a> {
     /// GraphLoadPreset command so the repaint loop stays alive until the
     /// audio thread sends GraphPresetLoaded back
     pub pending_graph_loads: &'a std::sync::Arc<std::sync::atomic::AtomicU32>,
-    /// Set by panes (e.g. piano roll) when they handle Ctrl+C/X/V internally,
-    /// so main.rs skips its own clipboard handling for the current frame
-    pub clipboard_consumed: &'a mut bool,
     /// Remappable keyboard shortcut manager
     pub keymap: &'a crate::keymap::KeymapManager,
     /// Set by MenuAction::Group when focus is Nodes — consumed by node graph pane
     pub pending_node_group: &'a mut bool,
     /// Set by MenuAction::Group (ungroup variant) when focus is Nodes — consumed by node graph pane
     pub pending_node_ungroup: &'a mut bool,
+    /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane
+    pub pending_node_clipboard: &'a mut Option<ClipboardOp>,
+    /// The same for notes — consumed by piano roll pane
+    pub pending_note_clipboard: &'a mut Option<ClipboardOp>,
     /// Test mode state for event recording (debug builds only)
     #[cfg(debug_assertions)]
     pub test_mode: &'a mut crate::test_mode::TestModeState,

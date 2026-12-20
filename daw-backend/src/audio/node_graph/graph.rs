@@ -481,14 +481,15 @@ impl AudioGraph {
         self.playback_time = playback_time;
 
         // Update playback time for all time-dependent nodes before processing
-        use super::nodes::{AutomationInputNode, BeatNode};
+        use super::nodes::{ArpeggiatorNode, AutomationInputNode, BeatNode};
         for node in self.graph.node_weights_mut() {
             if let Some(auto_node) = node.node.as_any_mut().downcast_mut::<AutomationInputNode>() {
                 auto_node.set_playback_time(playback_time);
                 auto_node.set_bpm(self.bpm as f64);
             } else if let Some(beat_node) = node.node.as_any_mut().downcast_mut::<BeatNode>() {
-                beat_node.set_playback_time(playback_time);
-                beat_node.set_tempo(self.bpm, self.beats_per_bar);
+                beat_node.sync(playback_time, self.bpm, self.beats_per_bar);
+            } else if let Some(arp_node) = node.node.as_any_mut().downcast_mut::<ArpeggiatorNode>() {
+                arp_node.sync(playback_time, self.bpm);
             }
         }
 
@@ -885,13 +886,40 @@ impl AudioGraph {
         name: impl Into<String>,
         nam: crate::audio::node_graph::preset::NamEmbed,
     ) -> crate::audio::node_graph::preset::GraphPreset {
+        self.serialize(name, None, false, nam)
+    }
+
+    /// Serialize the graph, or only the nodes in `only`, in that order, with every connection
+    /// that touches them. `embed_all` embeds samples that can't be reloaded from a file however
+    /// large they are; otherwise only small ones are embedded. `nam` selects which amp models are
+    /// embedded.
+    fn serialize(
+        &self,
+        name: impl Into<String>,
+        only: Option<&[u32]>,
+        embed_all: bool,
+        nam: crate::audio::node_graph::preset::NamEmbed,
+    ) -> crate::audio::node_graph::preset::GraphPreset {
         use crate::audio::node_graph::preset::{GraphPreset, SerializedConnection, SerializedNode};
         use crate::audio::node_graph::nodes::{VoiceAllocatorNode, MixerNode, SubtrackInputsNode};
 
         let mut preset = GraphPreset::new(name);
+        let included = |idx: NodeIndex| only.map_or(true, |ids| ids.contains(&(idx.index() as u32)));
 
-        // Serialize all nodes
-        for node_idx in self.graph.node_indices() {
+        // Embed a sample (as opposed to only saving its path) if its file is small or can't be read
+        const SMALL: usize = 100_000;
+        let should_embed = |path: Option<&str>, sample_count: usize| {
+            match path.and_then(|p| std::fs::metadata(p).ok()) {
+                Some(file) => file.len() < SMALL as u64,
+                None => sample_count > 0 && (embed_all || sample_count < SMALL),
+            }
+        };
+
+        let indices: Vec<NodeIndex> = match only {
+            Some(ids) => ids.iter().map(|&id| NodeIndex::new(id as usize)).collect(),
+            None => self.graph.node_indices().collect(),
+        };
+        for node_idx in indices {
             if let Some(graph_node) = self.graph.node_weight(node_idx) {
                 let node = &graph_node.node;
                 let node_id = node_idx.index() as u32;
@@ -921,7 +949,7 @@ impl AudioGraph {
                 if node.node_type() == "VoiceAllocator" {
                     // Downcast using safe Any trait
                     if let Some(va_node) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
-                        let template_preset = va_node.template_graph().to_preset_embedding("template", nam);
+                        let template_preset = va_node.template_graph().serialize("template", None, embed_all, nam);
                         serialized.template_graph = Some(Box::new(template_preset));
                     }
                 }
@@ -934,40 +962,20 @@ impl AudioGraph {
 
                     // Downcast using safe Any trait
                     if let Some(sampler_node) = node.as_any().downcast_ref::<SimpleSamplerNode>() {
-                        if let Some(sample_path) = sampler_node.get_sample_path() {
-                            // Check file size
-                            let should_embed = std::fs::metadata(sample_path)
-                                .map(|m| m.len() < 100_000) // < 100KB
-                                .unwrap_or(false);
-
-                            if should_embed {
-                                // Embed the sample data
-                                let (sample_data, sample_rate) = sampler_node.get_sample_data_for_embedding();
-
-                                // Convert f32 samples to bytes
-                                let bytes: Vec<u8> = sample_data
-                                    .iter()
-                                    .flat_map(|&f| f.to_le_bytes())
-                                    .collect();
-
-                                // Encode to base64
-                                let data_base64 = general_purpose::STANDARD.encode(&bytes);
-
-                                serialized.sample_data = Some(SampleData::SimpleSampler {
-                                    file_path: Some(sample_path.to_string()),
-                                    embedded_data: Some(EmbeddedSampleData {
-                                        data_base64,
-                                        sample_rate: sample_rate as u32,
-                                    }),
-                                });
-                            } else {
-                                // Just save the file path
-                                serialized.sample_data = Some(SampleData::SimpleSampler {
-                                    file_path: Some(sample_path.to_string()),
-                                    embedded_data: None,
-                                });
+                        let sample_path = sampler_node.get_sample_path();
+                        let embedded_data = should_embed(sample_path, sampler_node.sample_len()).then(|| {
+                            let (sample_data, sample_rate) = sampler_node.get_sample_data_for_embedding();
+                            let bytes: Vec<u8> = sample_data.iter().flat_map(|&f| f.to_le_bytes()).collect();
+                            EmbeddedSampleData {
+                                data_base64: general_purpose::STANDARD.encode(&bytes),
+                                sample_rate: sample_rate as u32,
                             }
-                        }
+                        });
+                        serialized.sample_data = Some(SampleData::SimpleSampler {
+                            file_path: sample_path.map(str::to_string),
+                            embedded_data,
+                            root_note: Some(sampler_node.root_note()),
+                        });
                     }
                 }
 
@@ -985,12 +993,8 @@ impl AudioGraph {
                                 .iter()
                                 .enumerate()
                                 .map(|(layer_index, info)| {
-                                    // Check if we should embed this layer
-                                    let should_embed = std::fs::metadata(&info.file_path)
-                                        .map(|m| m.len() < 100_000) // < 100KB
-                                        .unwrap_or(false);
-
-                                    let embedded_data = if should_embed {
+                                    let sample_count = multi_sampler_node.layer_len(layer_index);
+                                    let embedded_data = if should_embed(info.file_path.as_deref(), sample_count) {
                                         // Get the sample data for this layer
                                         if let Some((sample_data, sample_rate)) = multi_sampler_node.get_layer_data(layer_index) {
                                             // Convert f32 samples to bytes
@@ -1014,7 +1018,7 @@ impl AudioGraph {
                                     };
 
                                     LayerData {
-                                        file_path: Some(info.file_path.clone()),
+                                        file_path: info.file_path.clone(),
                                         embedded_data,
                                         key_min: info.key_min,
                                         key_max: info.key_max,
@@ -1089,6 +1093,9 @@ impl AudioGraph {
             let source = edge.source();
             let target = edge.target();
             let conn = edge.weight();
+            if !included(source) && !included(target) {
+                continue;
+            }
 
             preset.add_connection(SerializedConnection {
                 from_node: source.index() as u32,
@@ -1099,10 +1106,10 @@ impl AudioGraph {
         }
 
         // MIDI targets
-        preset.midi_targets = self.midi_targets.iter().map(|idx| idx.index() as u32).collect();
+        preset.midi_targets = self.midi_targets.iter().filter(|&&idx| included(idx)).map(|idx| idx.index() as u32).collect();
 
         // Output node
-        preset.output_node = self.output_node.map(|idx| idx.index() as u32);
+        preset.output_node = self.output_node.filter(|&idx| included(idx)).map(|idx| idx.index() as u32);
 
         // Frontend groups (stored opaquely)
         preset.groups = self.frontend_groups.clone();
@@ -1207,6 +1214,14 @@ impl AudioGraph {
                 }
             }
 
+            // Arpeggiators saved before this parameter existed held their note
+            const ARP_UNWIRED: u32 = crate::audio::node_graph::nodes::ARPEGGIATOR_PARAM_UNWIRED;
+            if serialized_node.node_type == "Arpeggiator" && !serialized_node.parameters.contains_key(&ARP_UNWIRED) {
+                if let Some(graph_node) = graph.graph.node_weight_mut(node_idx) {
+                    graph_node.node.set_parameter(ARP_UNWIRED, 0.0);
+                }
+            }
+
             // Set parameters (after script compilation so param slots exist)
             for (&param_id, &value) in &serialized_node.parameters {
                 if let Some(graph_node) = graph.graph.node_weight_mut(node_idx) {
@@ -1217,11 +1232,14 @@ impl AudioGraph {
             // Restore sample data for sampler nodes
             if let Some(ref sample_data) = serialized_node.sample_data {
                 match sample_data {
-                    crate::audio::node_graph::preset::SampleData::SimpleSampler { file_path, embedded_data } => {
+                    crate::audio::node_graph::preset::SampleData::SimpleSampler { file_path, embedded_data, root_note } => {
                         // Load sample into SimpleSampler
                         if let Some(graph_node) = graph.graph.node_weight_mut(node_idx) {
                             // Downcast using safe Any trait
                             if let Some(sampler_node) = graph_node.node.as_any_mut().downcast_mut::<SimpleSamplerNode>() {
+                                if let Some(root_note) = root_note {
+                                    sampler_node.set_root_note(*root_note);
+                                }
 
                                 // Try embedded data first, then fall back to file path
                                 if let Some(ref embedded) = embedded_data {
@@ -1238,6 +1256,7 @@ impl AudioGraph {
                                             .collect();
 
                                         sampler_node.set_sample(samples, embedded.sample_rate as f32);
+                                        sampler_node.set_sample_path(file_path.clone());
                                     }
                                 } else if let Some(ref path) = file_path {
                                     // Check embedded assets map first (from .lbins bundle)
@@ -1288,6 +1307,7 @@ impl AudioGraph {
                                                 .collect();
 
                                             multi_sampler_node.add_layer(
+                                                layer.file_path.clone(),
                                                 samples,
                                                 embedded.sample_rate as f32,
                                                 layer.key_min,
@@ -1307,6 +1327,7 @@ impl AudioGraph {
                                                 match crate::audio::sample_loader::load_audio_from_bytes(bytes, path) {
                                                     Ok(data) => {
                                                         multi_sampler_node.add_layer(
+                                                            None,
                                                             data.samples,
                                                             data.sample_rate as f32,
                                                             layer.key_min,
@@ -1452,5 +1473,392 @@ impl AudioGraph {
         graph.frontend_groups = preset.groups.clone();
 
         Ok(graph)
+    }
+
+    /// Serialize some nodes, with every connection that touches them, for the clipboard. Samples
+    /// that can't be reloaded from a file are embedded. The clipboard is visible to other apps,
+    /// so amp models are embedded only where redistribution is allowed (never TONE3000's).
+    pub fn copy_nodes(&self, ids: &[u32]) -> crate::audio::node_graph::preset::GraphPreset {
+        self.fragment(ids, crate::audio::node_graph::preset::NamEmbed::Shareable)
+    }
+
+    fn fragment(&self, ids: &[u32], nam: crate::audio::node_graph::preset::NamEmbed) -> crate::audio::node_graph::preset::GraphPreset {
+        let ids: Vec<u32> = ids.iter().copied()
+            .filter(|&id| self.graph.contains_node(NodeIndex::new(id as usize)))
+            .collect();
+        self.serialize("Nodes", Some(&ids), true, nam)
+    }
+
+    /// Remove some nodes, returning what `NodeFragment::restoring` needs to put them back.
+    pub fn take_nodes(&mut self, ids: &[u32]) -> crate::audio::node_graph::preset::GraphPreset {
+        // Kept in memory for undo, never shared, so even TONE3000 models are embedded: putting
+        // the nodes back must give an identical amp.
+        let taken = self.fragment(ids, crate::audio::node_graph::preset::NamEmbed::All);
+        // The graph hands out the most recently freed index first, so removing in reverse means
+        // that inserting the nodes again in order gives each its old id back. Other actions in
+        // the undo history refer to nodes by id.
+        for node in taken.nodes.iter().rev() {
+            self.remove_node(NodeIndex::new(node.id as usize));
+        }
+        let removed: Vec<u32> = taken.nodes.iter().map(|n| n.id).collect();
+        crate::audio::node_graph::preset::SerializedGroup::forget_nodes(&mut self.frontend_groups, &removed);
+        taken
+    }
+
+    /// Move a fragment's nodes into this graph, as members of `into_groups`.
+    /// Returns their new ids, in the fragment's order.
+    pub fn insert_nodes(&mut self, fragment: NodeFragment, into_groups: &[u32]) -> Vec<u32> {
+        use crate::audio::node_graph::preset::SerializedGroup;
+        let NodeFragment { graph: mut source, ids: old_ids, links, groups } = fragment;
+
+        let edges: Vec<(usize, usize, Connection)> = source.graph.edge_references()
+            .map(|e| (e.source().index(), e.target().index(), e.weight().clone()))
+            .collect();
+
+        let mut new_ids: Vec<NodeIndex> = Vec::with_capacity(old_ids.len());
+        for i in 0..old_ids.len() {
+            let old = NodeIndex::new(i);
+            let node = source.graph.remove_node(old).expect("fragment nodes are numbered from 0");
+            let new = self.graph.add_node(node);
+            if let Some((x, y)) = source.get_node_position(old) {
+                self.set_node_position(new, x, y);
+            }
+            new_ids.push(new);
+        }
+        self.topo_cache = None;
+
+        let remap = |id: u32| old_ids.iter().position(|&old| old == id).map(|i| new_ids[i]);
+        let wires = edges.into_iter()
+            .map(|(from, to, c)| (new_ids[from], c.from_port, new_ids[to], c.to_port))
+            .chain(links.iter().map(|c| (
+                remap(c.from_node).unwrap_or(NodeIndex::new(c.from_node as usize)),
+                c.from_port,
+                remap(c.to_node).unwrap_or(NodeIndex::new(c.to_node as usize)),
+                c.to_port,
+            )));
+        for (from, from_port, to, to_port) in wires {
+            if let Err(e) = self.connect(from, from_port, to, to_port) {
+                eprintln!("Couldn't connect inserted node: {:?}", e);
+            }
+        }
+
+        for target in &source.midi_targets {
+            self.set_midi_target(new_ids[target.index()], true);
+        }
+        if self.output_node.is_none() {
+            self.output_node = source.output_node.map(|idx| new_ids[idx.index()]);
+        }
+
+        if let Some(mut groups) = groups {
+            // Put the nodes back in their groups, unless groups were edited in the meantime
+            let mut without_nodes = groups.clone();
+            SerializedGroup::forget_nodes(&mut without_nodes, &old_ids);
+            if without_nodes == self.frontend_groups {
+                let remap = |id: &mut u32| if let Some(new) = remap(*id) { *id = new.index() as u32 };
+                for group in &mut groups {
+                    group.member_nodes.iter_mut().for_each(remap);
+                    for c in group.boundary_inputs.iter_mut().chain(&mut group.boundary_outputs) {
+                        remap(&mut c.external_node);
+                        remap(&mut c.internal_node);
+                    }
+                }
+                self.frontend_groups = groups;
+            }
+        }
+        let new_ids: Vec<u32> = new_ids.iter().map(|idx| idx.index() as u32).collect();
+        for group in self.frontend_groups.iter_mut().filter(|g| into_groups.contains(&g.id)) {
+            group.member_nodes.extend(&new_ids);
+        }
+        new_ids
+    }
+}
+
+/// Nodes ready to be inserted into a graph, with their samples and models loaded.
+pub struct NodeFragment {
+    /// Holds only the nodes, numbered from 0
+    graph: AudioGraph,
+    /// The id each node had where it came from
+    ids: Vec<u32>,
+    /// Connections to nodes outside the fragment, using the original ids
+    links: Vec<crate::audio::node_graph::preset::SerializedConnection>,
+    /// All of the graph's groups from before the nodes were taken
+    groups: Option<Vec<crate::audio::node_graph::preset::SerializedGroup>>,
+}
+
+impl NodeFragment {
+    /// A copy of the nodes, connected to each other but to nothing else
+    pub fn copying(preset: &crate::audio::node_graph::preset::GraphPreset, sample_rate: u32, buffer_size: usize) -> Result<Self, String> {
+        let ids: Vec<u32> = preset.nodes.iter().map(|n| n.id).collect();
+        let mut inner = preset.clone();
+        inner.connections.retain(|c| ids.contains(&c.from_node) && ids.contains(&c.to_node));
+        inner.groups.clear();
+        let graph = AudioGraph::from_preset(&inner, sample_rate, buffer_size, None, None)?;
+        Ok(Self { graph, ids, links: Vec::new(), groups: None })
+    }
+
+    /// The nodes returned by `take_nodes`, to go back where they were
+    pub fn restoring(preset: &crate::audio::node_graph::preset::GraphPreset, sample_rate: u32, buffer_size: usize) -> Result<Self, String> {
+        let mut fragment = Self::copying(preset, sample_rate, buffer_size)?;
+        fragment.links = preset.connections.iter()
+            .filter(|c| fragment.ids.contains(&c.from_node) != fragment.ids.contains(&c.to_node))
+            .cloned()
+            .collect();
+        fragment.groups = Some(preset.groups.clone());
+        Ok(fragment)
+    }
+}
+
+impl std::fmt::Debug for NodeFragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeFragment").field("ids", &self.ids).finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod node_fragment_tests {
+    use super::*;
+    use crate::audio::node_graph::nodes::{create_node, MultiSamplerNode, SimpleSamplerNode, LoopMode, VoiceAllocatorNode};
+    use crate::audio::node_graph::preset::{GraphPreset, SerializedGroup, SampleData};
+
+    const RATE: u32 = 48000;
+    const SIZE: usize = 512;
+
+    fn add(graph: &mut AudioGraph, kind: &str) -> u32 {
+        let idx = graph.add_node(create_node(kind, RATE, SIZE).unwrap());
+        graph.set_node_position(idx, idx.index() as f32 * 10.0, 5.0);
+        idx.index() as u32
+    }
+
+    fn wire(graph: &mut AudioGraph, from: u32, from_port: usize, to: u32, to_port: usize) {
+        graph.connect(NodeIndex::new(from as usize), from_port, NodeIndex::new(to as usize), to_port).unwrap();
+    }
+
+    fn set(graph: &mut AudioGraph, id: u32, param: u32, value: f32) {
+        graph.get_node_mut(NodeIndex::new(id as usize)).unwrap().set_parameter(param, value);
+    }
+
+    fn get(graph: &AudioGraph, id: u32, param: u32) -> f32 {
+        graph.get_node(NodeIndex::new(id as usize)).unwrap().get_parameter(param)
+    }
+
+    /// Everything that should survive taking nodes out and putting them back, in a stable order
+    fn snapshot(graph: &AudioGraph) -> String {
+        let mut p: GraphPreset = graph.to_preset("");
+        p.connections.sort_by_key(|c| (c.from_node, c.from_port, c.to_node, c.to_port));
+        p.midi_targets.sort();
+        let nodes: Vec<_> = p.nodes.iter().map(|n| {
+            let mut params: Vec<_> = n.parameters.iter().map(|(k, v)| (*k, *v)).collect();
+            params.sort_by_key(|(k, _)| *k);
+            (n.id, &n.node_type, n.position, params)
+        }).collect();
+        format!("{:?} {:?} {:?} {:?} {:?}", nodes, p.connections, p.midi_targets, p.output_node, p.groups)
+    }
+
+    /// MidiInput 0 -> MidiToCV 1 -> Oscillator 2 -> Gain 3 -> AudioOutput 4
+    fn synth() -> AudioGraph {
+        let mut g = AudioGraph::new(RATE, SIZE);
+        let ids: Vec<u32> = ["MidiInput", "MidiToCV", "Oscillator", "Gain", "AudioOutput"]
+            .iter().map(|kind| add(&mut g, kind)).collect();
+        assert_eq!(ids, [0, 1, 2, 3, 4]);
+        for (from, to) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            wire(&mut g, from, 0, to, 0);
+        }
+        g.set_midi_target(NodeIndex::new(0), true);
+        g.set_output_node(Some(NodeIndex::new(4)));
+        set(&mut g, 3, 0, 0.25);
+        g.set_frontend_groups(vec![SerializedGroup {
+            id: 7, name: "Voice".into(), member_nodes: vec![2, 3], position: (0.0, 0.0),
+            boundary_inputs: vec![], boundary_outputs: vec![], parent_group_id: None,
+        }]);
+        g
+    }
+
+    #[test]
+    fn taken_nodes_go_back_exactly_where_they_were() {
+        for ids in [vec![3], vec![2, 3], vec![3, 1, 2], vec![0, 4], vec![4, 3, 2, 1, 0]] {
+            let mut g = synth();
+            let before = snapshot(&g);
+            // Twice, as with undo, redo, undo
+            for _ in 0..2 {
+                let taken = g.take_nodes(&ids);
+                assert_eq!(g.node_count(), 5 - ids.len());
+                let fragment = NodeFragment::restoring(&taken, RATE, SIZE).unwrap();
+                assert_eq!(g.insert_nodes(fragment, &[]), ids);
+                assert_eq!(snapshot(&g), before, "{ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_move_out_of_a_voice_allocator() {
+        let mut template = synth();
+        let mut track = AudioGraph::new(RATE, SIZE);
+        add(&mut track, "MidiInput");
+        track.set_frontend_groups(vec![SerializedGroup {
+            id: 1, name: "G".into(), member_nodes: vec![0], position: (0.0, 0.0),
+            boundary_inputs: vec![], boundary_outputs: vec![], parent_group_id: None,
+        }]);
+
+        let cut = template.take_nodes(&[1, 2, 3]);
+        assert!(template.to_preset("").groups.is_empty(), "the emptied group is dropped");
+        let fragment = NodeFragment::copying(&cut, RATE, SIZE).unwrap();
+        assert_eq!(track.insert_nodes(fragment, &[1]), [1, 2, 3]);
+
+        let p = track.to_preset("");
+        let mut wires: Vec<_> = p.connections.iter().map(|c| (c.from_node, c.to_node)).collect();
+        wires.sort();
+        assert_eq!(wires, [(1, 2), (2, 3)], "connected to each other only");
+        assert_eq!(get(&track, 3, 0), 0.25);
+        assert_eq!(p.groups[0].member_nodes, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn samples_without_a_file_are_copied() {
+        let mut g = AudioGraph::new(RATE, SIZE);
+        let (simple, multi) = (add(&mut g, "SimpleSampler"), add(&mut g, "MultiSampler"));
+        let samples: Vec<f32> = (0..150_000).map(|i| (i % 100) as f32 / 100.0).collect();
+        let node = g.get_node_mut(NodeIndex::new(simple as usize)).unwrap();
+        let s = node.as_any_mut().downcast_mut::<SimpleSamplerNode>().unwrap();
+        s.set_sample(samples.clone(), 44100.0);
+        s.set_root_note(50);
+        let node = g.get_node_mut(NodeIndex::new(multi as usize)).unwrap();
+        node.as_any_mut().downcast_mut::<MultiSamplerNode>().unwrap()
+            .add_layer(None, samples.clone(), 44100.0, 10, 90, 60, 0, 127, None, None, LoopMode::OneShot);
+
+        // Through JSON, as on the clipboard, and then into a second copy
+        let mut ids = vec![simple, multi];
+        for _ in 0..2 {
+            let json = serde_json::to_string(&g.copy_nodes(&ids)).unwrap();
+            let preset: GraphPreset = serde_json::from_str(&json).unwrap();
+            ids = g.insert_nodes(NodeFragment::copying(&preset, RATE, SIZE).unwrap(), &[]);
+        }
+        let node = g.get_node(NodeIndex::new(ids[0] as usize)).unwrap();
+        let s = node.as_any().downcast_ref::<SimpleSamplerNode>().unwrap();
+        assert_eq!(s.get_sample_data_for_embedding(), (samples.clone(), 44100.0));
+        assert_eq!(s.root_note(), 50);
+        let node = g.get_node(NodeIndex::new(ids[1] as usize)).unwrap();
+        let m = node.as_any().downcast_ref::<MultiSamplerNode>().unwrap();
+        assert_eq!(m.get_layer_data(0), Some((samples, 44100.0)));
+        assert_eq!((m.get_layers_info()[0].key_min, m.get_layers_info()[0].key_max), (10, 90));
+
+        // Large samples stay out of the state that's queried to draw the graph
+        let p = g.to_preset("");
+        assert!(matches!(&p.nodes[0].sample_data, Some(SampleData::SimpleSampler { embedded_data: None, .. })));
+    }
+
+    /// Nodes pasted into a voice allocator sound: samplers used to lose their sample in each voice.
+    #[test]
+    fn sampler_plays_inside_a_voice_allocator() {
+        let mut va = VoiceAllocatorNode::new("VA", RATE, SIZE);
+        let g = va.template_graph_mut();
+        let cv = add(g, "MidiToCV");
+        let sampler = add(g, "SimpleSampler");
+        g.get_node_mut(NodeIndex::new(sampler as usize)).unwrap()
+            .as_any_mut().downcast_mut::<SimpleSamplerNode>().unwrap()
+            .set_sample(vec![0.5; 4800], RATE as f32);
+        wire(g, 0, 0, cv, 0);
+        wire(g, cv, 0, sampler, 0);
+        wire(g, cv, 1, sampler, 1);
+        wire(g, sampler, 0, 1, 0);
+        va.rebuild_voices();
+
+        let mut out = vec![0.0; SIZE];
+        let note = MidiEvent::note_on(Beats::ZERO, 0, 69, 100);
+        va.process(&[], &mut [&mut out], &[&[note]], &mut [], RATE);
+        assert!(out.iter().any(|s| s.abs() > 0.1));
+    }
+
+    #[test]
+    fn arpeggiator_drives_midi_nodes() {
+        let mut g = AudioGraph::new(RATE, SIZE);
+        let input = add(&mut g, "MidiInput");
+        let arp = add(&mut g, "Arpeggiator");
+        let cv = add(&mut g, "MidiToCV");
+        g.set_midi_target(NodeIndex::new(input as usize), true);
+        wire(&mut g, input, 0, arp, 0);
+        wire(&mut g, arp, 2, cv, 0);
+        let mut out = vec![0.0; SIZE];
+        g.process(&mut out, &[MidiEvent::note_on(Beats::ZERO, 0, 81, 100)], Beats::ZERO);
+        let gate = &g.get_graph_node(NodeIndex::new(cv as usize)).unwrap().output_buffers[1];
+        assert_eq!(gate[10], 1.0);
+        assert!(g.connect(NodeIndex::new(0), 0, NodeIndex::new(arp as usize), 1).is_err());
+    }
+
+    #[test]
+    fn arpeggiator_without_a_phase_runs_or_holds() {
+        // (timeline moving, setting, tempo, notes expected in 2 seconds)
+        for (playing, setting, bpm, expected) in [(false, 1.0, 120.0, 16), (true, 1.0, 120.0, 16), (false, 1.0, 60.0, 8), (false, 0.0, 120.0, 1)] {
+            let mut g = AudioGraph::new(RATE, SIZE);
+            g.set_tempo(bpm, 4);
+            let [input, arp] = ["MidiInput", "Arpeggiator"].map(|kind| add(&mut g, kind));
+            assert_eq!(get(&g, arp, 4), 1.0);
+            set(&mut g, arp, 4, setting);
+            set(&mut g, arp, 0, 1.0); // "All/Cycle" makes no difference without a phase
+            g.set_midi_target(NodeIndex::new(input as usize), true);
+            wire(&mut g, input, 0, arp, 0);
+
+            let chord = [60u8, 64, 67].map(|n| MidiEvent::note_on(Beats::ZERO, 0, n, 100));
+            let mut notes = 0;
+            for block in 0..187 {
+                let time = if playing { (block * SIZE) as f64 / RATE as f64 * bpm as f64 / 60.0 } else { 0.0 };
+                g.process(&mut vec![0.0; SIZE * 2], if block == 0 { &chord } else { &[] }, Beats(time));
+                let node = g.get_graph_node(NodeIndex::new(arp as usize)).unwrap();
+                notes += node.midi_output_buffers[0].iter().filter(|e| e.is_note_on()).count();
+            }
+            assert_eq!(notes, expected, "playing {playing}, setting {setting}, {bpm} bpm");
+        }
+    }
+
+    #[test]
+    fn arpeggiators_from_older_projects_still_hold() {
+        let mut g = AudioGraph::new(RATE, SIZE);
+        let arp = add(&mut g, "Arpeggiator");
+        let mut preset = g.to_preset("");
+        let reload = |p: &GraphPreset| get(&AudioGraph::from_preset(p, RATE, SIZE, None, None).unwrap(), arp, 4);
+        assert_eq!(reload(&preset), 1.0);
+        preset.nodes[0].parameters.remove(&4);
+        assert_eq!(reload(&preset), 0.0);
+    }
+
+    /// Every step must restart an envelope, through the arpeggiator's gate and through its MIDI.
+    #[test]
+    fn arpeggiator_restarts_envelopes_on_each_step() {
+        for (retrigger, expected) in [(1.0, 8), (0.0, 1)] {
+            for (via_midi, keys) in [(true, 3), (true, 1), (false, 3), (false, 1)] {
+                let mut g = AudioGraph::new(RATE, SIZE);
+                let [input, beat, arp, cv, adsr] =
+                    ["MidiInput", "Beat", "Arpeggiator", "MidiToCV", "ADSR"].map(|kind| add(&mut g, kind));
+                g.set_midi_target(NodeIndex::new(input as usize), true);
+                set(&mut g, arp, 3, retrigger);
+                wire(&mut g, input, 0, arp, 0);
+                wire(&mut g, beat, 1, arp, 1);
+                wire(&mut g, arp, 2, cv, 0);
+                if via_midi { wire(&mut g, cv, 1, adsr, 0) } else { wire(&mut g, arp, 1, adsr, 0) }
+
+                let chord: Vec<_> = [60u8, 64, 67][..keys].iter()
+                    .map(|&n| MidiEvent::note_on(Beats::ZERO, 0, n, 100)).collect();
+                let (mut pitches, mut attacks, mut level, mut rising) = (Vec::new(), 0, 0.0, false);
+                for block in 0..374 { // just under 4 seconds at 120 bpm: 8 quarter notes
+                    let mut out = vec![0.0; SIZE * 2];
+                    g.process(&mut out, if block == 0 { &chord } else { &[] }, Beats::ZERO);
+                    let output = |id: u32| &g.get_graph_node(NodeIndex::new(id as usize)).unwrap().output_buffers[0][..SIZE];
+                    pitches.extend_from_slice(output(cv));
+                    pitches.dedup();
+                    for &v in output(adsr) {
+                        if v > level + 1e-6 {
+                            attacks += !rising as u32;
+                            rising = true;
+                        } else if v < level - 1e-6 {
+                            rising = false;
+                        }
+                        level = v;
+                    }
+                }
+                assert_eq!(pitches.len(), if keys == 1 { 1 } else { 8 });
+                // With retrigger off, different MIDI notes are still separate notes
+                let expected = if via_midi && keys > 1 { 8 } else { expected };
+                assert_eq!(attacks, expected, "retrigger {retrigger}, via_midi {via_midi}, {keys} keys");
+            }
+        }
     }
 }

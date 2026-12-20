@@ -71,8 +71,9 @@ impl SimpleSamplerNode {
 
     /// Set the sample data (mono)
     pub fn set_sample(&mut self, data: Vec<f32>, sample_rate: f32) {
-        let mut sample = self.sample_data.lock().unwrap();
-        *sample = data;
+        // Replaced rather than overwritten, as clones of the node share the old data
+        self.sample_data = Arc::new(Mutex::new(data));
+        self.sample_path = None;
         self.sample_rate_original = sample_rate;
     }
 
@@ -94,6 +95,16 @@ impl SimpleSamplerNode {
     /// Get the currently loaded sample path
     pub fn get_sample_path(&self) -> Option<&str> {
         self.sample_path.as_deref()
+    }
+
+    /// Remember where sample data that was set directly came from
+    pub fn set_sample_path(&mut self, path: Option<String>) {
+        self.sample_path = path;
+    }
+
+    /// Number of samples loaded
+    pub fn sample_len(&self) -> usize {
+        self.sample_data.lock().unwrap().len()
     }
 
     /// Get the current sample data and sample rate (for preset embedding)
@@ -280,7 +291,17 @@ impl AudioNode for SimpleSamplerNode {
     }
 
     fn clone_node(&self) -> Box<dyn AudioNode> {
-        Box::new(Self::new(self.name.clone()))
+        Box::new(Self {
+            name: self.name.clone(),
+            sample_data: Arc::clone(&self.sample_data),
+            sample_rate_original: self.sample_rate_original,
+            sample_path: self.sample_path.clone(),
+            gain: self.gain,
+            loop_enabled: self.loop_enabled,
+            pitch_shift: self.pitch_shift,
+            root_note: self.root_note,
+            ..Self::new("")
+        })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

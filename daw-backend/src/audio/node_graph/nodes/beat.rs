@@ -46,6 +46,46 @@ impl BeatResolution {
     }
 }
 
+/// A position in beats that follows the timeline while playing, and runs on at the project tempo
+/// while stopped.
+pub struct BeatClock {
+    bpm: f32,
+    /// Playback time in beats, set by the graph before process()
+    playback_time: Beats,
+    /// Previous playback_time to detect paused state
+    prev_playback_time: Beats,
+    /// Free-running beat accumulator for when playback is stopped
+    free_run_time: Beats,
+}
+
+impl BeatClock {
+    pub fn new(bpm: f32) -> Self {
+        Self { bpm, playback_time: Beats::ZERO, prev_playback_time: Beats(-1.0), free_run_time: Beats::ZERO }
+    }
+
+    pub fn sync(&mut self, time: Beats, bpm: f32) {
+        self.playback_time = time;
+        self.bpm = bpm;
+    }
+
+    /// Advance by a block, returning the position in beats at its start and the beats per sample.
+    pub fn next_block(&mut self, frames: usize, sample_rate: u32) -> (f64, f64) {
+        // Detect paused: playback_time hasn't changed since last process()
+        let paused = self.playback_time == self.prev_playback_time;
+        self.prev_playback_time = self.playback_time;
+        let start = if paused { self.free_run_time } else { self.playback_time };
+
+        let beats_per_sample = self.bpm as f64 / 60.0 / sample_rate as f64;
+        // Always ticks, so it's ready when playback stops
+        self.free_run_time += Beats(frames as f64 * beats_per_sample);
+        (start.0, beats_per_sample)
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.bpm);
+    }
+}
+
 /// Beat clock node — generates tempo-synced CV signals.
 ///
 /// BPM and time signature are synced from the project document via SetTempo.
@@ -59,15 +99,9 @@ impl BeatResolution {
 /// - Gate: 1.0 for first half of each subdivision, 0.0 otherwise
 pub struct BeatNode {
     name: String,
-    bpm: f32,
+    clock: BeatClock,
     beats_per_bar: u32,
     resolution: BeatResolution,
-    /// Playback time in beats, set by the graph before process()
-    playback_time: Beats,
-    /// Previous playback_time to detect paused state
-    prev_playback_time: Beats,
-    /// Free-running beat accumulator for when playback is stopped
-    free_run_time: Beats,
     inputs: Vec<NodePort>,
     outputs: Vec<NodePort>,
     parameters: Vec<Parameter>,
@@ -90,24 +124,17 @@ impl BeatNode {
 
         Self {
             name: name.into(),
-            bpm: DEFAULT_BPM,
+            clock: BeatClock::new(DEFAULT_BPM),
             beats_per_bar: DEFAULT_BEATS_PER_BAR,
             resolution: BeatResolution::Quarter,
-            playback_time: Beats::ZERO,
-            prev_playback_time: Beats(-1.0),
-            free_run_time: Beats::ZERO,
             inputs,
             outputs,
             parameters,
         }
     }
 
-    pub fn set_playback_time(&mut self, time: Beats) {
-        self.playback_time = time;
-    }
-
-    pub fn set_tempo(&mut self, bpm: f32, beats_per_bar: u32) {
-        self.bpm = bpm;
+    pub fn sync(&mut self, time: Beats, bpm: f32, beats_per_bar: u32) {
+        self.clock.sync(time, bpm);
         self.beats_per_bar = beats_per_bar;
     }
 }
@@ -155,23 +182,13 @@ impl AudioNode for BeatNode {
             return;
         }
 
-        let bpm_cv = (self.bpm / 240.0).clamp(0.0, 1.0);
+        let bpm_cv = (self.clock.bpm / 240.0).clamp(0.0, 1.0);
         let len = outputs[0].len();
-        let sample_period = 1.0 / sample_rate as f64;
-
-        // Detect paused: playback_time hasn't changed since last process()
-        let paused = self.playback_time == self.prev_playback_time;
-        self.prev_playback_time = self.playback_time;
-
-        let beats_per_second = self.bpm as f64 / 60.0;
         let subs_per_beat = self.resolution.subdivisions_per_beat();
-
-        // Choose time source: timeline when playing, free-running when stopped
-        let base_time = if paused { self.free_run_time } else { self.playback_time };
+        let (start, beats_per_sample) = self.clock.next_block(len, sample_rate);
 
         for i in 0..len {
-            // base_time is already in beats; advance by beats_per_second per second
-            let beat_pos = base_time.0 + i as f64 * beats_per_second * sample_period;
+            let beat_pos = start + i as f64 * beats_per_sample;
 
             // Beat subdivision phase: 0→1 sawtooth
             let sub_phase = ((beat_pos * subs_per_beat) % 1.0) as f32;
@@ -187,15 +204,10 @@ impl AudioNode for BeatNode {
             outputs[2][i] = bar_phase;
             outputs[3][i] = gate;
         }
-
-        // Advance free-run time (always ticks, so it's ready when playback stops)
-        self.free_run_time += Beats(len as f64 * beats_per_second * sample_period);
     }
 
     fn reset(&mut self) {
-        self.playback_time = Beats::ZERO;
-        self.prev_playback_time = Beats(-1.0);
-        self.free_run_time = Beats::ZERO;
+        self.clock.reset();
     }
 
     fn node_type(&self) -> &str {
@@ -209,12 +221,9 @@ impl AudioNode for BeatNode {
     fn clone_node(&self) -> Box<dyn AudioNode> {
         Box::new(Self {
             name: self.name.clone(),
-            bpm: self.bpm,
+            clock: BeatClock::new(self.clock.bpm),
             beats_per_bar: self.beats_per_bar,
             resolution: self.resolution,
-            playback_time: Beats::ZERO,
-            prev_playback_time: Beats(-1.0),
-            free_run_time: Beats::ZERO,
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             parameters: self.parameters.clone(),

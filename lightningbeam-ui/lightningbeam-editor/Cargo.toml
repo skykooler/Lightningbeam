@@ -69,6 +69,15 @@ notify-rust = { workspace = true }
 # Debug overlay - memory tracking
 memory-stats = "1.1"
 
+[dev-dependencies]
+regex = "1"
+
+# Same versions as muda, for the native menu bar
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.2", features = ["NSString", "NSThread"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client   = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }

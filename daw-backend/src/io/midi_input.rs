@@ -29,8 +29,14 @@ impl MidiInputManager {
         // Wrap command producer in Arc<Mutex> for sharing across MIDI callbacks
         let shared_command_tx = Arc::new(Mutex::new(command_tx));
 
+        // One client is kept alive for the life of the app and reused by every scan. On macOS the
+        // MIDI server exits once an app disposes of its last client, after which every further
+        // attempt to create one in this process fails, so hot-plugged devices were never found.
+        let scanner = MidiInput::new("Lightningbeam")
+            .map_err(|e| format!("Failed to initialize MIDI input: {}", e))?;
+
         // Connect to all currently available devices
-        Self::connect_to_devices(&connections, &shared_command_tx, &active_track_id)?;
+        Self::connect_to_devices(&scanner, &connections, &shared_command_tx, &active_track_id)?;
 
         // Create the manager
         let manager = Self {
@@ -50,6 +56,7 @@ impl MidiInputManager {
 
                 // Try to connect to new devices
                 if let Err(e) = Self::connect_to_devices(
+                    &scanner,
                     &hotplug_connections,
                     &hotplug_command_tx,
                     &hotplug_active_id,
@@ -64,21 +71,18 @@ impl MidiInputManager {
 
     /// Connect to all available MIDI devices (skips already connected devices)
     fn connect_to_devices(
+        scanner: &MidiInput,
         connections: &Arc<Mutex<Vec<ActiveMidiConnection>>>,
         command_tx: &Arc<Mutex<rtrb::Producer<Command>>>,
         active_track_id: &Arc<Mutex<Option<TrackId>>>,
     ) -> Result<(), String> {
-        // Initialize MIDI input
-        let mut midi_in = MidiInput::new("Lightningbeam")
-            .map_err(|e| format!("Failed to initialize MIDI input: {}", e))?;
-
         // Get all available MIDI input ports
-        let ports = midi_in.ports();
+        let ports = scanner.ports();
 
         // Get list of currently available device names
         let mut available_devices = Vec::new();
         for port in &ports {
-            if let Ok(port_name) = midi_in.port_name(port) {
+            if let Ok(port_name) = scanner.port_name(port) {
                 available_devices.push(port_name);
             }
         }
@@ -104,7 +108,7 @@ impl MidiInputManager {
         // Store port info first
         let mut port_infos = Vec::new();
         for port in &ports {
-            if let Ok(port_name) = midi_in.port_name(port) {
+            if let Ok(port_name) = scanner.port_name(port) {
                 // Skip if already connected
                 if !connected_devices.contains(&port_name) {
                     port_infos.push((port.clone(), port_name));
@@ -123,9 +127,9 @@ impl MidiInputManager {
         for (port, port_name) in port_infos {
             println!("MIDI: Connecting to device: {}", port_name);
 
-            // Recreate MidiInput for this connection
-            midi_in = MidiInput::new("Lightningbeam")
-                .map_err(|e| format!("Failed to recreate MIDI input: {}", e))?;
+            // Connecting consumes the MidiInput, so each connection needs its own
+            let midi_in = MidiInput::new("Lightningbeam")
+                .map_err(|e| format!("Failed to create MIDI input: {}", e))?;
 
             let device_name = port_name.clone();
             let cmd_tx = command_tx.clone();

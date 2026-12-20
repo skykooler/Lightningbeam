@@ -1726,6 +1726,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "windows 0.62.2",
  "zip",
 ]
 
@@ -3678,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "lightningbeam-editor"
-version = "1.0.9-alpha"
+version = "1.0.10-alpha"
 dependencies = [
  "beamdsp",
  "bytemuck",
@@ -3702,10 +3703,14 @@ dependencies = [
  "memory-stats",
  "muda",
  "notify-rust",
+ "objc2 0.5.2",
+ "objc2-app-kit 0.2.2",
+ "objc2-foundation 0.2.2",
  "peniko",
  "petgraph 0.6.5",
  "pollster 0.3.0",
  "rayon",
+ "regex",
  "resvg 0.42.0",
  "rfd",
  "rtrb",
