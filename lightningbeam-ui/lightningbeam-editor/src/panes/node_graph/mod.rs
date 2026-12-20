@@ -2376,6 +2376,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             self.render_mobile(ui, rect, shared);
             return;
         }
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, false);
 
         // Poll oscilloscope data at ~20 FPS
         let has_oscilloscopes;
@@ -2521,35 +2522,16 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 
         // Allocate the rect and render the graph editor within it
         ui.scope_builder(egui::UiBuilder::new().max_rect(graph_rect), |ui| {
-            // Check for scroll input to override library's default zoom behavior
-            // Only handle scroll when mouse is over the node graph area
-            let pointer_over_graph = ui.rect_contains_pointer(rect);
-            let modifiers = ui.input(|i| i.modifiers);
-            let has_ctrl = modifiers.ctrl || modifiers.command;
-
-            // When ctrl is held, check for raw scroll events in the events list
-            let scroll_delta = if !pointer_over_graph {
-                egui::Vec2::ZERO
-            } else if has_ctrl {
-                // Sum up scroll events from the raw event list
-                ui.input(|i| {
-                    let mut total_scroll = egui::Vec2::ZERO;
-                    for event in &i.events {
-                        if let egui::Event::MouseWheel { delta, .. } = event {
-                            total_scroll += *delta;
-                        }
-                    }
-                    total_scroll
-                })
-            } else {
-                ui.input(|i| i.smooth_scroll_delta)
-            };
-            let has_scroll = scroll_delta != egui::Vec2::ZERO;
-
-
-            // Save current zoom to detect if library changed it
-            let zoom_before = self.state.pan_zoom.zoom;
-            let pan_before = self.state.pan_zoom.pan;
+            // Scroll pans, Ctrl/Cmd+scroll or pinch zooms. Done before drawing, so that the grid,
+            // nodes and scroll bars all agree.
+            if ui.rect_contains_pointer(graph_rect) {
+                self.state.pan_zoom.pan += crate::panes::scroll_pan_delta(ui);
+                let zoom_factor = crate::panes::scroll_zoom_factor(ui);
+                if zoom_factor != 1.0 {
+                    ui.set_clip_rect(graph_rect.intersect(ui.clip_rect())); // zooms about its centre
+                    self.state.zoom(ui, zoom_factor);
+                }
+            }
 
             // Populate sampler clip list and node backend ID map for bottom_ui()
             {
@@ -3256,33 +3238,6 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             }
 
-            // Override library's default scroll behavior:
-            // - Library uses scroll for zoom
-            // - We want: scroll = pan, ctrl+scroll = zoom
-            if has_scroll {
-                if has_ctrl {
-                    // Ctrl+scroll: zoom (explicitly handle it instead of relying on library)
-                    // First undo any zoom the library applied
-                    if self.state.pan_zoom.zoom != zoom_before {
-                        let undo_zoom = zoom_before / self.state.pan_zoom.zoom;
-                        self.state.zoom(ui, undo_zoom);
-                    }
-                    // Now apply zoom based on scroll
-                    let zoom_delta = (scroll_delta.y * 0.002).exp();
-                    self.state.zoom(ui, zoom_delta);
-                } else {
-                    // Scroll without ctrl: library zoomed, but we want pan instead
-                    // Undo the zoom and apply pan
-                    if self.state.pan_zoom.zoom != zoom_before {
-                        // Library changed zoom - revert it
-                        let undo_zoom = zoom_before / self.state.pan_zoom.zoom;
-                        self.state.zoom(ui, undo_zoom);
-                    }
-                    // Apply pan
-                    self.state.pan_zoom.pan = pan_before + scroll_delta;
-                }
-            }
-
             // Draw menu button in top-left corner
             let button_pos = rect.min + egui::vec2(8.0, 8.0);
             ui.scope_builder(
@@ -3296,6 +3251,32 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             );
         });
 
+        // Scroll bars span all the nodes, in graph coordinates that don't change while panning
+        let pan = self.state.pan_zoom.pan;
+        let nodes = self
+            .last_node_rects
+            .values()
+            .copied()
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(egui::Rect::from_min_size(graph_rect.min + pan, egui::Vec2::ZERO))
+            .translate(-graph_rect.min.to_vec2() - pan);
+        let axis = |range: egui::Rangef, pan: f32, visible: f32| {
+            crate::widgets::ScrollAxis::with_margin((range.min as f64, range.max as f64), -pan as f64, visible as f64)
+        };
+        let (new_x, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((_path, "node_graph")),
+            graph_rect,
+            axis(nodes.x_range(), pan.x, graph_rect.width()),
+            axis(nodes.y_range(), pan.y, graph_rect.height()),
+        );
+        if let Some(x) = new_x {
+            self.state.pan_zoom.pan.x = -x as f32;
+        }
+        if let Some(y) = new_y {
+            self.state.pan_zoom.pan.y = -y as f32;
+        }
+
         // TODO: Handle node responses and sync with backend
     }
 
@@ -3307,5 +3288,107 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
 impl Default for NodeGraphPane {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod pan_tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, Modifiers, PointerButton, Pos2, Vec2};
+
+    const ON_NODE: Pos2 = pos2(130.0, 112.0);
+    const ON_BACKGROUND: Pos2 = pos2(600.0, 450.0);
+
+    /// Drag by (60, 40) and return how far the view panned and the node moved.
+    fn drag(from: Pos2, button: PointerButton, modifiers: Modifiers) -> (Vec2, Vec2) {
+        let ctx = egui::Context::default();
+        let mut state: GraphEditorState<NodeData, DataType, ValueType, NodeTemplate, GraphState> =
+            GraphEditorState::new(1.0);
+        let mut user = GraphState::default();
+        let template = NodeTemplate::Oscillator;
+        let node = state.graph.add_node(
+            template.node_graph_label(&mut user),
+            template.user_data(&mut user),
+            |graph, id| template.build_node(graph, &mut user, id),
+        );
+        state.node_positions.insert(node, pos2(100.0, 100.0));
+        state.node_order.push(node);
+
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    state.draw_graph_editor(ui, AllNodeTemplates, &mut user, Vec::default());
+                });
+            });
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, button, pressed, modifiers };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![press(from, true)]);
+        for step in 1..=4 {
+            frame(vec![Event::PointerMoved(from + vec2(15.0, 10.0) * step as f32)]);
+        }
+        frame(vec![press(from + vec2(60.0, 40.0), false)]);
+        frame(vec![]);
+        (state.pan_zoom.pan, state.node_positions[node] - pos2(100.0, 100.0))
+    }
+
+    #[test]
+    fn alt_or_middle_drag_pans_from_anywhere() {
+        for (button, modifiers) in [
+            (PointerButton::Primary, Modifiers::ALT),
+            (PointerButton::Middle, Modifiers::NONE),
+        ] {
+            for from in [ON_NODE, ON_BACKGROUND] {
+                let (pan, moved) = drag(from, button, modifiers);
+                assert_eq!(pan, vec2(60.0, 40.0), "{button:?} {modifiers:?} from {from:?}");
+                assert_eq!(moved, Vec2::ZERO, "{button:?} {modifiers:?} from {from:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_drag_moves_nodes_and_never_pans() {
+        assert_eq!(drag(ON_NODE, PointerButton::Primary, Modifiers::NONE), (Vec2::ZERO, vec2(60.0, 40.0)));
+        assert_eq!(drag(ON_BACKGROUND, PointerButton::Primary, Modifiers::NONE), (Vec2::ZERO, Vec2::ZERO));
+    }
+    /// Scroll one wheel notch; returns the total pan and zoom applied over the following frames.
+    fn wheel(modifiers: Modifiers) -> (Vec2, f32) {
+        let ctx = egui::Context::default();
+        let (mut pan, mut zoom) = (Vec2::ZERO, 1.0);
+        for n in 0..60 {
+            let notch = Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), modifiers };
+            let input = egui::RawInput {
+                time: Some(n as f64 / 60.0),
+                modifiers,
+                events: if n == 1 { vec![notch] } else { vec![] },
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    pan += crate::panes::scroll_pan_delta(ui);
+                    zoom *= crate::panes::scroll_zoom_factor(ui);
+                });
+            });
+        }
+        (pan, zoom)
+    }
+
+    #[test]
+    fn wheel_pans_or_zooms_but_never_both() {
+        let (pan, zoom) = wheel(Modifiers::NONE);
+        assert!(pan.x == 0.0 && pan.y > 30.0 && zoom == 1.0, "{pan:?} {zoom}");
+        let (pan, zoom) = wheel(Modifiers::SHIFT);
+        assert!(pan.x > 30.0 && pan.y == 0.0 && zoom == 1.0, "{pan:?} {zoom}");
+        for ctrl in [Modifiers::CTRL, Modifiers::COMMAND, Modifiers::CTRL | Modifiers::COMMAND] {
+            let (pan, zoom) = wheel(ctrl);
+            assert!(pan == Vec2::ZERO && (1.1..1.4).contains(&zoom), "{ctrl:?} {pan:?} {zoom}");
+        }
     }
 }

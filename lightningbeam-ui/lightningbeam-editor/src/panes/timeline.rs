@@ -4749,13 +4749,13 @@ impl TimelinePane {
             return;
         }
 
-        let alt_held = ui.input(|i| i.modifiers.alt);
-        let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        // Alt+drag or middle-drag pans, so neither may select, drag clips or scrub
+        let pan_held = super::pan_drag_held(ui);
         let shift_held = ui.input(|i| i.modifiers.shift);
 
         // Handle clip instance selection by clicking on clip rectangles
         let mut clicked_clip_instance = false;
-        if response.clicked() && !alt_held {
+        if response.clicked() && !pan_held {
             if let Some(pos) = response.interact_pointer_pos() {
                 // Check if click is in content area (not ruler or header column)
                 if pos.y >= header_rect.min.y && pos.x >= content_rect.min.x {
@@ -4843,7 +4843,7 @@ impl TimelinePane {
         let primary_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
 
         // Handle layer header selection on mousedown (immediate, not on release)
-        if primary_pressed && !alt_held && !self.layer_control_clicked {
+        if primary_pressed && !pan_held && !self.layer_control_clicked {
             if let Some(pos) = pointer_pos {
                 if header_rect.contains(pos) {
                     let relative_y = pos.y - header_rect.min.y + self.viewport_scroll_y;
@@ -5067,7 +5067,7 @@ impl TimelinePane {
         }
 
         // Handle clip dragging (only if not panning or scrubbing)
-        if !alt_held && !self.is_scrubbing && !self.is_panning {
+        if !pan_held && !self.is_scrubbing && !self.is_panning {
             if response.drag_started() {
                 // Use cached mousedown position for edge detection
                 if let Some(mousedown_pos) = self
@@ -5496,7 +5496,7 @@ impl TimelinePane {
         }
 
         // Handle layer selection by clicking on layer header or content (only if no clip was clicked)
-        if response.clicked() && !alt_held && !clicked_clip_instance {
+        if response.clicked() && !pan_held && !clicked_clip_instance {
             if let Some(pos) = response.interact_pointer_pos() {
                 // Check if click is in header or content area (not ruler)
                 if pos.y >= header_rect.min.y {
@@ -5540,7 +5540,7 @@ impl TimelinePane {
         // Click a keyframe diamond → snap the playhead exactly to that keyframe.
         // (Hit targets come from the previous frame's render_layers; diamonds don't
         // move between frames, so a click lands on the right one.)
-        if response.clicked() && !alt_held {
+        if response.clicked() && !pan_held {
             if let Some(pos) = response.interact_pointer_pos() {
                 if let Some(&(_, kf_time)) =
                     self.keyframe_diamond_hits.iter().find(|(r, _)| r.contains(pos))
@@ -5587,7 +5587,7 @@ impl TimelinePane {
 
         if cycle_armed {
             // Begin: press inside the lane. Three-zone hit test picks resize / move / draw-new.
-            if self.cycle_drag.is_none() && !alt_held && !self.is_panning && primary_pressed {
+            if self.cycle_drag.is_none() && !pan_held && !self.is_panning && primary_pressed {
                 if let Some(pos) = interact_pos.filter(|p| cycle_lane.contains(*p)) {
                     let beat = self.x_to_beats_cycle_snapped(pos.x - content_rect.min.x, document);
                     self.cycle_drag =
@@ -5673,7 +5673,7 @@ impl TimelinePane {
         }) && self.cycle_drag.is_none();
 
         // Start scrubbing if cursor is over ruler and we click/drag
-        if cursor_over_ruler && !alt_held && (response.clicked() || (response.dragged() && !self.is_panning)) {
+        if cursor_over_ruler && !pan_held && (response.clicked() || (response.dragged() && !self.is_panning)) {
             if let Some(pos) = response.interact_pointer_pos() {
                 let x = (pos.x - content_rect.min.x).max(0.0);
                 let new_time = self.snap_to_grid(self.x_to_time(x).max(0.0), document.tempo_map(), &document.time_signature, document.framerate, SNAP_PX_FINE);
@@ -5703,17 +5703,12 @@ impl TimelinePane {
             self.is_scrubbing = false;
         }
 
-        // Distinguish between mouse wheel (discrete) and trackpad (smooth)
         // Only handle scroll when mouse is over the timeline area
-        let mut handled = false;
         let pointer_over_timeline = response.hovered() || ui.rect_contains_pointer(header_rect);
 
-        // Unified pinch / Ctrl+scroll time-zoom: `zoom_delta()` folds in touch-pinch (on device) AND
-        // Ctrl+wheel/trackpad (on desktop). Multiplicative factor (1.0 = no change); apply_zoom_at_point
-        // wants an additive delta. This is the single path for factor-zoom — the raw MouseWheel branch
-        // below only handles plain (non-Ctrl) mouse-wheel zoom and non-Ctrl trackpad pan.
+        // Pinch or Ctrl/Cmd+scroll zooms. apply_zoom_at_point wants an additive delta.
         if pointer_over_timeline {
-            let zoom_factor = ui.input(|i| i.zoom_delta());
+            let zoom_factor = super::scroll_zoom_factor(ui);
             if (zoom_factor - 1.0).abs() > f32::EPSILON {
                 let center_x = ui
                     .input(|i| i.multi_touch().map(|m| m.center_pos.x))
@@ -5723,33 +5718,9 @@ impl TimelinePane {
             }
         }
 
-        if pointer_over_timeline { ui.input(|i| {
-            for event in &i.raw.events {
-                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event {
-                    match unit {
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                            // Plain mouse wheel zooms; Ctrl+wheel handled above via zoom_delta().
-                            // Consume the event either way so the pan fallback doesn't also fire.
-                            if !(ctrl_held || modifiers.ctrl) {
-                                self.apply_zoom_at_point(delta.y * 0.005, mouse_x);
-                            }
-                            handled = true;
-                        }
-                        egui::MouseWheelUnit::Point => {
-                            // Trackpad: Ctrl-zoom handled above (consume it); non-Ctrl falls through
-                            // to scroll_delta panning below.
-                            if ctrl_held || modifiers.ctrl {
-                                handled = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }); }
-
-        // Handle scroll_delta for trackpad panning (when Ctrl not held)
-        if pointer_over_timeline && !handled {
-            let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+        // Plain scrolling pans
+        if pointer_over_timeline {
+            let scroll_delta = super::scroll_pan_delta(ui);
             if scroll_delta.x.abs() > 0.0 || scroll_delta.y.abs() > 0.0 {
                 // Horizontal scroll: pan timeline (inverted: positive delta scrolls left/earlier in time)
                 let delta_time = scroll_delta.x / self.pixels_per_second;
@@ -5760,8 +5731,8 @@ impl TimelinePane {
             }
         }
 
-        // Handle panning with Alt+Drag (timeline scrolls left/right, layers scroll up/down)
-        if alt_held && response.dragged() && !self.is_scrubbing {
+        // Handle panning with Alt+Drag or middle-drag (timeline scrolls left/right, layers scroll up/down)
+        if pan_held && response.dragged() && !self.is_scrubbing {
             if let Some(last_pos) = self.last_pan_pos {
                 if let Some(current_pos) = response.interact_pointer_pos() {
                     let delta = current_pos - last_pos;
@@ -6210,6 +6181,8 @@ impl PaneRenderer for TimelinePane {
         _path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
+
         // Reset layer control click flag at start of frame
         self.layer_control_clicked = false;
 
@@ -6588,6 +6561,30 @@ impl PaneRenderer for TimelinePane {
             }
         }
         ui.set_clip_rect(original_clip_rect);
+
+        // Leave half a view past the last clip, so there's room to add more
+        let visible_time = (content_rect.width() / self.pixels_per_second) as f64;
+        let (new_time, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((_path, "timeline")),
+            content_rect,
+            crate::widgets::ScrollAxis {
+                content: (0.0, self.duration + visible_time / 2.0),
+                start: self.viewport_start_time,
+                visible: visible_time,
+            },
+            crate::widgets::ScrollAxis {
+                content: (0.0, (layer_count as f32 * LAYER_HEIGHT) as f64),
+                start: self.viewport_scroll_y as f64,
+                visible: content_rect.height() as f64,
+            },
+        );
+        if let Some(time) = new_time {
+            self.viewport_start_time = time;
+        }
+        if let Some(y) = new_y {
+            self.viewport_scroll_y = y as f32;
+        }
 
         // Context menu: detect right-click on clips or empty timeline space (desktop only — mobile
         // uses the long-press menu below).

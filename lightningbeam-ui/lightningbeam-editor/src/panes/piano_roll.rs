@@ -150,6 +150,8 @@ pub struct PianoRollPane {
     // Auto-scroll
     auto_scroll_enabled: bool,
     user_scrolled_since_play: bool,
+    /// An Alt+drag that started on empty grid (on a note, Alt+drag bends its pitch)
+    alt_panning: bool,
 
     // Resolved note cache — tracks when to invalidate
     cached_clip_id: Option<u32>,
@@ -211,6 +213,7 @@ impl PianoRollPane {
             preview_start_time: 0.0,
             auto_scroll_enabled: true,
             user_scrolled_since_play: false,
+            alt_panning: false,
             cached_clip_id: None,
             spectrogram_gamma: 0.8,
             header_vel: 100.0,
@@ -245,6 +248,50 @@ impl PianoRollPane {
         let new_mouse_x = self.time_to_x(time_at_mouse, grid_rect);
         let time_delta = (new_mouse_x - mouse_x) / self.pixels_per_second;
         self.viewport_start_time = (self.viewport_start_time + time_delta as f64).max(0.0);
+    }
+
+    fn show_scrollbars(
+        &mut self,
+        ui: &egui::Ui,
+        scrollbars: &crate::widgets::CanvasScrollbars,
+        path: &NodePath,
+        view: Rect,
+        content_end: f64,
+    ) {
+        use crate::widgets::ScrollAxis;
+        // Leave half a view past the last clip
+        let visible_time = (view.width() / self.pixels_per_second) as f64;
+        let (new_time, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((path, "piano_roll")),
+            view,
+            ScrollAxis {
+                content: (0.0, content_end + visible_time / 2.0),
+                start: self.viewport_start_time,
+                visible: visible_time,
+            },
+            ScrollAxis {
+                content: (0.0, ((MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height) as f64),
+                start: self.scroll_y as f64,
+                visible: view.height() as f64,
+            },
+        );
+        if let Some(time) = new_time {
+            self.viewport_start_time = time;
+            self.user_scrolled_since_play = true;
+        }
+        if let Some(y) = new_y {
+            self.scroll_y = y as f32;
+        }
+    }
+
+    /// Move the view with the pointer during a pan drag
+    fn pan_by(&mut self, delta: egui::Vec2, view_height: f32) {
+        self.viewport_start_time =
+            (self.viewport_start_time - (delta.x / self.pixels_per_second) as f64).max(0.0);
+        let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_height;
+        self.scroll_y = (self.scroll_y - delta.y).clamp(0.0, max_scroll.max(0.0));
+        self.user_scrolled_since_play = true;
     }
 
     fn note_to_y(&self, note: u8, rect: Rect) -> f32 {
@@ -387,6 +434,7 @@ impl PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
         // Landscape mobile: a Keys/Notes toggle bar switches this pane between the full keyboard and
@@ -404,6 +452,7 @@ impl PianoRollPane {
                 return;
             }
         }
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
 
         let keyboard_rect = Rect::from_min_size(rect.min, vec2(KEYBOARD_WIDTH, rect.height()));
         let grid_rect = Rect::from_min_max(
@@ -602,6 +651,9 @@ impl PianoRollPane {
 
         // Render keyboard on top (so it overlaps grid content at boundary)
         self.render_keyboard(&painter, keyboard_rect);
+
+        let content_end = clip_data.iter().map(|c| c.1 + c.3).fold(0.0, f64::max);
+        self.show_scrollbars(ui, &scrollbars, path, grid_rect, content_end);
     }
 
     /// Portrait mobile "Synthesia" view — ONE unified instrument surface: an instrument header on
@@ -1478,53 +1530,21 @@ impl PianoRollPane {
 
         // Scroll/zoom handling
         if let Some(hover_pos) = response.hover_pos() {
-            let mut zoom_handled = false;
-
-            // Check raw mouse wheel events to distinguish mouse wheel from trackpad
-            let raw_wheel = ui.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
-                        Some((*unit, *delta, *modifiers))
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some((unit, delta, modifiers)) = raw_wheel {
-                match unit {
-                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                        // Mouse wheel: always zoom horizontally
-                        let zoom_delta = delta.y * 0.005;
-                        self.apply_zoom_at_point(zoom_delta, hover_pos.x, grid_rect);
-                        self.user_scrolled_since_play = true;
-                        zoom_handled = true;
-                    }
-                    egui::MouseWheelUnit::Point => {
-                        if ctrl_held || modifiers.ctrl {
-                            // Trackpad + Ctrl: zoom
-                            let zoom_delta = delta.y * 0.005;
-                            self.apply_zoom_at_point(zoom_delta, hover_pos.x, grid_rect);
-                            self.user_scrolled_since_play = true;
-                            zoom_handled = true;
-                        }
-                    }
-                }
+            let zoom_factor = super::scroll_zoom_factor(ui);
+            if zoom_factor != 1.0 {
+                self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, grid_rect);
+                self.user_scrolled_since_play = true;
             }
 
-            // Trackpad panning (smooth scroll without Ctrl)
-            if !zoom_handled {
-                let scroll = ui.input(|i| i.smooth_scroll_delta);
-                if scroll.x.abs() > 0.0 {
-                    self.viewport_start_time -= (scroll.x / self.pixels_per_second) as f64;
-                    self.viewport_start_time = self.viewport_start_time.max(0.0);
-                    self.user_scrolled_since_play = true;
-                }
-                if scroll.y.abs() > 0.0 {
-                    self.scroll_y -= scroll.y;
-                    let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - grid_rect.height();
-                    self.scroll_y = self.scroll_y.clamp(0.0, max_scroll.max(0.0));
-                }
+            let scroll = super::scroll_pan_delta(ui);
+            if scroll.x != 0.0 {
+                self.viewport_start_time =
+                    (self.viewport_start_time - (scroll.x / self.pixels_per_second) as f64).max(0.0);
+                self.user_scrolled_since_play = true;
+            }
+            if scroll.y != 0.0 {
+                let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - grid_rect.height();
+                self.scroll_y = (self.scroll_y - scroll.y).clamp(0.0, max_scroll.max(0.0));
             }
         }
 
@@ -1588,7 +1608,9 @@ impl PianoRollPane {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if full_rect.contains(pos) {
                     let in_grid = pos.x >= grid_rect.min.x;
-                    if in_grid {
+                    if in_grid && alt_held && self.hit_test_note(pos, grid_rect, shared, clip_data).is_none() {
+                        self.alt_panning = true;
+                    } else if in_grid {
                         self.on_grid_press(pos, grid_rect, shift_held, ctrl_held, alt_held, now, shared, clip_data);
                     } else {
                         // Keyboard click - preview note (hold until mouse-up)
@@ -1599,8 +1621,15 @@ impl PianoRollPane {
             }
         }
 
+        let panning = self.alt_panning || ui.input(|i| i.pointer.middle_down());
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.alt_panning = false;
+        }
+
         // Ongoing drag (uses egui's movement threshold)
-        if let Some(pos) = response.interact_pointer_pos() {
+        if panning && response.dragged() {
+            self.pan_by(ui.input(|i| i.pointer.delta()), grid_rect.height());
+        } else if let Some(pos) = response.interact_pointer_pos() {
             if response.dragged() {
                 self.on_grid_drag(pos, grid_rect, now, shared, clip_data);
             }
@@ -1612,7 +1641,9 @@ impl PianoRollPane {
         }
 
         // Update cursor
-        if matches!(self.drag_mode, Some(DragMode::PitchBend { .. })) {
+        if panning && response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if matches!(self.drag_mode, Some(DragMode::PitchBend { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if let Some(hover_pos) = response.hover_pos() {
             if hover_pos.x >= grid_rect.min.x {
@@ -2416,8 +2447,10 @@ impl PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
         let keyboard_rect = Rect::from_min_size(rect.min, vec2(KEYBOARD_WIDTH, rect.height()));
         let view_rect = Rect::from_min_max(
             pos2(rect.min.x + KEYBOARD_WIDTH, rect.min.y),
@@ -2538,51 +2571,26 @@ impl PianoRollPane {
 
         // Handle scroll/zoom
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        if response.dragged() && super::pan_drag_held(ui) {
+            self.pan_by(ui.input(|i| i.pointer.delta()), view_rect.height());
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         if let Some(hover_pos) = response.hover_pos() {
-            let ctrl_held = ui.input(|i| i.modifiers.ctrl);
-            let mut zoom_handled = false;
-
-            let raw_wheel = ui.input(|i| {
-                i.events.iter().find_map(|e| {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
-                        Some((*unit, *delta, *modifiers))
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some((unit, delta, modifiers)) = raw_wheel {
-                match unit {
-                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                        let zoom_delta = delta.y * 0.005;
-                        self.apply_zoom_at_point(zoom_delta, hover_pos.x, view_rect);
-                        self.user_scrolled_since_play = true;
-                        zoom_handled = true;
-                    }
-                    egui::MouseWheelUnit::Point => {
-                        if ctrl_held || modifiers.ctrl {
-                            let zoom_delta = delta.y * 0.005;
-                            self.apply_zoom_at_point(zoom_delta, hover_pos.x, view_rect);
-                            self.user_scrolled_since_play = true;
-                            zoom_handled = true;
-                        }
-                    }
-                }
+            let zoom_factor = super::scroll_zoom_factor(ui);
+            if zoom_factor != 1.0 {
+                self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, view_rect);
+                self.user_scrolled_since_play = true;
             }
 
-            if !zoom_handled {
-                let scroll = ui.input(|i| i.smooth_scroll_delta);
-                if scroll.x.abs() > 0.0 {
-                    self.viewport_start_time -= (scroll.x / self.pixels_per_second) as f64;
-                    self.viewport_start_time = self.viewport_start_time.max(0.0);
-                    self.user_scrolled_since_play = true;
-                }
-                if scroll.y.abs() > 0.0 {
-                    self.scroll_y -= scroll.y;
-                    let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_rect.height();
-                    self.scroll_y = self.scroll_y.clamp(0.0, max_scroll.max(0.0));
-                }
+            let scroll = super::scroll_pan_delta(ui);
+            if scroll.x != 0.0 {
+                self.viewport_start_time =
+                    (self.viewport_start_time - (scroll.x / self.pixels_per_second) as f64).max(0.0);
+                self.user_scrolled_since_play = true;
+            }
+            if scroll.y != 0.0 {
+                let max_scroll = (MAX_NOTE - MIN_NOTE + 1) as f32 * self.note_height - view_rect.height();
+                self.scroll_y = (self.scroll_y - scroll.y).clamp(0.0, max_scroll.max(0.0));
             }
         }
 
@@ -2592,6 +2600,9 @@ impl PianoRollPane {
 
         // Keyboard on top (same as MIDI mode)
         self.render_keyboard(&painter, keyboard_rect);
+
+        let content_end = clip_infos.iter().map(|c| c.1 + c.3).fold(0.0, f64::max);
+        self.show_scrollbars(ui, &scrollbars, path, view_rect, content_end);
 
         // Auto-scroll during playback: pin playhead to center of viewport
         if *shared.is_playing && self.auto_scroll_enabled && !self.user_scrolled_since_play {
@@ -2826,7 +2837,7 @@ impl PaneRenderer for PianoRollPane {
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
-        _path: &NodePath,
+        path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
         // Determine mode based on active layer type
@@ -2841,8 +2852,8 @@ impl PaneRenderer for PianoRollPane {
         });
 
         match mode {
-            Some(AudioLayerType::Midi) => self.render_midi_mode(ui, rect, shared),
-            Some(AudioLayerType::Sampled) => self.render_spectrogram_mode(ui, rect, shared),
+            Some(AudioLayerType::Midi) => self.render_midi_mode(ui, rect, path, shared),
+            Some(AudioLayerType::Sampled) => self.render_spectrogram_mode(ui, rect, path, shared),
             None => self.render_empty_state(ui, rect),
         }
     }

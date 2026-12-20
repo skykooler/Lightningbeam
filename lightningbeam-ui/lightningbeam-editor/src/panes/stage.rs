@@ -11357,8 +11357,6 @@ impl StagePane {
             return;
         }
 
-        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-
         // Source input from synthetic (replay) or real UI
         #[cfg(debug_assertions)]
         let (world_pos, alt_held, ctrl_held, shift_held, drag_started, dragged, drag_stopped) = if let Some(syn) = &synthetic_input {
@@ -11720,12 +11718,8 @@ impl StagePane {
 
         // Skip real scroll/zoom/pan input during replay
         if !is_replaying {
-            // Unified pinch / Ctrl+scroll zoom: `zoom_delta()` folds in touch-pinch (on device) AND
-            // Ctrl+wheel/trackpad (on desktop). It's a multiplicative factor (1.0 = no change);
-            // `apply_zoom_at_point` wants an additive delta (new = old * (1 + delta)). This is the
-            // single path for factor-zoom — the raw MouseWheel branch below only handles plain
-            // (non-Ctrl) mouse-wheel zoom and non-Ctrl trackpad pan.
-            let zoom_factor = ui.input(|i| i.zoom_delta());
+            // Pinch or Ctrl/Cmd+scroll zooms. `apply_zoom_at_point` wants an additive delta.
+            let zoom_factor = super::scroll_zoom_factor(ui);
             if (zoom_factor - 1.0).abs() > f32::EPSILON {
                 let center = ui
                     .input(|i| i.multi_touch().map(|m| m.center_pos))
@@ -11734,38 +11728,8 @@ impl StagePane {
                 self.apply_zoom_at_point(zoom_factor - 1.0, center);
             }
 
-            // Distinguish between mouse wheel (discrete) and trackpad (smooth)
-            let mut handled = false;
-            ui.input(|i| {
-                for event in &i.raw.events {
-                    if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event {
-                        match unit {
-                            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                                // Plain mouse wheel zooms; Ctrl+wheel was already handled above via
-                                // zoom_delta(). Consume the event either way so the pan fallback
-                                // below doesn't also fire.
-                                if !(ctrl_held || modifiers.ctrl) {
-                                    self.apply_zoom_at_point(delta.y * 0.005, mouse_canvas_pos);
-                                }
-                                handled = true;
-                            }
-                            egui::MouseWheelUnit::Point => {
-                                // Trackpad: Ctrl-zoom handled above (consume it); non-Ctrl falls
-                                // through to scroll_delta panning.
-                                if ctrl_held || modifiers.ctrl {
-                                    handled = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Handle scroll_delta for trackpad panning (when Ctrl not held)
-            if !handled && (scroll_delta.x.abs() > 0.0 || scroll_delta.y.abs() > 0.0) {
-                self.pan_offset.x += scroll_delta.x;
-                self.pan_offset.y += scroll_delta.y;
-            }
+            // Plain scrolling pans
+            self.pan_offset += super::scroll_pan_delta(ui);
 
             // Middle-mouse drag pans, independent of the stage's own drag sense.
             let middle_down = ui.input(|i| i.pointer.middle_down());
@@ -12294,6 +12258,8 @@ impl PaneRenderer for StagePane {
         _path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
+
         // Store viewport rect for zoom-to-fit calculation
         self.last_viewport_rect = Some(rect);
 
@@ -13169,6 +13135,27 @@ impl PaneRenderer for StagePane {
                     painter.line_segment([src_screen + egui::vec2(0.0, gap), src_screen + egui::vec2(0.0, arm)], s);
                 }
             }
+        }
+
+        let (doc_width, doc_height) = {
+            let document = shared.action_executor.document();
+            (document.width, document.height)
+        };
+        let axis = |doc_size: f64, pan: f32, visible: f32| {
+            crate::widgets::ScrollAxis::with_margin((0.0, doc_size * self.zoom as f64), -pan as f64, visible as f64)
+        };
+        let (new_x, new_y) = scrollbars.show(
+            ui,
+            ui.id().with((_path, "stage")),
+            rect,
+            axis(doc_width, self.pan_offset.x, rect.width()),
+            axis(doc_height, self.pan_offset.y, rect.height()),
+        );
+        if let Some(x) = new_x {
+            self.pan_offset.x = -x as f32;
+        }
+        if let Some(y) = new_y {
+            self.pan_offset.y = -y as f32;
         }
 
         // Set custom tool cursor when pointer is over the stage canvas.

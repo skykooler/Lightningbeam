@@ -138,21 +138,13 @@ where
         prepend_responses: Vec<NodeResponse<UserResponse, NodeData>>,
     ) -> GraphResponse<UserResponse, NodeData> {
         ui.set_clip_rect(ui.max_rect());
-        let clip_rect = ui.clip_rect();
         // Zoom may have never taken place, so ensure we use parent style
         if !self.pan_zoom.started {
             self.zoom(ui, 1.0);
             self.pan_zoom.started = true;
         }
 
-        // Zoom only within area where graph is shown
-        if ui.rect_contains_pointer(clip_rect) {
-            let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_delta != 0.0 {
-                let zoom_delta = (scroll_delta * 0.002).exp();
-                self.zoom(ui, zoom_delta);
-            }
-        }
+        // Scrolling and zooming are left to the caller, via `pan_zoom.pan` and `zoom()`
 
         // Render graph zoomed
         let zoomed_style = self.pan_zoom.zoomed_style.clone();
@@ -268,8 +260,33 @@ where
             }
             .show(&self.pan_zoom, ui, user_state);
 
-            // Actions executed later
-            delayed_responses.extend(responses);
+            // Middle-dragging a node pans the graph instead of moving the node
+            for response in responses {
+                match response {
+                    NodeResponse::MoveNode { drag_delta, .. }
+                        if ui.input(|i| i.pointer.middle_down()) =>
+                    {
+                        self.pan_zoom.pan += drag_delta;
+                    }
+                    // Actions executed later
+                    response => delayed_responses.push(response),
+                }
+            }
+        }
+
+        // Alt+drag pans from anywhere, for mice and touchpads with no middle button or sideways
+        // scrolling. While Alt is held this covers the nodes so they don't take the drag.
+        let pan_id = ui.id().with("alt_pan");
+        if ui.ctx().is_being_dragged(pan_id)
+            || (ui.input(|i| i.modifiers.alt) && self.connection_in_progress.is_none())
+        {
+            let pan = ui.interact(editor_rect, pan_id, Sense::drag());
+            if pan.dragged() {
+                self.pan_zoom.pan += pan.drag_delta();
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if pan.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
         }
 
         /* Draw the node finder, if open */

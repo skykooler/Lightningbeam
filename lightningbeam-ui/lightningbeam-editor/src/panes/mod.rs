@@ -96,6 +96,33 @@ impl Default for ColorMode {
 
 /// Helper functions for layer/clip type matching and creation
 
+/// How far to pan for scrolling this frame. Scrolling only ever pans; with Ctrl/Cmd held it zooms
+/// instead (see [`scroll_zoom_factor`]). egui has already made Shift horizontal and Alt vertical.
+pub fn scroll_pan_delta(ui: &egui::Ui) -> egui::Vec2 {
+    ui.input(|i| {
+        if i.modifiers.ctrl || i.modifiers.command { egui::Vec2::ZERO } else { i.smooth_scroll_delta }
+    })
+}
+
+/// Zoom factor for this frame from pinching or Ctrl/Cmd+scroll (1.0 = no change).
+pub fn scroll_zoom_factor(ui: &egui::Ui) -> f32 {
+    ui.input(|i| {
+        if i.modifiers.ctrl && !i.modifiers.command {
+            // macOS: egui only zooms on Cmd, but accept Ctrl as on other platforms
+            i.zoom_delta() * (i.smooth_scroll_delta.y / 200.0).exp()
+        } else {
+            i.zoom_delta()
+        }
+    })
+}
+
+/// Whether a drag right now should pan the view: Alt+drag, or a middle-button drag.
+///
+/// Every canvas pane needs a drag gesture, as many mice and touchpads can't scroll sideways.
+pub fn pan_drag_held(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.modifiers.alt || i.pointer.middle_down())
+}
+
 /// Check if a clip type matches a layer type
 pub fn layer_matches_clip_type(layer: &lightningbeam_core::layer::AnyLayer, clip_type: DragClipType) -> bool {
     use lightningbeam_core::layer::*;
