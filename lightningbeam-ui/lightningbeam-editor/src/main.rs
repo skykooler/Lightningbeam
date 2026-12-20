@@ -4536,6 +4536,44 @@ impl EditorApp {
         self.media_modified = false;
     }
 
+    /// Keep the window's title and the title bar's light or dark look up to date
+    fn update_title_bar(&self, ctx: &egui::Context) {
+        let title = match self.app_mode {
+            AppMode::StartScreen => "Lightningbeam Editor".to_string(),
+            AppMode::Editor => {
+                let document = self.document_title();
+                // The Mac menu bar already has the app's name
+                if cfg!(target_os = "macos") { document } else { format!("{document} - Lightningbeam Editor") }
+            }
+        };
+        let theme = match self.theme.mode() {
+            ThemeMode::Light => egui::SystemTheme::Light,
+            ThemeMode::Dark => egui::SystemTheme::Dark,
+            ThemeMode::System => egui::SystemTheme::SystemDefault,
+        };
+
+        let id = egui::Id::new("title_bar");
+        let current = ctx.data(|d| d.get_temp::<(String, egui::SystemTheme)>(id));
+        let (current_title, current_theme) = current.unzip();
+        if current_title.as_ref() != Some(&title) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+        }
+        if current_theme != Some(theme) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (title, theme)));
+    }
+
+    /// The name of the document's file, or of the document itself until it has been saved
+    fn document_title(&self) -> String {
+        self.current_file_path
+            .as_ref()
+            .filter(|path| !AutosaveState::is_recovery_path(path))
+            .and_then(|path| path.file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.action_executor.document().name.clone())
+    }
+
     /// Whether the document has unsaved changes vs. the user's file (edits since the last manual
     /// save, or an import/recording that `epoch` doesn't track). Recovered work counts as unsaved
     /// until the user gives it a real home — its only copy is the transient recovery container.
@@ -6209,6 +6247,7 @@ impl eframe::App for EditorApp {
         // Apply the theme's palette to egui's global visuals so the standard widgets (dialogs, pane
         // chrome, text) share the same colors as the mobile UI and respond to light/dark/user themes.
         self.theme.apply_to_egui(ctx);
+        self.update_title_bar(ctx);
         // On mobile, enlarge egui spacing/sizing so widgets in panes/dialogs are touch-friendly.
         if self.mobile_active() {
             mobile::apply_touch_style(ctx);

@@ -493,7 +493,8 @@ impl Theme {
         match self.current_mode {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
-            ThemeMode::System => ctx.style().visuals.dark_mode,
+            // Not the current visuals: those are what `apply_to_egui` last set
+            ThemeMode::System => ctx.theme() == egui::Theme::Dark,
         }
     }
 
@@ -1019,6 +1020,18 @@ mod tests {
         let translucent = Some(egui::Color32::from_rgba_unmultiplied(0x11, 0x22, 0x33, 0x88));
         assert_eq!([parse_color("#11223388"), parse_color("#1238")], [translucent; 2]);
         assert_eq!(parse_color("40px"), None);
+    }
+
+    #[test]
+    fn system_mode_follows_the_system_after_another_mode() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        let mut theme = Theme::from_css(include_str!("../assets/styles.css")).unwrap();
+        for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::System, true)] {
+            theme.set_mode(mode);
+            let _ = ctx.run(input.clone(), |ctx| theme.apply_to_egui(ctx));
+            assert_eq!(ctx.style().visuals.dark_mode, dark, "{mode:?}");
+        }
     }
 
     #[test]
