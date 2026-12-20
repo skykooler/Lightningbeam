@@ -394,6 +394,10 @@ impl ExportDialog {
                         self.audio_settings.sample_rate = 44100;
                         self.audio_settings.bitrate_kbps = 256;
                     }
+                    AudioFormat::Opus => {
+                        self.audio_settings.sample_rate = 48000;
+                        self.audio_settings.bitrate_kbps = 192;
+                    }
                     AudioFormat::Flac | AudioFormat::Wav => {
                         self.audio_settings.sample_rate = 48000;
                         self.audio_settings.bit_depth = 24;

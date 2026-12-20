@@ -17,6 +17,8 @@ pub enum AudioFormat {
     Mp3,
     /// AAC - Lossy compressed audio (better quality than MP3 at same bitrate)
     Aac,
+    /// Opus - Lossy compressed audio, always 48 kHz (the soundtrack format for WebM video)
+    Opus,
 }
 
 impl AudioFormat {
@@ -27,6 +29,7 @@ impl AudioFormat {
             AudioFormat::Flac => "flac",
             AudioFormat::Mp3 => "mp3",
             AudioFormat::Aac => "m4a",
+            AudioFormat::Opus => "opus",
         }
     }
 
@@ -37,6 +40,7 @@ impl AudioFormat {
             AudioFormat::Flac => "FLAC (Lossless)",
             AudioFormat::Mp3 => "MP3",
             AudioFormat::Aac => "AAC",
+            AudioFormat::Opus => "Opus",
         }
     }
 
@@ -47,7 +51,7 @@ impl AudioFormat {
 
     /// Check if this format uses bitrate settings (lossy formats)
     pub fn uses_bitrate(&self) -> bool {
-        matches!(self, AudioFormat::Mp3 | AudioFormat::Aac)
+        matches!(self, AudioFormat::Mp3 | AudioFormat::Aac | AudioFormat::Opus)
     }
 }
 
@@ -303,6 +307,15 @@ impl VideoCodec {
             VideoCodec::H264 | VideoCodec::H265 => "mp4",
             VideoCodec::VP8 | VideoCodec::VP9 => "webm",
             VideoCodec::ProRes422 => "mov",
+        }
+    }
+
+    /// Get the soundtrack format for this codec's container: WebM only allows Opus or Vorbis,
+    /// while AAC is the standard for MP4 and MOV.
+    pub fn audio_format(&self) -> AudioFormat {
+        match self.container_format() {
+            "webm" => AudioFormat::Opus,
+            _ => AudioFormat::Aac,
         }
     }
 
