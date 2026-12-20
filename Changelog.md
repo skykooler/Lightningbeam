@@ -11,12 +11,24 @@ Changes:
 - Presets can include the amp models you loaded yourself (new checkbox in Save Preset). Models downloaded from TONE3000 are never included in presets, instrument bundles or exports, because TONE3000's terms don't allow redistributing them
 - Amp models you load from a file are no longer lost when the file is moved or deleted
 - File ▸ "Save a Copy Without TONE3000 Models…" (shown only while the project contains TONE3000 models) writes a copy that is safe to share: the models are removed but kept as references, so whoever opens it is offered a download. Your open project is not changed
+- Skeletal animation (early, experimental): right-click a group layer to add an armature, draw bones with the Bone tool and pose them by dragging (the pose keyframes as you go), then paint how strongly each bone moves each part of a raster layer. The art bends with the bones, following the mouse while you drag. The detail of the bend follows your painted weights, down to single pixels where they change sharply; Preferences ▸ Advanced ▸ "Bone deformation detail" trades smoothness for speed on slower machines. Vector layers, video export and IK don't use bones yet
+- A single layer can now be grouped (Ctrl+G), not just two or more
+- Layer header sliders: a drag is one undo step, and Shift-drag sets every selected layer while Ctrl-drag moves them all together
+- Node graph: cut, copy, paste and delete nodes, including into and out of voice allocators, keeping their settings, samples and connections; all undoable. Amp models from TONE3000 are left out of copies, as with presets. The arpeggiator can now output MIDI
+- Piano roll: follows the tempo, and copy and paste are fixed
+- Timeline: zoom out as far as hours, with the ruler labelled in minutes and hours
+- Every canvas pane (stage, piano roll, node graph and so on) can be panned without 2D scrolling
+- The window title shows the project's name, and the whole app follows light and dark mode, including the margins around panes
+- macOS: the native menu bar, MIDI devices plugged in after launch are picked up, and a build with the FFmpeg libraries bundled
+- Windows: low-latency audio output
+- Linux ARM builds work again, and the start screen now fits small windows
 
 Bugfixes:
 - A vector layer at 50% opacity rendered at 25% (and 12.5% in software rendering): its opacity was applied more than once
 - Saving or autosaving a project that contained animation keyframes could fail with a "key must be a string" error; existing projects still open
 - Ctrl+O and the other file shortcuts (Ctrl+N, Ctrl+Q, Settings) did nothing on the start screen
 - Long amp model names overflowed the model list; they are now cut off with an ellipsis and the full name shows on hover
+- Video export is fixed, and encoders that were missing from the list are back
 
 # 1.0.10-alpha:
 Changes:

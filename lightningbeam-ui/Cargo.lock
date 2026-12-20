@@ -3679,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "lightningbeam-editor"
-version = "1.0.10-alpha"
+version = "1.0.11-alpha"
 dependencies = [
  "beamdsp",
  "bytemuck",
