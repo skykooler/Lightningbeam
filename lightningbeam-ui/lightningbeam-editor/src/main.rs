@@ -1265,6 +1265,8 @@ struct EditorApp {
     pending_node_group: bool,
     /// Set by MenuAction::Ungroup when focus is Nodes — consumed by node graph pane next frame
     pending_node_ungroup: bool,
+    /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane next frame
+    pending_node_clipboard: Option<panes::NodeClipboardOp>,
     #[allow(dead_code)] // Stored for future export/recording configuration
     audio_sample_rate: u32,
     #[allow(dead_code)]
@@ -1660,6 +1662,7 @@ impl EditorApp {
             commit_raster_floating_if_any: false,
             pending_node_group: false,
             pending_node_ungroup: false,
+            pending_node_clipboard: None,
             audio_sample_rate,
             audio_channels,
             video_manager: std::sync::Arc::new(std::sync::Mutex::new(
@@ -2911,6 +2914,10 @@ impl EditorApp {
         }
     }
 
+    fn nodes_focused(&self) -> bool {
+        matches!(self.focus, lightningbeam_core::selection::FocusSelection::Nodes(_))
+    }
+
     /// Copy the current selection to the clipboard
     fn clipboard_copy_selection(&mut self) {
         use lightningbeam_core::clipboard::{ClipboardContent, ClipboardLayerType};
@@ -3305,8 +3312,7 @@ impl EditorApp {
                 // TODO: insert copied layers as siblings at the current selection point.
             }
             ClipboardContent::AudioNodes { .. } => {
-                // TODO: add nodes to the target layer's audio graph with new IDs and
-                // sync to the DAW backend.
+                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Paste);
             }
             ClipboardContent::MidiNotes { .. } => {
                 // MIDI notes are pasted directly in the piano roll pane, not here
@@ -3842,6 +3848,7 @@ impl EditorApp {
                 // Page in the target raster frame first so its dirty-rect diff has a
                 // resident base to apply onto.
                 let hint = self.action_executor.peek_undo_raster_hint();
+                let changes_node_graph = self.action_executor.peek_undo_changes_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let undo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -3870,6 +3877,7 @@ impl EditorApp {
                 };
                 // Rebuild MIDI cache after undo (backend_context dropped, borrows released)
                 if undo_succeeded {
+                    self.graph_topology_generation += changes_node_graph as u64;
                     let multi = self.action_executor.last_redo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -3893,6 +3901,7 @@ impl EditorApp {
             }
             MenuAction::Redo => {
                 let hint = self.action_executor.peek_redo_raster_hint();
+                let changes_node_graph = self.action_executor.peek_redo_changes_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let redo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -3921,6 +3930,7 @@ impl EditorApp {
                 };
                 // Rebuild MIDI cache after redo (backend_context dropped, borrows released)
                 if redo_succeeded {
+                    self.graph_topology_generation += changes_node_graph as u64;
                     let multi = self.action_executor.last_undo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -3939,6 +3949,15 @@ impl EditorApp {
                     }
                     self.selection.clear_geometry_selection();
                 }
+            }
+            MenuAction::Cut if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Cut);
+            }
+            MenuAction::Copy if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Copy);
+            }
+            MenuAction::Delete if self.nodes_focused() => {
+                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Delete);
             }
             MenuAction::Cut => {
                 self.clipboard_copy_selection();
@@ -8219,6 +8238,9 @@ impl eframe::App for EditorApp {
             }
         });
 
+        // Panes have had their chance to act on this; don't let it wait for one to be opened
+        self.pending_node_clipboard = None;
+
         // Handle ESC key and click-outside to cancel split preview
         if let SplitPreviewMode::Active { hovered_pane, .. } = &self.split_preview_mode {
             let should_cancel = ctx.input(|i| {
@@ -8343,6 +8365,9 @@ impl eframe::App for EditorApp {
                 }
             }
         });
+        if self.pending_node_clipboard.is_some() {
+            ctx.request_repaint(); // the node graph pane acts on it next frame
+        }
 
         // Record tool changes for test mode (debug builds only)
         #[cfg(debug_assertions)]
@@ -8579,6 +8604,7 @@ impl EditorApp {
                     keymap: &self.keymap,
                     pending_node_group: &mut self.pending_node_group,
                     pending_node_ungroup: &mut self.pending_node_ungroup,
+                    pending_node_clipboard: &mut self.pending_node_clipboard,
                     #[cfg(debug_assertions)]
                     test_mode: &mut self.test_mode,
                     #[cfg(debug_assertions)]

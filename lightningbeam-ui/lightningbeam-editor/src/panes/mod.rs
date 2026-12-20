@@ -202,6 +202,15 @@ impl OnionSkinSettings {
     }
 }
 
+/// A clipboard operation on the nodes selected in the node graph
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeClipboardOp {
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+}
+
 pub struct SharedPaneState<'a> {
     /// Current `.beam` container path (for lazily paging image-asset bytes in the
     /// renderer's ImageCache). `None` before the project is first saved/loaded.
@@ -377,6 +386,8 @@ pub struct SharedPaneState<'a> {
     pub pending_node_group: &'a mut bool,
     /// Set by MenuAction::Group (ungroup variant) when focus is Nodes — consumed by node graph pane
     pub pending_node_ungroup: &'a mut bool,
+    /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane
+    pub pending_node_clipboard: &'a mut Option<NodeClipboardOp>,
     /// Test mode state for event recording (debug builds only)
     #[cfg(debug_assertions)]
     pub test_mode: &'a mut crate::test_mode::TestModeState,

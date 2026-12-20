@@ -187,6 +187,12 @@ pub trait Action: Send {
         None
     }
 
+    /// Whether this action edits a track's node graph. That lives in the audio backend, so views
+    /// of it must be told to reload after undo and redo.
+    fn changes_node_graph(&self) -> bool {
+        false
+    }
+
     /// Execute backend operations after document changes
     ///
     /// Called AFTER execute() succeeds. If this returns an error, execute()
@@ -436,6 +442,16 @@ impl ActionExecutor {
     /// `(layer_id, time)` of the raster keyframe the next redo needs resident, if any.
     pub fn peek_redo_raster_hint(&self) -> Option<(Uuid, f64)> {
         self.redo_stack.last().and_then(|a| a.raster_resident_hint())
+    }
+
+    /// Whether the next undo changes a track's node graph.
+    pub fn peek_undo_changes_node_graph(&self) -> bool {
+        self.undo_stack.last().is_some_and(|a| a.changes_node_graph())
+    }
+
+    /// Whether the next redo changes a track's node graph.
+    pub fn peek_redo_changes_node_graph(&self) -> bool {
+        self.redo_stack.last().is_some_and(|a| a.changes_node_graph())
     }
 
     /// Get MIDI cache data from the last action on the undo stack (after redo).

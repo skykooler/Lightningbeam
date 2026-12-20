@@ -51,7 +51,7 @@ mod wavetable_oscillator;
 
 pub use amp_sim::AmpSimNode;
 pub use adsr::ADSRNode;
-pub use arpeggiator::ArpeggiatorNode;
+pub use arpeggiator::{ArpeggiatorNode, PARAM_UNWIRED as ARPEGGIATOR_PARAM_UNWIRED};
 pub use audio_input::AudioInputNode;
 pub use audio_to_cv::AudioToCVNode;
 pub use automation_input::{AutomationInputNode, AutomationKeyframe, InterpolationType};

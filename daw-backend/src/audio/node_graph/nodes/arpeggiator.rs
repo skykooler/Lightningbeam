@@ -1,10 +1,17 @@
 use crate::audio::node_graph::{AudioNode, NodeCategory, NodePort, Parameter, ParameterUnit, SignalType, cv_input_or_default};
 use crate::audio::midi::MidiEvent;
+use crate::time::Beats;
+use super::beat::BeatClock;
 
 const PARAM_MODE: u32 = 0;
 const PARAM_DIRECTION: u32 = 1;
 const PARAM_OCTAVES: u32 = 2;
 const PARAM_RETRIGGER: u32 = 3;
+/// What to do while nothing is connected to Phase: 0 = hold the current note, 1 = run
+pub const PARAM_UNWIRED: u32 = 4;
+
+/// Speed when running without a phase: sixteenth notes
+const STEPS_PER_BEAT: f64 = 4.0;
 
 /// ~1ms gate-off for re-triggering at 48kHz
 const RETRIGGER_SAMPLES: u32 = 48;
@@ -41,7 +48,7 @@ impl ArpDirection {
 }
 
 /// Arpeggiator node — takes MIDI input (held chord) and a CV phase input,
-/// outputs CV V/Oct + Gate stepping through the held notes.
+/// steps through the held notes as CV V/Oct + Gate and as MIDI notes.
 pub struct ArpeggiatorNode {
     name: String,
     /// Currently held notes: (note, velocity), kept sorted by pitch
@@ -57,11 +64,16 @@ pub struct ArpeggiatorNode {
     /// Current output values
     current_voct: f32,
     current_gate: f32,
+    /// Note currently on at the MIDI output
+    midi_note: Option<u8>,
     /// Parameters
     mode: ArpMode,
     direction: ArpDirection,
     octaves: u32,
     retrigger: bool,
+    /// Step in sixteenth notes while Phase is unconnected, rather than holding the current note
+    run_unwired: bool,
+    clock: BeatClock,
     /// For Up/Down direction tracking
     going_up: bool,
     /// Track whether sequence needs rebuilding
@@ -84,6 +96,7 @@ impl ArpeggiatorNode {
         let outputs = vec![
             NodePort::new("V/Oct", SignalType::CV, 0),
             NodePort::new("Gate", SignalType::CV, 1),
+            NodePort::new("MIDI Out", SignalType::Midi, 0),
         ];
 
         let parameters = vec![
@@ -91,6 +104,7 @@ impl ArpeggiatorNode {
             Parameter::new(PARAM_DIRECTION, "Direction", 0.0, 3.0, 0.0, ParameterUnit::Generic),
             Parameter::new(PARAM_OCTAVES, "Octaves", 1.0, 4.0, 1.0, ParameterUnit::Generic),
             Parameter::new(PARAM_RETRIGGER, "Retrigger", 0.0, 1.0, 1.0, ParameterUnit::Generic),
+            Parameter::new(PARAM_UNWIRED, "No Phase", 0.0, 1.0, 1.0, ParameterUnit::Generic),
         ];
 
         Self {
@@ -102,10 +116,13 @@ impl ArpeggiatorNode {
             retrigger_countdown: 0,
             current_voct: 0.0,
             current_gate: 0.0,
+            midi_note: None,
             mode: ArpMode::OnePerCycle,
             direction: ArpDirection::Up,
             octaves: 1,
             retrigger: true,
+            run_unwired: true,
+            clock: BeatClock::new(120.0),
             going_up: true,
             sequence_dirty: false,
             rng_state: 12345,
@@ -113,6 +130,10 @@ impl ArpeggiatorNode {
             outputs,
             parameters,
         }
+    }
+
+    pub fn sync(&mut self, time: Beats, bpm: f32) {
+        self.clock.sync(time, bpm);
     }
 
     fn midi_note_to_voct(note: u8) -> f32 {
@@ -200,8 +221,25 @@ impl ArpeggiatorNode {
         }
     }
 
+    /// Make `note` (note, velocity) the one sounding at the MIDI output. A note that is already
+    /// sounding is only played again if `retrigger` is set.
+    fn play_midi(&mut self, note: Option<(u8, u8)>, retrigger: bool, midi_outputs: &mut [&mut Vec<MidiEvent>]) {
+        let Some(midi_out) = midi_outputs.first_mut() else { return };
+        if note.map(|(n, _)| n) == self.midi_note && !retrigger {
+            return;
+        }
+        // Events within a block carry no timing, as with the step sequencer
+        if let Some(old) = self.midi_note.take() {
+            midi_out.push(MidiEvent::note_off(Beats::ZERO, 0, old, 0));
+        }
+        if let Some((n, velocity)) = note {
+            midi_out.push(MidiEvent::note_on(Beats::ZERO, 0, n, velocity));
+            self.midi_note = Some(n);
+        }
+    }
+
+    /// Play the note at `new_step`, which may be the same one again (e.g. with one key held)
     fn step_changed(&mut self, new_step: usize) {
-        let old_step = self.current_step;
         self.current_step = new_step;
 
         if !self.sequence.is_empty() {
@@ -209,8 +247,8 @@ impl ArpeggiatorNode {
             self.current_voct = Self::midi_note_to_voct(note);
         }
 
-        // Start retrigger gap if enabled and the step actually changed
-        if self.retrigger && old_step != new_step {
+        // Start retrigger gap if enabled
+        if self.retrigger {
             self.retrigger_countdown = RETRIGGER_SAMPLES;
         }
     }
@@ -253,6 +291,7 @@ impl AudioNode for ArpeggiatorNode {
                 }
             }
             PARAM_RETRIGGER => self.retrigger = value.round() as i32 >= 1,
+            PARAM_UNWIRED => self.run_unwired = value.round() as i32 >= 1,
             _ => {}
         }
     }
@@ -263,6 +302,7 @@ impl AudioNode for ArpeggiatorNode {
             PARAM_DIRECTION => self.direction as i32 as f32,
             PARAM_OCTAVES => (self.octaves - 1) as f32,
             PARAM_RETRIGGER => if self.retrigger { 1.0 } else { 0.0 },
+            PARAM_UNWIRED => if self.run_unwired { 1.0 } else { 0.0 },
             _ => 0.0,
         }
     }
@@ -272,8 +312,8 @@ impl AudioNode for ArpeggiatorNode {
         inputs: &[&[f32]],
         outputs: &mut [&mut [f32]],
         midi_inputs: &[&[MidiEvent]],
-        _midi_outputs: &mut [&mut Vec<MidiEvent>],
-        _sample_rate: u32,
+        midi_outputs: &mut [&mut Vec<MidiEvent>],
+        sample_rate: u32,
     ) {
         // Process incoming MIDI to build held_notes
         if !midi_inputs.is_empty() {
@@ -297,7 +337,13 @@ impl AudioNode for ArpeggiatorNode {
                         self.held_notes.retain(|&(n, _)| n != note);
                         self.sequence_dirty = true;
                     }
-                    _ => {}
+                    _ => {
+                        // Pass on pitch bend, controllers etc., on the channel that reaches every
+                        // voice, as the arpeggiated notes don't keep their original channels
+                        if let Some(midi_out) = midi_outputs.first_mut() {
+                            midi_out.push(MidiEvent::new(event.timestamp, status, event.data1, event.data2));
+                        }
+                    }
                 }
             }
         }
@@ -312,6 +358,12 @@ impl AudioNode for ArpeggiatorNode {
         }
 
         let len = outputs[0].len();
+        let (start_beat, beats_per_sample) = self.clock.next_block(len, sample_rate);
+        // Unconnected CV inputs are filled with NaN
+        let unwired = inputs.first().and_then(|phase| phase.first()).map_or(true, |v| v.is_nan());
+        let running = unwired && self.run_unwired;
+        // One note per sixteenth, whatever the mode
+        let mode = if running { ArpMode::OnePerCycle } else { self.mode };
 
         // If no notes held, output silence
         if self.sequence.is_empty() {
@@ -320,19 +372,26 @@ impl AudioNode for ArpeggiatorNode {
                 outputs[1][i] = 0.0;
             }
             self.current_gate = 0.0;
+            self.play_midi(None, false, midi_outputs);
             return;
         }
 
         for i in 0..len {
-            let phase = cv_input_or_default(inputs, 0, i, 0.0).clamp(0.0, 1.0);
+            let phase = if running {
+                ((start_beat + i as f64 * beats_per_sample) * STEPS_PER_BEAT).rem_euclid(1.0) as f32
+            } else {
+                cv_input_or_default(inputs, 0, i, 0.0).clamp(0.0, 1.0)
+            };
+            let mut stepped = false;
 
-            match self.mode {
+            match mode {
                 ArpMode::OnePerCycle => {
                     // Detect phase wraparound (high → low = new cycle)
                     if self.prev_phase > 0.7 && phase < 0.3 {
                         self.advance_step();
                         let step = self.current_step;
                         self.step_changed(step);
+                        stepped = true;
                     }
                 }
                 ArpMode::AllPerCycle => {
@@ -341,11 +400,13 @@ impl AudioNode for ArpeggiatorNode {
                         .min(self.sequence.len() - 1);
                     if new_step != self.current_step {
                         self.step_changed(new_step);
+                        stepped = true;
                     }
                 }
             }
 
             self.prev_phase = phase;
+            self.play_midi(Some(self.sequence[self.current_step]), stepped && self.retrigger, midi_outputs);
 
             // Gate: off if retriggering, on otherwise
             if self.retrigger_countdown > 0 {
@@ -368,6 +429,7 @@ impl AudioNode for ArpeggiatorNode {
         self.retrigger_countdown = 0;
         self.current_voct = 0.0;
         self.current_gate = 0.0;
+        self.midi_note = None;
         self.going_up = true;
     }
 
@@ -389,10 +451,13 @@ impl AudioNode for ArpeggiatorNode {
             retrigger_countdown: 0,
             current_voct: 0.0,
             current_gate: 0.0,
+            midi_note: None,
             mode: self.mode,
             direction: self.direction,
             octaves: self.octaves,
             retrigger: self.retrigger,
+            run_unwired: self.run_unwired,
+            clock: BeatClock::new(120.0),
             going_up: true,
             sequence_dirty: false,
             rng_state: 12345,
@@ -408,5 +473,58 @@ impl AudioNode for ArpeggiatorNode {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feed one block of MIDI and phase; returns the MIDI output as (note, is_on), and the gate.
+    fn run(arp: &mut ArpeggiatorNode, midi: &[MidiEvent], phase: &[f32]) -> (Vec<(u8, bool)>, Vec<f32>) {
+        let (mut voct, mut gate) = (vec![0.0; phase.len()], vec![0.0; phase.len()]);
+        let mut out = Vec::new();
+        arp.process(&[phase], &mut [&mut voct, &mut gate], &[midi], &mut [&mut out], 48000);
+        (out.iter().map(|e| (e.data1, e.is_note_on())).collect(), gate)
+    }
+
+    fn on(note: u8) -> MidiEvent {
+        MidiEvent::note_on(Beats::ZERO, 0, note, 90)
+    }
+
+    fn off(note: u8) -> MidiEvent {
+        MidiEvent::note_off(Beats::ZERO, 0, note, 0)
+    }
+
+    #[test]
+    fn midi_out_plays_one_note_at_a_time() {
+        let mut arp = ArpeggiatorNode::new("Arp");
+        assert_eq!(run(&mut arp, &[], &[0.0, 0.5, 0.9, 0.1]).0, vec![]);
+        assert_eq!(run(&mut arp, &[on(60), on(64)], &[0.2, 0.5]).0, vec![(60, true)]);
+        // A new cycle steps to the next note, then back round to the first
+        assert_eq!(run(&mut arp, &[], &[0.9, 0.1]).0, vec![(60, false), (64, true)]);
+        assert_eq!(run(&mut arp, &[], &[0.9, 0.1]).0, vec![(64, false), (60, true)]);
+        // Releasing the chord silences the output, once
+        assert_eq!(run(&mut arp, &[off(60), off(64)], &[0.2]).0, vec![(60, false)]);
+        assert_eq!(run(&mut arp, &[], &[0.9, 0.1]).0, vec![]);
+    }
+
+    #[test]
+    fn repeated_note_is_replayed_only_with_retrigger() {
+        for (retrigger, expected) in [(1.0, vec![(60, false), (60, true)]), (0.0, vec![])] {
+            let mut arp = ArpeggiatorNode::new("Arp");
+            arp.set_parameter(PARAM_RETRIGGER, retrigger);
+            assert_eq!(run(&mut arp, &[on(60)], &[0.2]).0, vec![(60, true)]);
+            assert_eq!(run(&mut arp, &[], &[0.9, 0.1]).0, expected);
+        }
+    }
+
+    #[test]
+    fn controllers_pass_through() {
+        let mut arp = ArpeggiatorNode::new("Arp");
+        let bend = MidiEvent::new(Beats::ZERO, 0xE3, 0, 80);
+        let (mut voct, mut gate, mut out) = ([0.0], [0.0], Vec::new());
+        arp.process(&[&[0.0]], &mut [&mut voct, &mut gate], &[&[bend]], &mut [&mut out], 48000);
+        assert_eq!((out.len(), out[0].status, out[0].data2), (1, 0xE0, 80));
     }
 }

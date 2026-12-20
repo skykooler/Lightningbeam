@@ -12,6 +12,9 @@ pub enum SampleData {
         file_path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         embedded_data: Option<EmbeddedSampleData>,
+        /// MIDI note that plays the sample at its original pitch
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_note: Option<u8>,
     },
     #[serde(rename = "multi_sampler")]
     MultiSampler { layers: Vec<LayerData> },
@@ -162,7 +165,7 @@ pub struct SerializedNode {
 }
 
 /// Serialized group definition (frontend-only visual grouping, stored opaquely by backend)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SerializedGroup {
     pub id: u32,
     pub name: String,
@@ -175,8 +178,23 @@ pub struct SerializedGroup {
     pub parent_group_id: Option<u32>,
 }
 
+impl SerializedGroup {
+    /// Forget nodes that were removed from the graph, dropping groups left empty.
+    /// Node ids get reused, so a stale id would pull an unrelated node into the group.
+    pub fn forget_nodes(groups: &mut Vec<SerializedGroup>, removed: &[u32]) {
+        groups.retain_mut(|group| {
+            let had_members = !group.member_nodes.is_empty();
+            group.member_nodes.retain(|id| !removed.contains(id));
+            for boundary in [&mut group.boundary_inputs, &mut group.boundary_outputs] {
+                boundary.retain(|c| !removed.contains(&c.external_node) && !removed.contains(&c.internal_node));
+            }
+            !(had_members && group.member_nodes.is_empty())
+        });
+    }
+}
+
 /// Serialized boundary connection for group definitions
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SerializedBoundaryConnection {
     pub external_node: u32,
     pub external_port: usize,

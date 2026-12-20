@@ -1,5 +1,6 @@
 use crate::audio::node_graph::{AudioNode, NodeCategory, NodePort, Parameter, ParameterUnit, SignalType};
 use crate::audio::midi::MidiEvent;
+use std::sync::Arc;
 
 // Parameters
 const PARAM_GAIN: u32 = 0;
@@ -21,7 +22,8 @@ pub enum LoopMode {
 /// Metadata about a loaded sample layer (for preset serialization)
 #[derive(Clone, Debug)]
 pub struct LayerInfo {
-    pub file_path: String,
+    /// Source file, or None if the samples didn't come from one (e.g. the audio pool)
+    pub file_path: Option<String>,
     pub key_min: u8,
     pub key_max: u8,
     pub root_key: u8,
@@ -35,7 +37,8 @@ pub struct LayerInfo {
 /// Single sample with velocity range and key range
 #[derive(Clone)]
 struct SampleLayer {
-    sample_data: Vec<f32>,
+    /// Shared, so that cloning the node for each voice doesn't copy the audio
+    sample_data: Arc<Vec<f32>>,
     sample_rate: f32,
 
     // Key range: C-1 = 0, C0 = 12, middle C (C4) = 60, C9 = 120
@@ -67,7 +70,7 @@ impl SampleLayer {
         loop_mode: LoopMode,
     ) -> Self {
         Self {
-            sample_data,
+            sample_data: Arc::new(sample_data),
             sample_rate,
             key_min,
             key_max,
@@ -311,6 +314,7 @@ impl MultiSamplerNode {
     /// Add a sample layer
     pub fn add_layer(
         &mut self,
+        file_path: Option<String>,
         sample_data: Vec<f32>,
         sample_rate: f32,
         key_min: u8,
@@ -335,6 +339,18 @@ impl MultiSamplerNode {
             loop_mode,
         );
         self.layers.push(layer);
+        // Keep metadata in step with the layers, for preset serialization
+        self.layer_infos.push(LayerInfo {
+            file_path,
+            key_min,
+            key_max,
+            root_key,
+            velocity_min,
+            velocity_max,
+            loop_start,
+            loop_end,
+            loop_mode,
+        });
     }
 
     /// Load a sample layer from a file path
@@ -366,6 +382,7 @@ impl MultiSamplerNode {
         };
 
         self.add_layer(
+            Some(path.to_string()),
             sample_data.samples,
             sample_data.sample_rate as f32,
             key_min,
@@ -378,19 +395,6 @@ impl MultiSamplerNode {
             loop_mode,
         );
 
-        // Store layer metadata for preset serialization
-        self.layer_infos.push(LayerInfo {
-            file_path: path.to_string(),
-            key_min,
-            key_max,
-            root_key,
-            velocity_min,
-            velocity_max,
-            loop_start: final_loop_start,
-            loop_end: final_loop_end,
-            loop_mode,
-        });
-
         Ok(())
     }
 
@@ -402,8 +406,13 @@ impl MultiSamplerNode {
     /// Get sample data for a specific layer (for preset embedding)
     pub fn get_layer_data(&self, layer_index: usize) -> Option<(Vec<f32>, f32)> {
         self.layers.get(layer_index).map(|layer| {
-            (layer.sample_data.clone(), layer.sample_rate)
+            (layer.sample_data.to_vec(), layer.sample_rate)
         })
+    }
+
+    /// Number of samples in a layer
+    pub fn layer_len(&self, layer_index: usize) -> usize {
+        self.layers.get(layer_index).map_or(0, |layer| layer.sample_data.len())
     }
 
     /// Update a layer's configuration
@@ -819,7 +828,17 @@ impl AudioNode for MultiSamplerNode {
     }
 
     fn clone_node(&self) -> Box<dyn AudioNode> {
-        Box::new(Self::new(self.name.clone()))
+        Box::new(Self {
+            name: self.name.clone(),
+            layers: self.layers.clone(),
+            layer_infos: self.layer_infos.clone(),
+            gain: self.gain,
+            attack_time: self.attack_time,
+            release_time: self.release_time,
+            transpose: self.transpose,
+            pitch_bend_range: self.pitch_bend_range,
+            ..Self::new("")
+        })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {

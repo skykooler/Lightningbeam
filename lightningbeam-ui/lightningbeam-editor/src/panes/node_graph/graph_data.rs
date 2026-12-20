@@ -832,8 +832,13 @@ impl NodeTemplateTrait for NodeTemplate {
                     ValueType::float_param(1.0, 0.0, 1.0, "", 3,
                         Some(&["Off", "On"])),
                     InputParamKind::ConstantOnly, true);
+                graph.add_input_param(node_id, "No Phase".into(), DataType::CV,
+                    ValueType::float_param(1.0, 0.0, 1.0, "", 4,
+                        Some(&["Hold", "Run 1/16"])),
+                    InputParamKind::ConstantOnly, true);
                 graph.add_output_param(node_id, "V/Oct".into(), DataType::CV);
                 graph.add_output_param(node_id, "Gate".into(), DataType::CV);
+                graph.add_output_param(node_id, "MIDI Out".into(), DataType::Midi);
             }
             NodeTemplate::Sequencer => {
                 graph.add_input_param(node_id, "Phase".into(), DataType::CV, ValueType::float(0.0), InputParamKind::ConnectionOnly, true);

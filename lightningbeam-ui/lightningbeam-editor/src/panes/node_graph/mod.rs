@@ -5,12 +5,13 @@
 pub mod actions;
 pub mod audio_backend;
 pub mod backend;
+mod clipboard;
 pub mod graph_data;
 mod mobile;
 
 use backend::{BackendNodeId, GraphBackend};
 use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, ValueType};
-use super::NodePath;
+use super::{NodeClipboardOp, NodePath};
 use eframe::egui;
 use egui_node_graph2::*;
 use std::collections::{HashMap, HashSet};
@@ -112,6 +113,12 @@ pub struct NodeGraphPane {
 
     /// Last seen project generation (to detect project reloads)
     last_project_generation: u64,
+    /// Last seen graph topology generation (to detect undo, redo, and edits in other panes)
+    last_topology_generation: u64,
+    /// The views saved in `subgraph_stack` no longer match the backend
+    parents_stale: bool,
+    /// Selection that was last made the document-level focus
+    focused_nodes: Vec<NodeId>,
 
     /// Node currently being dragged (for insert-on-connection-drop)
     dragging_node: Option<NodeId>,
@@ -163,6 +170,9 @@ impl NodeGraphPane {
             pending_node_addition: None,
             parameter_values: HashMap::new(),
             last_project_generation: 0,
+            last_topology_generation: 0,
+            parents_stale: false,
+            focused_nodes: Vec::new(),
             dragging_node: None,
             insert_target: None,
             subgraph_stack: Vec::new(),
@@ -557,29 +567,11 @@ impl NodeGraphPane {
                         continue;
                     }
 
-                    // Node was deleted
-                    if let Some(track_id) = self.track_id {
-                        if let Some(&backend_id) = self.node_id_map.get(&node_id) {
-                            if let Some(va_id) = self.va_context() {
-                                // Inside VA template
-                                if let Some(&backend_track_id) = shared.layer_to_track_map.get(&track_id) {
-                                    if let Some(audio_controller) = &shared.audio_controller {
-                                        let mut controller = audio_controller.lock().unwrap();
-                                        controller.graph_remove_node_from_template(
-                                            backend_track_id, va_id, backend_id.index(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                let action = Box::new(actions::NodeGraphAction::RemoveNode(
-                                    actions::RemoveNodeAction::new(track_id, backend_id)
-                                ));
-                                self.pending_action = Some(action);
-                            }
-
-                            // Remove from ID map
-                            self.node_id_map.remove(&node_id);
-                            self.backend_to_frontend_map.remove(&backend_id);
+                    // The editor already removed the node
+                    if let Some(backend_id) = self.node_id_map.remove(&node_id) {
+                        self.backend_to_frontend_map.remove(&backend_id);
+                        if let Err(e) = self.delete_nodes(vec![backend_id.index()], "Delete node", shared) {
+                            eprintln!("Failed to delete node: {e}");
                         }
                     }
                 }
@@ -587,13 +579,14 @@ impl NodeGraphPane {
                     self.user_state.active_node = Some(node);
                     self.dragging_node = Some(node);
 
-                    // Update group placeholder position (frontend-only, no backend sync)
+                    // Update group placeholder position
                     if let Some(&group_id) = self.group_placeholder_map.get(&node) {
                         if let Some(pos) = self.state.node_positions.get(node) {
                             if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
                                 group.position = (pos.x, pos.y);
                             }
                         }
+                        self.sync_groups_to_backend(shared);
                         continue;
                     }
 
@@ -687,7 +680,11 @@ impl NodeGraphPane {
                     eprintln!("Failed to execute node graph action: {}", e);
                 } else {
                     // Notify other panes (e.g. timeline automation cache) that graph topology changed
+                    let up_to_date = self.last_topology_generation == *shared.graph_topology_generation;
                     *shared.graph_topology_generation += 1;
+                    if up_to_date {
+                        self.last_topology_generation = *shared.graph_topology_generation;
+                    }
 
                     // If this was a node addition, query backend to get the new node's ID
                     if let Some((frontend_id, node_type, position)) = self.pending_node_addition.take() {
@@ -1418,6 +1415,9 @@ impl NodeGraphPane {
         while self.subgraph_stack.len() > target_depth {
             self.exit_subgraph();
         }
+        if self.parents_stale {
+            self.refresh_view();
+        }
     }
 
     /// Load graph state from a JSON string (used for both track graphs and subgraphs)
@@ -1442,36 +1442,7 @@ impl NodeGraphPane {
         self.pending_script_resolutions.clear();
         self.user_state.pending_automation_name_queries.clear();
         for node in &graph_state.nodes {
-            let node_template = match NodeTemplate::from_backend_name(&node.node_type) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Unknown node type: {}", node.node_type);
-                    continue;
-                }
-            };
-
-            let frontend_id = self.add_node_to_editor(node_template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names);
-
-            // For Script nodes: rebuild ports now (before connections), defer script_id resolution
-            if node.node_type == "Script" {
-                if let Some(ref source) = node.script_source {
-                    if let Some(fid) = frontend_id {
-                        // Rebuild ports/params immediately so connections map correctly
-                        if let Ok(compiled) = beamdsp::compile(source) {
-                            self.rebuild_script_node_ports(fid, &compiled);
-                        }
-                        // Defer script_id resolution to render loop (needs document access)
-                        self.pending_script_resolutions.push((fid, source.clone()));
-                    }
-                }
-            }
-
-            // For AutomationInput nodes: queue a name query to populate the edit buffer
-            if node.node_type == "AutomationInput" {
-                if let Some(fid) = frontend_id {
-                    self.user_state.pending_automation_name_queries.push((fid, node.id));
-                }
-            }
+            self.restore_node(node);
         }
 
         // Create connections in frontend
@@ -1480,52 +1451,57 @@ impl NodeGraphPane {
         }
 
         // Restore groups from preset
-        self.groups.clear();
         self.group_placeholder_map.clear();
-        self.next_group_id = 1;
-        if !graph_state.groups.is_empty() {
-            for sg in &graph_state.groups {
-                let group = GroupDef {
-                    id: sg.id,
-                    name: sg.name.clone(),
-                    member_nodes: sg.member_nodes.clone(),
-                    position: sg.position,
-                    boundary_inputs: sg.boundary_inputs.iter().map(|bc| BoundaryConnection {
-                        external_node: bc.external_node,
-                        external_port: bc.external_port,
-                        internal_node: bc.internal_node,
-                        internal_port: bc.internal_port,
-                        port_name: bc.port_name.clone(),
-                        data_type: match bc.data_type.as_str() {
-                            "Midi" => DataType::Midi,
-                            "CV" => DataType::CV,
-                            _ => DataType::Audio,
-                        },
-                    }).collect(),
-                    boundary_outputs: sg.boundary_outputs.iter().map(|bc| BoundaryConnection {
-                        external_node: bc.external_node,
-                        external_port: bc.external_port,
-                        internal_node: bc.internal_node,
-                        internal_port: bc.internal_port,
-                        port_name: bc.port_name.clone(),
-                        data_type: match bc.data_type.as_str() {
-                            "Midi" => DataType::Midi,
-                            "CV" => DataType::CV,
-                            _ => DataType::Audio,
-                        },
-                    }).collect(),
-                    parent_group_id: sg.parent_group_id,
-                };
-                if sg.id >= self.next_group_id {
-                    self.next_group_id = sg.id + 1;
-                }
-                self.groups.push(group);
-            }
+        self.set_groups(&graph_state.groups);
+        if !self.groups.is_empty() {
             // Rebuild the view to show group placeholders instead of member nodes
             self.rebuild_view();
         }
 
         Ok(())
+    }
+
+    /// Replace the group definitions with the backend's.
+    fn set_groups(&mut self, groups: &[daw_backend::audio::node_graph::SerializedGroup]) {
+        self.groups.clear();
+        self.next_group_id = 1;
+        for sg in groups {
+            let group = GroupDef {
+                id: sg.id,
+                name: sg.name.clone(),
+                member_nodes: sg.member_nodes.clone(),
+                position: sg.position,
+                boundary_inputs: sg.boundary_inputs.iter().map(|bc| BoundaryConnection {
+                    external_node: bc.external_node,
+                    external_port: bc.external_port,
+                    internal_node: bc.internal_node,
+                    internal_port: bc.internal_port,
+                    port_name: bc.port_name.clone(),
+                    data_type: match bc.data_type.as_str() {
+                        "Midi" => DataType::Midi,
+                        "CV" => DataType::CV,
+                        _ => DataType::Audio,
+                    },
+                }).collect(),
+                boundary_outputs: sg.boundary_outputs.iter().map(|bc| BoundaryConnection {
+                    external_node: bc.external_node,
+                    external_port: bc.external_port,
+                    internal_node: bc.internal_node,
+                    internal_port: bc.internal_port,
+                    port_name: bc.port_name.clone(),
+                    data_type: match bc.data_type.as_str() {
+                        "Midi" => DataType::Midi,
+                        "CV" => DataType::CV,
+                        _ => DataType::Audio,
+                    },
+                }).collect(),
+                parent_group_id: sg.parent_group_id,
+            };
+            if sg.id >= self.next_group_id {
+                self.next_group_id = sg.id + 1;
+            }
+            self.groups.push(group);
+        }
     }
 
     /// Serialize a GroupDef to backend format
@@ -1886,6 +1862,8 @@ impl NodeGraphPane {
         self.backend_to_frontend_map.clear();
         self.group_placeholder_map.clear();
         self.parameter_values.clear();
+        self.pending_script_resolutions.clear();
+        self.user_state.pending_automation_name_queries.clear();
 
         // Add visible nodes: in scope, not hidden by sub-groups
         for node in &graph_state.nodes {
@@ -1900,15 +1878,7 @@ impl NodeGraphPane {
                 continue;
             }
 
-            let node_template = match NodeTemplate::from_backend_name(&node.node_type) {
-                Some(t) => t,
-                None => {
-                    eprintln!("Unknown node type: {}", node.node_type);
-                    continue;
-                }
-            };
-
-            self.add_node_to_editor(node_template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names);
+            self.restore_node(node);
         }
 
         // Add sub-group placeholder nodes
@@ -2165,6 +2135,57 @@ impl NodeGraphPane {
         }
     }
 
+    /// Add a node from the backend's state to the editor, with everything it can tell about it.
+    fn restore_node(&mut self, node: &daw_backend::SerializedNode) {
+        use daw_backend::audio::node_graph::preset::SampleData;
+
+        let Some(template) = NodeTemplate::from_backend_name(&node.node_type) else {
+            eprintln!("Unknown node type: {}", node.node_type);
+            return;
+        };
+        let Some(fid) = self.add_node_to_editor(template, &node.node_type, node.position, node.id, &node.parameters, node.num_ports, &node.port_names) else {
+            return;
+        };
+
+        if let Some(source) = node.script_source.as_ref().filter(|_| node.node_type == "Script") {
+            // Rebuild ports/params immediately so connections map correctly
+            if let Ok(compiled) = beamdsp::compile(source) {
+                self.rebuild_script_node_ports(fid, &compiled);
+            }
+            // Defer script_id resolution to render loop (needs document access)
+            self.pending_script_resolutions.push((fid, source.clone()));
+        }
+
+        if node.node_type == "AutomationInput" {
+            match &node.automation_display_name {
+                Some(name) => { self.user_state.automation_name_edits.insert(fid, name.clone()); }
+                None => self.user_state.pending_automation_name_queries.push((fid, node.id)),
+            }
+        }
+
+        let stem = |path: &str| std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned());
+        let data = &mut self.state.graph.nodes[fid].user_data;
+        data.nam_model_name = node.nam_model_path.as_deref()
+            .and_then(|path| path.strip_prefix("bundled:").map(str::to_string).or_else(|| stem(path)));
+        match &node.sample_data {
+            Some(SampleData::SimpleSampler { file_path, embedded_data, root_note }) => {
+                data.sample_display_name = file_path.as_deref().and_then(stem)
+                    .or_else(|| embedded_data.as_ref().map(|_| "Sample".to_string()));
+                if let Some(root_note) = root_note {
+                    data.root_note = *root_note;
+                }
+            }
+            Some(SampleData::MultiSampler { layers }) => {
+                data.sample_display_name = match layers.as_slice() {
+                    [] => None,
+                    [layer] => layer.file_path.as_deref().and_then(stem).or_else(|| Some("1 layer".to_string())),
+                    _ => Some(format!("{} layers", layers.len())),
+                };
+            }
+            None => {}
+        }
+    }
+
     /// Helper: add a node to the editor state and return its frontend ID.
     /// `num_ports` overrides the static port count for dynamic-port nodes (Mixer, SubtrackInputs).
     /// `port_names` provides per-port display names for SubtrackInputs nodes.
@@ -2351,6 +2372,14 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             } else {
                 self.track_id = None;
+            }
+        }
+
+        // Undo, redo, or another pane changed a graph
+        if self.last_topology_generation != *shared.graph_topology_generation {
+            self.last_topology_generation = *shared.graph_topology_generation;
+            if self.track_id.is_some() {
+                self.refresh_view();
             }
         }
 
@@ -2633,13 +2662,17 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
             self.handle_graph_response(graph_response, shared, graph_rect);
 
             // Sync document-level focus with node graph selection
-            if !self.state.selected_nodes.is_empty() {
-                let node_indices: Vec<u32> = self.state.selected_nodes.iter()
-                    .filter_map(|nid| self.node_id_map.get(nid))
-                    .map(|bid| bid.index())
-                    .collect();
-                if !node_indices.is_empty() {
-                    *shared.focus = lightningbeam_core::selection::FocusSelection::Nodes(node_indices);
+            // when it changes or is clicked. Otherwise leave the focus to what was selected since
+            // in another pane, as it decides what the Edit menu acts on.
+            use lightningbeam_core::selection::FocusSelection;
+            let pressed_here = ui.rect_contains_pointer(graph_rect) && ui.input(|i| i.pointer.any_pressed());
+            if pressed_here || self.state.selected_nodes != self.focused_nodes {
+                self.focused_nodes = self.state.selected_nodes.clone();
+                let ids = self.selected_backend_ids();
+                if !ids.is_empty() {
+                    *shared.focus = FocusSelection::Nodes(ids);
+                } else if matches!(shared.focus, FocusSelection::Nodes(_)) {
+                    *shared.focus = FocusSelection::None;
                 }
             }
 
@@ -2810,7 +2843,8 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                             controller.automation_set_name(backend_track_id, backend_node_id, name);
                         }
                         // Invalidate timeline automation cache so renamed lanes appear immediately
-                        *shared.graph_topology_generation += 1;
+                        drop(controller);
+                        self.graph_changed(shared);
                     }
                 }
             }
@@ -3015,6 +3049,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 let group_id = self.group_placeholder_map.get(&ctx_node_id).copied();
                 let mut close_menu = false;
                 let mut action_delete = false;
+                let mut clipboard_op = None;
                 let mut action_ungroup = false;
                 let mut action_rename = false;
                 let mut action_edit_script = false;
@@ -3046,6 +3081,12 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                                     close_menu = true;
                                 }
                                 ui.separator();
+                            }
+                            for (label, op) in [("Cut", NodeClipboardOp::Cut), ("Copy", NodeClipboardOp::Copy)] {
+                                if ui.button(label).clicked() {
+                                    clipboard_op = Some(op);
+                                    close_menu = true;
+                                }
                             }
                             if ui.button("Delete").clicked() {
                                 action_delete = true;
@@ -3086,31 +3127,15 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                             self.sync_groups_to_backend(shared);
                         }
                     } else {
-                        // Delete the node via the graph - queue the deletion
-                        if let Some(track_id) = self.track_id {
-                            if let Some(&backend_id) = self.node_id_map.get(&ctx_node_id) {
-                                if let Some(va_id) = self.va_context() {
-                                    if let Some(&backend_track_id) = shared.layer_to_track_map.get(&track_id) {
-                                        if let Some(audio_controller) = &shared.audio_controller {
-                                            let mut controller = audio_controller.lock().unwrap();
-                                            controller.graph_remove_node_from_template(
-                                                backend_track_id, va_id, backend_id.index(),
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    let action = Box::new(actions::NodeGraphAction::RemoveNode(
-                                        actions::RemoveNodeAction::new(track_id, backend_id)
-                                    ));
-                                    self.pending_action = Some(action);
-                                }
-                                // Remove from editor state
-                                self.state.graph.nodes.remove(ctx_node_id);
-                                self.node_id_map.remove(&ctx_node_id);
-                                self.backend_to_frontend_map.remove(&backend_id);
-                            }
-                        }
+                        clipboard_op = Some(NodeClipboardOp::Delete);
                     }
+                }
+                if let Some(op) = clipboard_op {
+                    // Act on the whole selection if the clicked node is part of it
+                    if !self.state.selected_nodes.contains(&ctx_node_id) {
+                        self.state.selected_nodes = vec![ctx_node_id];
+                    }
+                    self.run_clipboard_op(op, egui::Pos2::ZERO, shared);
                 }
                 if action_edit_script {
                     if let Some(script_id) = self.state.graph.nodes.get(ctx_node_id)
@@ -3191,6 +3216,18 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                     .collect();
                 for gid in group_ids_to_ungroup {
                     self.ungroup(gid, shared);
+                }
+            }
+
+            // Handle clipboard commands, unless they were meant for a text field
+            if let Some(op) = shared.pending_node_clipboard.take() {
+                if !ui.ctx().wants_keyboard_input() {
+                    // Paste at the pointer, or in the middle of the pane if it's elsewhere
+                    let at = ui.input(|i| i.pointer.hover_pos())
+                        .filter(|&p| graph_rect.contains(p) && ui.rect_contains_pointer(graph_rect))
+                        .unwrap_or(graph_rect.center());
+                    let at = (at - graph_rect.min - self.state.pan_zoom.pan) / self.state.pan_zoom.zoom;
+                    self.run_clipboard_op(op, at.to_pos2(), shared);
                 }
             }
 

@@ -575,10 +575,12 @@ where
             self.pan_zoom.pan += ui.ctx().input(|i| i.pointer.delta());
         }
 
-        // Deselect and deactivate finder if the editor background is clicked,
-        // *or* if the the mouse clicks off the ui
-        if click_on_background || (mouse.any_click() && !cursor_in_editor) {
+        // Deselect and deactivate finder if the editor background is clicked. A click off the ui
+        // keeps the selection, as it may be on a menu item that acts on it.
+        if click_on_background {
             self.selected_nodes = Vec::new();
+        }
+        if click_on_background || (mouse.any_click() && !cursor_in_editor) {
             self.node_finder = None;
         }
 
