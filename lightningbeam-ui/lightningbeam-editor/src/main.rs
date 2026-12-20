@@ -1280,7 +1280,7 @@ struct EditorApp {
     brush_preview_pixels: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, Vec<u8>)>>>,
     // Audio engine integration
     #[allow(dead_code)] // Must be kept alive to maintain audio output
-    audio_stream: Option<cpal::Stream>,
+    audio_stream: Option<daw_backend::OutputStream>,
     audio_controller: Option<std::sync::Arc<std::sync::Mutex<daw_backend::EngineController>>>,
     /// Holds `input_tx` and device info needed to open the microphone stream on
     /// demand (when the user selects an audio input track).

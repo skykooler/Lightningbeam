@@ -1698,6 +1698,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "windows 0.62.2",
  "zip",
 ]
 

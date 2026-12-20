@@ -35,10 +35,48 @@ pub trait EventEmitter: Send + Sync {
     fn emit(&self, event: AudioEvent);
 }
 
-/// Simple audio system that handles cpal initialization internally
+/// The audio output. It plays until dropped.
+pub enum OutputStream {
+    Cpal(cpal::Stream),
+    #[cfg(windows)]
+    LowLatency(io::wasapi_output::LowLatencyOutput),
+}
+
+impl OutputStream {
+    fn play(
+        device: &cpal::Device,
+        mut config: cpal::StreamConfig,
+        buffer_size: u32,
+        mut render: impl FnMut(&mut [f32]) + Send + 'static,
+    ) -> Result<Self, String> {
+        // cpal can't make buffers smaller than the default on Windows, only larger
+        #[cfg(windows)]
+        match io::wasapi_output::LowLatencyOutput::open(buffer_size, config.sample_rate, config.channels as u32) {
+            Ok(output) => {
+                eprintln!("[AUDIO] Low-latency output: {} frames at a time", output.period);
+                return Ok(Self::LowLatency(output.start(render)));
+            }
+            Err(e) => eprintln!("[AUDIO] Not using low-latency output: {e}"),
+        }
+
+        config.buffer_size = cpal::BufferSize::Fixed(buffer_size);
+        let stream = device
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| render(data),
+                |err| eprintln!("Output stream error: {}", err),
+                None,
+            )
+            .map_err(|e| format!("Failed to build output stream: {e:?}"))?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self::Cpal(stream))
+    }
+}
+
+/// Simple audio system that handles audio device initialization internally
 pub struct AudioSystem {
     pub controller: EngineController,
-    pub stream: cpal::Stream,
+    pub stream: OutputStream,
     pub sample_rate: u32,
     pub channels: u32,
     /// Event receiver for polling audio events (only present when no EventEmitter is provided)
@@ -120,35 +158,19 @@ impl AudioSystem {
             }
         }
 
-        // Build output stream
-        let mut output_config: cpal::StreamConfig = default_output_config.into();
-
-        // WASAPI shared mode on Windows does not support fixed buffer sizes.
-        // Use the device default on Windows; honor the requested size on other platforms.
-        if cfg!(target_os = "windows") {
-            output_config.buffer_size = cpal::BufferSize::Default;
-        } else {
-            output_config.buffer_size = cpal::BufferSize::Fixed(buffer_size);
-        }
-
+        // Build and start the output stream
         let mut output_buffer = vec![0.0f32; 16384];
-
-        let output_stream = output_device
-            .build_output_stream(
-                &output_config,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let buf = &mut output_buffer[..data.len()];
-                    buf.fill(0.0);
-                    engine.process(buf);
-                    data.copy_from_slice(buf);
-                },
-                |err| eprintln!("Output stream error: {}", err),
-                None,
-            )
-            .map_err(|e| format!("Failed to build output stream: {e:?}"))?;
-
-        // Start output stream
-        output_stream.play().map_err(|e| e.to_string())?;
+        let output_stream = OutputStream::play(
+            &output_device,
+            default_output_config.into(),
+            buffer_size,
+            move |data: &mut [f32]| {
+                let buf = &mut output_buffer[..data.len()];
+                buf.fill(0.0);
+                engine.process(buf);
+                data.copy_from_slice(buf);
+            },
+        )?;
 
         // Spawn emitter thread if provided, or store event_rx for manual polling
         let event_rx_option = if let Some(emitter) = event_emitter {
