@@ -11,7 +11,7 @@ mod mobile;
 
 use backend::{BackendNodeId, GraphBackend};
 use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, ValueType};
-use super::{NodeClipboardOp, NodePath};
+use super::{ClipboardOp, NodePath};
 use eframe::egui;
 use egui_node_graph2::*;
 use std::collections::{HashMap, HashSet};
@@ -3082,7 +3082,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                                 }
                                 ui.separator();
                             }
-                            for (label, op) in [("Cut", NodeClipboardOp::Cut), ("Copy", NodeClipboardOp::Copy)] {
+                            for (label, op) in [("Cut", ClipboardOp::Cut), ("Copy", ClipboardOp::Copy)] {
                                 if ui.button(label).clicked() {
                                     clipboard_op = Some(op);
                                     close_menu = true;
@@ -3127,7 +3127,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                             self.sync_groups_to_backend(shared);
                         }
                     } else {
-                        clipboard_op = Some(NodeClipboardOp::Delete);
+                        clipboard_op = Some(ClipboardOp::Delete);
                     }
                 }
                 if let Some(op) = clipboard_op {

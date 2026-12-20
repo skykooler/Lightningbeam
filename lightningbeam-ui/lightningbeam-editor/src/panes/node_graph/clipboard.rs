@@ -1,7 +1,7 @@
 //! Copying, cutting, pasting and deleting nodes, at track level or inside a voice allocator.
 
 use super::*;
-use crate::panes::{NodeClipboardOp, SharedPaneState};
+use crate::panes::{ClipboardOp, SharedPaneState};
 use daw_backend::audio::node_graph::{GraphPreset, SerializedConnection, SerializedNode};
 use lightningbeam_core::clipboard::ClipboardContent;
 
@@ -68,12 +68,12 @@ impl NodeGraphPane {
     }
 
     /// Run a clipboard operation on the selection. Pastes go to `paste_at`, in graph coordinates.
-    pub(super) fn run_clipboard_op(&mut self, op: NodeClipboardOp, paste_at: egui::Pos2, shared: &mut SharedPaneState) {
+    pub(super) fn run_clipboard_op(&mut self, op: ClipboardOp, paste_at: egui::Pos2, shared: &mut SharedPaneState) {
         let result = match op {
-            NodeClipboardOp::Copy => self.copy_nodes(shared).map(|_| ()),
-            NodeClipboardOp::Cut => self.copy_nodes(shared).and_then(|ids| self.delete_nodes(ids, "Cut nodes", shared)),
-            NodeClipboardOp::Delete => self.delete_nodes(self.selected_backend_ids(), "Delete nodes", shared),
-            NodeClipboardOp::Paste => self.paste_nodes(paste_at, shared),
+            ClipboardOp::Copy => self.copy_nodes(shared).map(|_| ()),
+            ClipboardOp::Cut => self.copy_nodes(shared).and_then(|ids| self.delete_nodes(ids, "Cut nodes", shared)),
+            ClipboardOp::Delete => self.delete_nodes(self.selected_backend_ids(), "Delete nodes", shared),
+            ClipboardOp::Paste => self.paste_nodes(paste_at, shared),
         };
         if let Err(e) = result {
             eprintln!("Node graph {op:?} failed: {e}");

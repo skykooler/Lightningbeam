@@ -202,9 +202,9 @@ impl OnionSkinSettings {
     }
 }
 
-/// A clipboard operation on the nodes selected in the node graph
+/// A clipboard operation for a pane to carry out on its own selection
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NodeClipboardOp {
+pub enum ClipboardOp {
     Copy,
     Cut,
     Paste,
@@ -377,9 +377,6 @@ pub struct SharedPaneState<'a> {
     /// GraphLoadPreset command so the repaint loop stays alive until the
     /// audio thread sends GraphPresetLoaded back
     pub pending_graph_loads: &'a std::sync::Arc<std::sync::atomic::AtomicU32>,
-    /// Set by panes (e.g. piano roll) when they handle Ctrl+C/X/V internally,
-    /// so main.rs skips its own clipboard handling for the current frame
-    pub clipboard_consumed: &'a mut bool,
     /// Remappable keyboard shortcut manager
     pub keymap: &'a crate::keymap::KeymapManager,
     /// Set by MenuAction::Group when focus is Nodes — consumed by node graph pane
@@ -387,7 +384,9 @@ pub struct SharedPaneState<'a> {
     /// Set by MenuAction::Group (ungroup variant) when focus is Nodes — consumed by node graph pane
     pub pending_node_ungroup: &'a mut bool,
     /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane
-    pub pending_node_clipboard: &'a mut Option<NodeClipboardOp>,
+    pub pending_node_clipboard: &'a mut Option<ClipboardOp>,
+    /// The same for notes — consumed by piano roll pane
+    pub pending_note_clipboard: &'a mut Option<ClipboardOp>,
     /// Test mode state for event recording (debug builds only)
     #[cfg(debug_assertions)]
     pub test_mode: &'a mut crate::test_mode::TestModeState,

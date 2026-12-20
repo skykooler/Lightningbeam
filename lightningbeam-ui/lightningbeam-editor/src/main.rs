@@ -1266,7 +1266,8 @@ struct EditorApp {
     /// Set by MenuAction::Ungroup when focus is Nodes — consumed by node graph pane next frame
     pending_node_ungroup: bool,
     /// Set by Cut/Copy/Paste/Delete when they apply to nodes — consumed by node graph pane next frame
-    pending_node_clipboard: Option<panes::NodeClipboardOp>,
+    pending_node_clipboard: Option<panes::ClipboardOp>,
+    pending_note_clipboard: Option<panes::ClipboardOp>,
     #[allow(dead_code)] // Stored for future export/recording configuration
     audio_sample_rate: u32,
     #[allow(dead_code)]
@@ -1663,6 +1664,7 @@ impl EditorApp {
             pending_node_group: false,
             pending_node_ungroup: false,
             pending_node_clipboard: None,
+            pending_note_clipboard: None,
             audio_sample_rate,
             audio_channels,
             video_manager: std::sync::Arc::new(std::sync::Mutex::new(
@@ -2918,6 +2920,10 @@ impl EditorApp {
         matches!(self.focus, lightningbeam_core::selection::FocusSelection::Nodes(_))
     }
 
+    fn notes_focused(&self) -> bool {
+        matches!(self.focus, lightningbeam_core::selection::FocusSelection::Notes { .. })
+    }
+
     /// Copy the current selection to the clipboard
     fn clipboard_copy_selection(&mut self) {
         use lightningbeam_core::clipboard::{ClipboardContent, ClipboardLayerType};
@@ -3312,10 +3318,10 @@ impl EditorApp {
                 // TODO: insert copied layers as siblings at the current selection point.
             }
             ClipboardContent::AudioNodes { .. } => {
-                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Paste);
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Paste);
             }
             ClipboardContent::MidiNotes { .. } => {
-                // MIDI notes are pasted directly in the piano roll pane, not here
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Paste);
             }
             ClipboardContent::RasterPixels { pixels, width, height } => {
                 let Some(layer_id) = self.active_layer_id else { return };
@@ -3951,13 +3957,22 @@ impl EditorApp {
                 }
             }
             MenuAction::Cut if self.nodes_focused() => {
-                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Cut);
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Cut);
             }
             MenuAction::Copy if self.nodes_focused() => {
-                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Copy);
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Copy);
             }
             MenuAction::Delete if self.nodes_focused() => {
-                self.pending_node_clipboard = Some(panes::NodeClipboardOp::Delete);
+                self.pending_node_clipboard = Some(panes::ClipboardOp::Delete);
+            }
+            MenuAction::Cut if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Cut);
+            }
+            MenuAction::Copy if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Copy);
+            }
+            MenuAction::Delete if self.notes_focused() => {
+                self.pending_note_clipboard = Some(panes::ClipboardOp::Delete);
             }
             MenuAction::Cut => {
                 self.clipboard_copy_selection();
@@ -7845,8 +7860,6 @@ impl eframe::App for EditorApp {
         // Main pane area (editor mode)
         let mut layout_action: Option<LayoutAction> = None;
         // Per-frame scratch consumed by the post-render drain (see FrameScratch).
-        // Declared outside the closure because some of it (clipboard_consumed) is read
-        // after the panel closes.
         let mut scratch = FrameScratch::default();
         #[cfg(debug_assertions)]
         {
@@ -8240,6 +8253,7 @@ impl eframe::App for EditorApp {
 
         // Panes have had their chance to act on this; don't let it wait for one to be opened
         self.pending_node_clipboard = None;
+        self.pending_note_clipboard = None;
 
         // Handle ESC key and click-outside to cancel split preview
         if let SplitPreviewMode::Active { hovered_pane, .. } = &self.split_preview_mode {
@@ -8286,36 +8300,33 @@ impl eframe::App for EditorApp {
             // Handle clipboard events (Ctrl+C/X/V) — winit converts these to
             // Event::Copy/Cut/Paste instead of regular key events, so
             // check_shortcuts won't see them via key_pressed().
-            // Skip if a pane (e.g. piano roll) already handled the clipboard event.
-            let mut clipboard_handled = scratch.clipboard_consumed;
-            if !scratch.clipboard_consumed {
-                for event in &i.events {
-                    match event {
-                        egui::Event::Copy => {
-                            self.handle_menu_action(MenuAction::Copy);
-                            clipboard_handled = true;
-                        }
-                        egui::Event::Cut => {
-                            self.handle_menu_action(MenuAction::Cut);
-                            clipboard_handled = true;
-                        }
-                        egui::Event::Paste(_) => {
-                            self.handle_menu_action(MenuAction::Paste);
-                            clipboard_handled = true;
-                        }
-                        // When text/plain is absent from the system clipboard egui-winit
-                        // falls through to a Key event instead of Event::Paste.
-                        egui::Event::Key {
-                            key: egui::Key::V,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if modifiers.ctrl || modifiers.command => {
-                            self.handle_menu_action(MenuAction::Paste);
-                            clipboard_handled = true;
-                        }
-                        _ => {}
+            let mut clipboard_handled = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Copy => {
+                        self.handle_menu_action(MenuAction::Copy);
+                        clipboard_handled = true;
                     }
+                    egui::Event::Cut => {
+                        self.handle_menu_action(MenuAction::Cut);
+                        clipboard_handled = true;
+                    }
+                    egui::Event::Paste(_) => {
+                        self.handle_menu_action(MenuAction::Paste);
+                        clipboard_handled = true;
+                    }
+                    // When text/plain is absent from the system clipboard egui-winit
+                    // falls through to a Key event instead of Event::Paste.
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command => {
+                        self.handle_menu_action(MenuAction::Paste);
+                        clipboard_handled = true;
+                    }
+                    _ => {}
                 }
             }
 
@@ -8365,8 +8376,8 @@ impl eframe::App for EditorApp {
                 }
             }
         });
-        if self.pending_node_clipboard.is_some() {
-            ctx.request_repaint(); // the node graph pane acts on it next frame
+        if self.pending_node_clipboard.is_some() || self.pending_note_clipboard.is_some() {
+            ctx.request_repaint(); // the pane acts on it next frame
         }
 
         // Record tool changes for test mode (debug builds only)
@@ -8469,7 +8480,6 @@ struct FrameScratch {
     pending_actions: Vec<Box<dyn lightningbeam_core::action::Action>>,
     pending_menu_actions: Vec<MenuAction>,
     effect_thumbnail_requests: Vec<Uuid>,
-    clipboard_consumed: bool,
     empty_thumbnail_cache: HashMap<Uuid, Vec<u8>>,
     #[cfg(debug_assertions)]
     synthetic_input: Option<test_mode::SyntheticInput>,
@@ -8600,11 +8610,11 @@ impl EditorApp {
                     region_select_mode: &mut self.region_select_mode,
                     lasso_mode: &mut self.lasso_mode,
                     pending_graph_loads: &self.pending_graph_loads,
-                    clipboard_consumed: &mut scratch.clipboard_consumed,
                     keymap: &self.keymap,
                     pending_node_group: &mut self.pending_node_group,
                     pending_node_ungroup: &mut self.pending_node_ungroup,
                     pending_node_clipboard: &mut self.pending_node_clipboard,
+                    pending_note_clipboard: &mut self.pending_note_clipboard,
                     #[cfg(debug_assertions)]
                     test_mode: &mut self.test_mode,
                     #[cfg(debug_assertions)]
