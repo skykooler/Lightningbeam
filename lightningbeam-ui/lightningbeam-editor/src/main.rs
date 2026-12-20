@@ -522,6 +522,85 @@ impl ToolIconCache {
     }
 }
 
+/// Start screen sizing for a given window width: recent projects beside the project cards when both
+/// fit (shrinking, then wrapping the cards as needed), otherwise stacked.
+#[derive(Debug, PartialEq)]
+struct StartScreenLayout {
+    stacked: bool,
+    recent_width: f32,
+    card_size: f32,
+    cards_per_row: usize,
+    content_width: f32,
+}
+
+impl StartScreenLayout {
+    const CARD_COUNT: usize = 4;
+    const CARD_GAP: f32 = 24.0;
+    const COLUMN_GAP: f32 = 60.0;
+    const MAX_CARD: f32 = 180.0;
+    const MIN_CARD: f32 = 130.0;
+    const RECENT_WIDTH: f32 = 350.0;
+    const MARGIN: f32 = 32.0;
+
+    fn for_width(available: f32) -> Self {
+        let usable = (available - 2.0 * Self::MARGIN).max(1.0);
+        // Largest card that lets `n` sit side by side in `width`
+        let card_for = |width: f32, n: usize| {
+            ((width - Self::CARD_GAP * (n - 1) as f32) / n as f32).min(Self::MAX_CARD)
+        };
+        let beside = usable - Self::RECENT_WIDTH - Self::COLUMN_GAP;
+
+        let (stacked, width, cards_per_row) = if card_for(beside, 4) >= Self::MIN_CARD {
+            (false, beside, 4)
+        } else if card_for(beside, 2) >= Self::MIN_CARD {
+            (false, beside, 2)
+        } else if card_for(usable, 4) >= Self::MIN_CARD {
+            (true, usable, 4)
+        } else {
+            (true, usable, 2)
+        };
+
+        let mut layout = Self {
+            stacked,
+            recent_width: Self::RECENT_WIDTH.min(usable),
+            card_size: card_for(width, cards_per_row).max(1.0),
+            cards_per_row,
+            content_width: 0.0,
+        };
+        layout.content_width = if stacked {
+            layout.cards_width().max(layout.recent_width)
+        } else {
+            layout.recent_width + Self::COLUMN_GAP + layout.cards_width()
+        };
+        layout
+    }
+
+    fn cards_width(&self) -> f32 {
+        let n = self.cards_per_row as f32;
+        n * self.card_size + (n - 1.0) * Self::CARD_GAP
+    }
+}
+
+#[cfg(test)]
+mod start_screen_layout_tests {
+    use super::StartScreenLayout;
+
+    #[test]
+    fn start_screen_fits_every_window_width() {
+        for width in 360..=3840 {
+            let layout = StartScreenLayout::for_width(width as f32);
+            assert!(layout.content_width <= width as f32, "cut off at {width}: {layout:?}");
+        }
+    }
+
+    #[test]
+    fn start_screen_shows_full_size_cards_on_a_macbook_air() {
+        let layout = StartScreenLayout::for_width(1470.0);
+        assert!(!layout.stacked);
+        assert_eq!((layout.cards_per_row, layout.card_size), (4, StartScreenLayout::MAX_CARD));
+    }
+}
+
 /// Icon cache for focus card icons (start screen)
 struct FocusIconCache {
     icons: HashMap<FocusIcon, egui::TextureHandle>,
@@ -1684,142 +1763,135 @@ impl EditorApp {
     /// Render the start screen with recent projects and new project options
     fn render_start_screen(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            let available = ui.available_rect_before_wrap();
+            let available = ui.available_size();
+            let layout = StartScreenLayout::for_width(available.x);
 
-            // Calculate content dimensions
-            let card_size: f32 = 180.0;
-            let card_spacing: f32 = 24.0;
-            let left_width: f32 = 350.0;
-            let right_width = (card_size * 3.0) + (card_spacing * 2.0);
-            let content_width = (left_width + right_width + 80.0).min(available.width() - 100.0);
-            let content_height: f32 = 450.0; // Approximate height of content
+            // Scrolls only when the window is too short for the content
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // Center vertically using the height measured last frame
+                let height_id = egui::Id::new("start_screen_content_height");
+                let last_height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(450.0);
+                ui.add_space(((available.y - last_height) / 2.0).max(0.0));
+                let top = ui.cursor().top();
 
-            // Center content both horizontally and vertically
-            let content_rect = egui::Rect::from_center_size(
-                available.center(),
-                egui::vec2(content_width, content_height),
-            );
-
-            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                 ui.vertical_centered(|ui| {
-                    // Title
                     ui.heading(egui::RichText::new("Welcome to Lightningbeam!")
                         .size(42.0)
                         .strong());
-
-                    ui.add_space(50.0);
-
-                    // Main content area - two columns side by side
-                    let recent_files = self.config.get_recent_files();
-
-                    // Use columns for proper two-column layout
-                    ui.columns(2, |columns| {
-                        // Left column: Recent projects (stacked vertically)
-                        columns[0].vertical(|ui| {
-                            // Reopen last session section
-                            ui.label(egui::RichText::new("Reopen last session")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(16.0);
-
-                            if let Some(last_file) = recent_files.first() {
-                                let file_name = last_file.file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "Unknown".to_string());
-                                if self.render_file_item(ui, &file_name, left_width) {
-                                    self.load_from_file(last_file.clone());
-                                    self.app_mode = AppMode::Editor;
-                                }
-                            } else {
-                                ui.label(egui::RichText::new("No recent session")
-                                    .color(egui::Color32::from_gray(120)));
-                            }
-
-                            ui.add_space(32.0);
-
-                            // Recent projects section
-                            ui.label(egui::RichText::new("Recent projects")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(16.0);
-
-                            if recent_files.len() > 1 {
-                                for file in recent_files.iter().skip(1).take(5) {
-                                    let file_name = file.file_name()
-                                        .map(|s| s.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| "Unknown".to_string());
-                                    if self.render_file_item(ui, &file_name, left_width) {
-                                        self.load_from_file(file.clone());
-                                        self.app_mode = AppMode::Editor;
-                                    }
-                                    ui.add_space(8.0);
-                                }
-                            } else {
-                                ui.label(egui::RichText::new("No other recent projects")
-                                    .color(egui::Color32::from_gray(120)));
-                            }
-                        });
-
-                        // Right column: Create new project
-                        columns[1].vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Create a new project")
-                                .size(18.0)
-                                .strong());
-                            ui.add_space(24.0);
-
-                            // Focus cards in a horizontal row
-                            ui.horizontal(|ui| {
-                                // Animation
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Animation", FocusIcon::Animation);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(0);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Music
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Music", FocusIcon::Music);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(2);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Video editing
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Video editing", FocusIcon::Video);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(1);
-                                }
-
-                                ui.add_space(card_spacing);
-
-                                // Painting
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(card_size, card_size + 40.0),
-                                    egui::Sense::click(),
-                                );
-                                self.render_focus_card_with_icon(ui, rect, response.hovered(), "Painting", FocusIcon::Painting);
-                                if response.clicked() {
-                                    self.create_new_project_with_focus(5);
-                                }
-                            });
-                        });
-                    });
                 });
+                ui.add_space(50.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0; // gaps below are explicit
+                    ui.add_space(((ui.available_width() - layout.content_width) / 2.0).max(0.0));
+                    if layout.stacked {
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.content_width);
+                            self.render_start_screen_cards(ui, &layout);
+                            ui.add_space(32.0);
+                            self.render_start_screen_recent(ui, layout.recent_width);
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.recent_width);
+                            self.render_start_screen_recent(ui, layout.recent_width);
+                        });
+                        ui.add_space(StartScreenLayout::COLUMN_GAP);
+                        ui.vertical(|ui| {
+                            ui.set_width(layout.cards_width());
+                            self.render_start_screen_cards(ui, &layout);
+                        });
+                    }
+                });
+
+                let height = ui.min_rect().bottom() - top;
+                if (height - last_height).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(height_id, height));
+                    ui.ctx().request_repaint();
+                }
             });
         });
+    }
+
+    /// Start screen: last session and recent projects (stacked vertically)
+    fn render_start_screen_recent(&mut self, ui: &mut egui::Ui, width: f32) {
+        let recent_files = self.config.get_recent_files();
+        let mut open = None;
+
+        ui.label(egui::RichText::new("Reopen last session").size(18.0).strong());
+        ui.add_space(16.0);
+        if let Some(last_file) = recent_files.first() {
+            let file_name = last_file.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
+            if self.render_file_item(ui, &file_name, width) {
+                open = Some(last_file.clone());
+            }
+        } else {
+            ui.label(egui::RichText::new("No recent session").color(egui::Color32::from_gray(120)));
+        }
+
+        ui.add_space(32.0);
+
+        ui.label(egui::RichText::new("Recent projects").size(18.0).strong());
+        ui.add_space(16.0);
+        if recent_files.len() > 1 {
+            for file in recent_files.iter().skip(1).take(5) {
+                let file_name = file.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                if self.render_file_item(ui, &file_name, width) {
+                    open = Some(file.clone());
+                }
+                ui.add_space(8.0);
+            }
+        } else {
+            ui.label(egui::RichText::new("No other recent projects").color(egui::Color32::from_gray(120)));
+        }
+
+        if let Some(file) = open {
+            self.load_from_file(file);
+            self.app_mode = AppMode::Editor;
+        }
+    }
+
+    /// Start screen: one card per project type, wrapped to the layout's cards per row
+    fn render_start_screen_cards(&mut self, ui: &mut egui::Ui, layout: &StartScreenLayout) {
+        // (title, icon, layout index)
+        const CARDS: [(&str, FocusIcon, usize); StartScreenLayout::CARD_COUNT] = [
+            ("Animation", FocusIcon::Animation, 0),
+            ("Music", FocusIcon::Music, 2),
+            ("Video editing", FocusIcon::Video, 1),
+            ("Painting", FocusIcon::Painting, 5),
+        ];
+
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("Create a new project").size(18.0).strong());
+        });
+        ui.add_space(24.0);
+
+        let mut chosen = None;
+        for (row, cards) in CARDS.chunks(layout.cards_per_row).enumerate() {
+            if row > 0 {
+                ui.add_space(StartScreenLayout::CARD_GAP);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = StartScreenLayout::CARD_GAP;
+                for &(title, icon, layout_index) in cards {
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(layout.card_size, layout.card_size + 40.0),
+                        egui::Sense::click(),
+                    );
+                    self.render_focus_card_with_icon(ui, rect, response.hovered(), title, icon);
+                    if response.clicked() {
+                        chosen = Some(layout_index);
+                    }
+                }
+            });
+        }
+        if let Some(layout_index) = chosen {
+            self.create_new_project_with_focus(layout_index);
+        }
     }
 
     /// Render a clickable file item (for recent projects list)
@@ -1833,7 +1905,7 @@ impl EditorApp {
             egui::Color32::from_rgb(55, 60, 70)
         };
 
-        let painter = ui.painter();
+        let painter = ui.painter_at(rect); // clips long file names to the item
         painter.rect_filled(rect, 4.0, bg_color);
 
         painter.text(
@@ -1871,7 +1943,7 @@ impl EditorApp {
 
         // Get or load the SVG icon texture
         let ctx = ui.ctx().clone();
-        if let Some(texture) = self.focus_icon_cache.get_or_load(icon, icon_color, icon_display_size, &ctx) {
+        if let Some(texture) = self.focus_icon_cache.get_or_load(icon, icon_color, StartScreenLayout::MAX_CARD, &ctx) {
             let texture_size = texture.size_vec2();
             let scale = icon_display_size / texture_size.x.max(texture_size.y);
             let scaled_size = texture_size * scale;
