@@ -135,8 +135,8 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
 ### Android
 
-Android support is unfinished: choosing and sharing files, typing, the microphone, the camera and MIDI
-devices don't work yet.
+Android support is unfinished: the microphone, the camera, MIDI devices, and copying to and from other apps
+don't work yet.
 
 Install Java 17 or newer, Gradle 9, and with Android's SDK manager, `platform-tools`, `platforms/android-36`,
 `build-tools/36.0.0` and an NDK (r29 is known to work). Set `ANDROID_HOME` to the SDK and

@@ -6917,6 +6917,8 @@ impl eframe::App for EditorApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.keyboard_inset.apply(raw_input);
+        #[cfg(target_os = "android")]
+        system::android::read_typing(ctx, raw_input);
         self.tablet.poll(ctx, raw_input, self.selected_tool);
 
         // Pressure and tilt are now in the global AtomicU32 cells (tablet::current_pressure /
@@ -6958,6 +6960,7 @@ impl eframe::App for EditorApp {
         self.render_oversized_paste_prompt(ctx);
         // Prompt to save unsaved changes before switching files (New / Open / Open Recent).
         self.render_unsaved_prompt(ctx);
+        file_dialog::show_prompts(ctx);
 
         // === Raster fault-in (Phase 3 paging) ===
         // The canvas records raster keyframe ids whose `raw_pixels` weren't resident

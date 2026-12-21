@@ -9,6 +9,8 @@ mod ios;
 mod ios_audio;
 #[cfg(target_os = "ios")]
 mod ios_web;
+#[cfg(any(target_os = "android", test))]
+mod text_bridge;
 
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -38,6 +40,8 @@ pub fn init(cc: &eframe::CreationContext) {
         ios::show_in_scene(cc);
         ios::observe();
     }
+    #[cfg(target_os = "android")]
+    android::set_up_keyboard();
 }
 
 /// Draw a frame even if egui is idle
@@ -243,7 +247,9 @@ pub fn hide_unwanted_keyboard(ctx: &egui::Context) {
             ios::hide_keyboard(mtm);
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    android::update_keyboard(ctx);
+    #[cfg(not(phone))]
     let _ = ctx;
 }
 

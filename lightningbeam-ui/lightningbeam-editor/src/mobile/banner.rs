@@ -102,7 +102,7 @@ fn show_transfer(ui: &mut egui::Ui, id: u64, done: f32, width: f32, pal: &Palett
             ui.horizontal(|ui| {
                 // Nothing is known at first
                 let percent = if done > 0.0 { format!(" {:.0}%", done * 100.0) } else { "…".to_string() };
-                ui.label(egui::RichText::new(format!("Importing from Photos{percent}")).strong().color(pal.text));
+                ui.label(egui::RichText::new(format!("{}{percent}", crate::file_dialog::TRANSFER)).strong().color(pal.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(64.0, 32.0))).clicked() {
                         crate::file_dialog::cancel_transfer(id);

@@ -1,6 +1,8 @@
+use super::text_bridge::{difference, replace_selection, Field};
 use super::{KEYBOARD_HEIGHT, SUSPENDING};
 use eframe::egui;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::OnceLock;
@@ -24,6 +26,12 @@ pub fn prepare_files() {
     std::env::set_var("HOME", &home);
     std::env::set_var("TMPDIR", home.join("tmp"));
     let _ = std::fs::create_dir_all(home.join("tmp"));
+    // Files that were being copied from other apps when we were last closed
+    for entry in std::fs::read_dir(home.join("tmp")).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("incoming-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     if let Err(e) = unpack_presets(&home.join("presets")) {
         eprintln!("❌ Couldn't unpack the factory presets: {e}");
     }
@@ -89,4 +97,142 @@ pub fn read_insets(raw_input: &mut egui::RawInput) {
         SUSPENDING.store(true, Relaxed);
     }
     LAST.set((Some(insets), raw_input.focused));
+}
+
+thread_local! {
+    static TYPING: RefCell<Typing> = RefCell::default();
+}
+
+#[derive(Default)]
+struct Typing {
+    /// The egui field being typed in
+    id: Option<egui::Id>,
+    /// What's in it, as far as both sides know
+    field: Field,
+    /// What Android last said
+    heard: Field,
+    /// What we've told Android since. It says each of these back some time later.
+    told: VecDeque<Field>,
+}
+
+/// Choose what kind of keyboard to use. Call before one opens, as changing this moves its cursor.
+pub fn set_up_keyboard() {
+    use winit::platform::android::activity::input::{ImeOptions, InputType, TextInputAction};
+    app().set_ime_editor_info(
+        // With an enter key, which works for fields with one line too
+        InputType::TYPE_CLASS_TEXT | InputType::TYPE_TEXT_FLAG_MULTI_LINE,
+        TextInputAction::None,
+        // Without a copy of the field over the whole screen when it's sideways
+        ImeOptions::IME_FLAG_NO_FULLSCREEN | ImeOptions::IMG_FLAG_NO_EXTRACT_UI,
+    );
+}
+
+/// winit doesn't notice typing, so MainActivity.java tells us
+#[no_mangle]
+extern "system" fn Java_com_lightningbeam_editor_MainActivity_typed(_env: jni::JNIEnv, _: jni::objects::JClass) {
+    super::request_repaint();
+}
+
+/// Android counts in UTF-16
+fn utf16_length(text: &str, chars: usize) -> usize {
+    text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+fn chars_before(text: &str, utf16: usize) -> usize {
+    let mut seen = 0;
+    text.chars()
+        .take_while(|c| {
+            seen += c.len_utf16();
+            seen <= utf16
+        })
+        .count()
+}
+
+/// Give egui what was typed on the on-screen keyboard. Call at the start of a frame.
+pub fn read_typing(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    TYPING.with_borrow_mut(|typing| {
+        let state = app().text_input_state();
+        let (a, b) = (state.selection.start.min(state.selection.end), state.selection.start.max(state.selection.end));
+        let now = Field { selection: chars_before(&state.text, a)..chars_before(&state.text, b), text: state.text };
+        if now == typing.heard {
+            return;
+        }
+        typing.heard = now.clone();
+        if let Some(index) = typing.told.iter().position(|told| *told == now) {
+            typing.told.drain(..=index);
+            return;
+        }
+        let Some(id) = typing.id.filter(|id| now != typing.field && ctx.memory(|m| m.has_focus(*id))) else { return };
+        let Some(mut edit) = egui::TextEdit::load_state(ctx, id) else { return };
+        let mut select = now.selection.clone();
+        if now.text != typing.field.text {
+            let (replaced, text) = difference(&typing.field.text, &now);
+            select = replaced;
+            raw_input.events.extend(replace_selection(&text));
+        }
+        let cursor = egui::text::CCursor::new;
+        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(cursor(select.start), cursor(select.end))));
+        edit.store(ctx, id);
+        typing.field = now;
+    });
+}
+
+/// egui doesn't always say when a field gets the focus, but the field's undo history starts with its text
+fn text_when_focused(ctx: &egui::Context, id: egui::Id) -> Option<String> {
+    let mut edit = egui::TextEdit::load_state(ctx, id)?;
+    let mut history = edit.undoer();
+    if history.is_in_flux() {
+        // The newest text can't be read from it, but can from a new one
+        edit.clear_undoer();
+        edit.store(ctx, id);
+        return None;
+    }
+    let nothing = (egui::text::CCursorRange::default(), "\0".to_owned());
+    history.undo(&nothing).map(|(_, text)| text.clone())
+}
+
+/// Tell the on-screen keyboard about the field in use, if it isn't as the keyboard left it, and open it when
+/// a field is tapped. Call at the end of a frame.
+pub fn update_keyboard(ctx: &egui::Context) {
+    use winit::platform::android::activity::input::{TextInputState, TextSpan};
+    let Some(id) = ctx.memory(|m| m.focused()).filter(|_| ctx.output(|o| o.ime.is_some())) else {
+        TYPING.with_borrow_mut(|typing| typing.id = None);
+        return;
+    };
+    let is_new = TYPING.with_borrow(|typing| typing.id != Some(id));
+    TYPING.with_borrow_mut(|typing| {
+        let text = ctx.output(|o| {
+            let fields = o.events.iter().rev().map(|e| e.widget_info()).filter(|i| i.typ == egui::WidgetType::TextEdit);
+            fields.filter_map(|i| i.current_text_value.clone()).next()
+        });
+        let text = match text {
+            Some(text) => text,
+            None if is_new => match text_when_focused(ctx, id) {
+                Some(text) => text,
+                None => return ctx.request_repaint(), // it's known next frame
+            },
+            None => typing.field.text.clone(),
+        };
+        let range = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
+        let selection = range.map_or(typing.field.selection.clone(), |r| r.as_sorted_char_range());
+        let field = Field { text, selection };
+        if is_new || field != typing.field {
+            let span = TextSpan {
+                start: utf16_length(&field.text, field.selection.start),
+                end: utf16_length(&field.text, field.selection.end),
+            };
+            typing.told.push_back(field.clone());
+            if typing.told.len() > 16 {
+                typing.told.pop_front();
+            }
+            app().set_text_input_state(TextInputState { text: field.text.clone(), selection: span, compose_region: None });
+        }
+        typing.id = Some(id);
+        typing.field = field;
+    });
+    // winit only asks once per field, though it can be closed since, and in a way that's ignored when the
+    // screen is sideways
+    if !super::keyboard_open() && (is_new || ctx.input(|i| i.pointer.any_click())) {
+        app().show_soft_input(false);
+    }
 }

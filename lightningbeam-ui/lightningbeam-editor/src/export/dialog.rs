@@ -825,7 +825,7 @@ impl ExportDialog {
             // Show the current path (truncated if long).
             let full_path = self.build_output_path();
             let path_str = if crate::file_dialog::SANDBOXED {
-                "Files › On My iPhone › Lightningbeam › Exports".to_owned()
+                format!("{} › Exports", crate::file_dialog::FOLDER)
             } else {
                 full_path.display().to_string()
             };

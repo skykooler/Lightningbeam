@@ -4,7 +4,7 @@
 //! app's folder. So they stay in our Documents folder, which the Files app shows, and files from
 //! anywhere else are copied in.
 
-use super::sandbox::{imports_dir, unused_path};
+use super::sandbox::{file_name, imports_dir, unused_path, NAME_RULES};
 use super::{FileDialog, PendingFile};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -304,19 +304,13 @@ fn ask_name(stem: String, extension: Option<String>, message: &str, answer: Answ
     prompt.addAction(&action("Save", UIAlertActionStyle::Default, mtm, move || {
         let text = fields.as_ref().and_then(|f| f.firstObject()).and_then(|f| f.text());
         let text = text.map(|t| t.to_string()).unwrap_or_default();
-        let name = text.trim();
-        if name.is_empty() || name.starts_with('.') || name.contains(['/', ':']) {
-            let message = "Enter a name that doesn't start with a dot or contain a slash or colon.";
-            ask_name(stem.clone(), extension.clone(), message, answer.clone());
+        let Some(file_name) = file_name(&text, extension.as_deref()) else {
+            ask_name(stem.clone(), extension.clone(), NAME_RULES, answer.clone());
             return;
-        }
-        let file_name = match &extension {
-            Some(e) if !name.to_lowercase().ends_with(&format!(".{}", e.to_lowercase())) => format!("{name}.{e}"),
-            _ => name.to_owned(),
         };
         let path = documents_dir().join(&file_name);
         if path.exists() {
-            confirm_replace(path, name.to_owned(), extension.clone(), answer.clone());
+            confirm_replace(path, text.trim().to_owned(), extension.clone(), answer.clone());
         } else {
             let _ = answer.send(Some(path));
         }

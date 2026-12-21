@@ -34,6 +34,21 @@ pub fn unused_path(dir: &Path, name: &Path) -> PathBuf {
     path
 }
 
+/// What to call a file that the user named `text`, or `None` if it can't be used as a name
+pub fn file_name(text: &str, extension: Option<&str>) -> Option<String> {
+    let name = text.trim();
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', ':']) {
+        return None;
+    }
+    Some(match extension {
+        Some(e) if !name.to_lowercase().ends_with(&format!(".{}", e.to_lowercase())) => format!("{name}.{e}"),
+        _ => name.to_owned(),
+    })
+}
+
+/// What to say if [`file_name`] has none
+pub const NAME_RULES: &str = "Enter a name that doesn't start with a dot or contain a slash or colon.";
+
 pub fn export_path(path: PathBuf) -> PathBuf {
     match (path.parent(), path.file_name()) {
         (Some(dir), Some(name)) => unused_path(dir, Path::new(name)),

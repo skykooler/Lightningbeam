@@ -3746,6 +3746,7 @@ dependencies = [
  "gpu-video-encoder",
  "half",
  "image",
+ "jni 0.21.1",
  "kurbo 0.12.0",
  "lightningbeam-core",
  "lightningcss",

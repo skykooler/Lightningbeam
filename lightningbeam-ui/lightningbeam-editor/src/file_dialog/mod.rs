@@ -24,9 +24,20 @@ mod sandbox;
 #[cfg(not(phone))]
 use platform as sandbox;
 
+/// For phones whose system has no such prompts
+#[cfg(all(phone, not(target_os = "ios")))]
+mod prompts;
+
 /// Whether the app can only write to its own folders. Then users name files rather than choose where
 /// they go, and imported media has to be stored in the project.
 pub const SANDBOXED: bool = cfg!(phone);
+
+/// Where the user finds what's saved, if they can't choose that
+pub const FOLDER: &str =
+    if cfg!(target_os = "ios") { "Files › On My iPhone › Lightningbeam" } else { "Files › Lightningbeam" };
+
+/// What to call one of [`transfers`]
+pub const TRANSFER: &str = if cfg!(target_os = "ios") { "Importing from Photos" } else { "Copying" };
 
 /// The answer to a picker, once there is one
 pub struct PendingFile {
@@ -122,7 +133,7 @@ impl FileDialog {
         self
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(phone)]
     fn has_extension(&self, extension: &str) -> bool {
         self.filters.iter().any(|(_, extensions)| extensions.iter().any(|e| e == extension))
     }
@@ -172,6 +183,12 @@ pub fn export_path(path: PathBuf) -> PathBuf {
 /// A finished export is at `path`. Where apps are sandboxed, let the user put it somewhere else.
 pub fn offer_export(path: &Path) {
     platform::offer_export(path);
+}
+
+/// Show our own prompts, if one is needed. Call each frame.
+pub fn show_prompts(_ctx: &eframe::egui::Context) {
+    #[cfg(all(phone, not(target_os = "ios")))]
+    prompts::show(_ctx);
 }
 
 /// Files being copied or downloaded after they were picked: an id, and how much is done, from 0 to 1.
