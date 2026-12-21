@@ -1,0 +1,36 @@
+# Lightningbeam: vello_shaders from Vello commit 80924476 (the one Cargo.lock pins), with the fix
+# from Vello PR #1817 backported. Remove this copy once we upgrade to a Vello release that includes
+# it (0.12.1 or later, which needs eframe 0.36 or later for wgpu 30). See README.lightningbeam.md.
+[package]
+name = "vello_shaders"
+version = "0.6.0"
+description = "Vello infrastructure to preprocess and cross-compile shaders at compile time."
+categories = ["rendering", "graphics"]
+keywords = ["2d", "vector-graphics"]
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/linebender/vello"
+
+[features]
+default = ["wgsl", "cpu"]
+compile = ["dep:naga", "dep:thiserror", "dep:log"]
+
+# Target shading language variants of the vello shaders to link into the library.
+wgsl = []
+msl = ["naga?/msl-out"]
+
+# Enable the CPU versions of the shaders
+cpu = ["dep:bytemuck", "dep:vello_encoding"]
+
+[dependencies]
+bytemuck = { version = "1.23.0", features = ["derive"], optional = true }
+naga = { version = "27.0.0", default-features = false, features = ["wgsl-in"], optional = true }
+thiserror = { version = "2.0.12", optional = true }
+vello_encoding = { git = "https://github.com/linebender/vello", branch = "main", optional = true }
+log = { version = "0.4.27", optional = true }
+
+[build-dependencies]
+naga = { version = "27.0.0", default-features = false, features = ["wgsl-in"] }
+thiserror = "2.0.12"
+log = "0.4.27"
