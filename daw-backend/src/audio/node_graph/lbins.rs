@@ -96,7 +96,8 @@ pub fn save_lbins(path: &Path, preset: &GraphPreset, asset_base: Option<&Path>) 
     let mut resolve_asset = |orig_path: &str, subdir: &str| -> Result<String, String> {
         // Already a ZIP-relative path — no re-reading needed, caller stored bytes already
         // or the asset will be provided by a prior pass.  Just normalise the subdirectory.
-        if orig_path.starts_with(&format!("{}/", subdir)) {
+        // Factory samples come with every copy of the app.
+        if orig_path.starts_with(&format!("{}/", subdir)) || orig_path.starts_with(super::factory::FACTORY_PREFIX) {
             return Ok(orig_path.to_string());
         }
 

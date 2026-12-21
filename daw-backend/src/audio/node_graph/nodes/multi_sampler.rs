@@ -496,7 +496,7 @@ impl MultiSamplerNode {
         self.layers
             .iter()
             .enumerate()
-            .find(|(_, layer)| layer.matches(note, velocity))
+            .find(|(_, layer)| layer.matches(note, velocity) && !layer.sample_data.is_empty())
             .map(|(index, _)| index)
     }
 

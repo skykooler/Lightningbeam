@@ -2133,7 +2133,8 @@ impl Engine {
                     _ => None,
                 };
                 if let Some(graph) = graph {
-                    let mut preset = graph.to_preset(&preset_name);
+                    let mut preset = graph.to_preset_embedding(&preset_name, crate::audio::node_graph::preset::NamEmbed::None);
+                    preset.loaded_preset = None;
                     preset.metadata.description = description;
                     preset.metadata.tags = tags;
                     preset.metadata.author = String::from("User");
@@ -2166,7 +2167,8 @@ impl Engine {
                     if let Some(node) = graph.get_node(va_idx) {
                         // Downcast to VoiceAllocatorNode using safe Any trait
                         if let Some(va_node) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
-                            let template_preset = va_node.template_graph().to_preset(&preset_name);
+                            let template_preset = va_node.template_graph()
+                                .to_preset_embedding(&preset_name, crate::audio::node_graph::preset::NamEmbed::None);
 
                             // Write to file
                             if let Ok(json) = template_preset.to_json() {

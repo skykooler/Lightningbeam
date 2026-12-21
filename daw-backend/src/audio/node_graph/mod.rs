@@ -1,3 +1,4 @@
+mod factory;
 mod graph;
 mod node_trait;
 mod track_graph;
@@ -7,6 +8,7 @@ pub mod nam_cache;
 pub mod nodes;
 pub mod preset;
 
+pub use factory::factory_presets_dir;
 pub use graph::{Connection, GraphNode, AudioGraph, NodeFragment};
 pub use track_graph::{StoredGraph, TrackGraph};
 pub use node_trait::{AudioNode, cv_input_or_default};

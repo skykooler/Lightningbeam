@@ -1,4 +1,5 @@
 use super::node_trait::AudioNode;
+use super::factory::{to_reference, FACTORY_PREFIX};
 use super::types::{ConnectionError, SignalType};
 use crate::audio::midi::MidiEvent;
 use crate::time::Beats;
@@ -907,19 +908,20 @@ impl AudioGraph {
     }
 
     /// Serialize the graph to a preset. Amp models are referenced by path only, never embedded,
-    /// so the result is safe to share, export or re-read.
+    /// so the result is safe to re-read. Large samples that aren't in a file are left out: to save
+    /// the graph, use `to_preset_embedding`.
     pub fn to_preset(&self, name: impl Into<String>) -> crate::audio::node_graph::preset::GraphPreset {
-        self.to_preset_embedding(name, crate::audio::node_graph::preset::NamEmbed::None)
+        self.serialize(name, None, EmbedSamples::Small, crate::audio::node_graph::preset::NamEmbed::None)
     }
 
-    /// Serialize the graph to a preset, embedding amp models as selected by `nam`
+    /// Serialize the graph to save it: with all samples that aren't in a file, and embedding amp models as selected by `nam`
     /// (see [`NamEmbed`](crate::audio::node_graph::preset::NamEmbed)).
     pub fn to_preset_embedding(
         &self,
         name: impl Into<String>,
         nam: crate::audio::node_graph::preset::NamEmbed,
     ) -> crate::audio::node_graph::preset::GraphPreset {
-        self.serialize(name, None, EmbedSamples::Small, nam)
+        self.serialize(name, None, EmbedSamples::Unreadable, nam)
     }
 
     /// Serialize the graph with only the paths of its samples and models
@@ -946,7 +948,8 @@ impl AudioGraph {
         // Embed a sample (as opposed to only saving its path) if its file is small or can't be read
         const SMALL: usize = 100_000;
         let should_embed = |path: Option<&str>, sample_count: usize| {
-            if embed == EmbedSamples::None {
+            // Factory samples come with every copy of the app
+            if embed == EmbedSamples::None || path.is_some_and(|p| to_reference(p).starts_with(FACTORY_PREFIX)) {
                 return false;
             }
             match path.and_then(|p| std::fs::metadata(p).ok()) {
@@ -1012,7 +1015,7 @@ impl AudioGraph {
                             }
                         });
                         serialized.sample_data = Some(SampleData::SimpleSampler {
-                            file_path: sample_path.map(str::to_string),
+                            file_path: sample_path.map(to_reference),
                             embedded_data,
                             root_note: Some(sampler_node.root_note()),
                         });
@@ -1058,7 +1061,7 @@ impl AudioGraph {
                                     };
 
                                     LayerData {
-                                        file_path: info.file_path.clone(),
+                                        file_path: info.file_path.as_deref().map(to_reference),
                                         embedded_data,
                                         key_min: info.key_min,
                                         key_max: info.key_max,
@@ -1175,6 +1178,9 @@ impl AudioGraph {
 
         // Helper function to resolve sample paths relative to preset
         let resolve_sample_path = |path: &str| -> String {
+            if let Some(path) = super::factory::resolve(path) {
+                return path.to_string_lossy().to_string();
+            }
             let path_obj = std::path::Path::new(path);
 
             // If path is absolute, use it as-is
@@ -1339,6 +1345,8 @@ impl AudioGraph {
                                         let resolved_path = resolve_sample_path(path);
                                         if let Err(e) = sampler_node.load_sample_from_file(&resolved_path) {
                                             eprintln!("Failed to load sample from {}: {}", resolved_path, e);
+                                            // Don't lose it from the project when that's saved
+                                            sampler_node.set_sample_path(Some(resolved_path));
                                         }
                                     }
                                 }
@@ -1423,6 +1431,20 @@ impl AudioGraph {
                                                 layer.loop_mode,
                                             ) {
                                                 eprintln!("Failed to load sample layer from {}: {}", resolved_path, e);
+                                                // Don't lose it from the project when that's saved
+                                                multi_sampler_node.add_layer(
+                                                    Some(resolved_path),
+                                                    Vec::new(),
+                                                    sample_rate as f32,
+                                                    layer.key_min,
+                                                    layer.key_max,
+                                                    layer.root_key,
+                                                    layer.velocity_min,
+                                                    layer.velocity_max,
+                                                    layer.loop_start,
+                                                    layer.loop_end,
+                                                    layer.loop_mode,
+                                                );
                                             }
                                         }
                                     }

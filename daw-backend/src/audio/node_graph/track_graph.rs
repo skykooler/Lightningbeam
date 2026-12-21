@@ -178,6 +178,50 @@ mod tests {
         }
     }
 
+    fn layers(graph: &AudioGraph) -> Vec<(Option<String>, usize)> {
+        let mut found = Vec::new();
+        for node in graph.node_indices().filter_map(|idx| graph.get_node(idx)) {
+            if let Some(voices) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
+                found.extend(layers(voices.template_graph()));
+            } else if let Some(sampler) = node.as_any().downcast_ref::<MultiSamplerNode>() {
+                found.extend(sampler.get_layers_info().iter().enumerate().map(|(i, info)| (info.file_path.clone(), sampler.layer_len(i))));
+            }
+        }
+        found
+    }
+
+    fn save_and_open(graph: &AudioGraph) -> (String, AudioGraph) {
+        let json = graph.to_preset_embedding("", super::super::preset::NamEmbed::All).to_json().unwrap();
+        let graph = AudioGraph::from_preset(&GraphPreset::from_json(&json).unwrap(), RATE, BUFFER_SIZE, None, None).unwrap();
+        (json, graph)
+    }
+
+    /// A project mustn't refer to the app's folder, which moves when the app is updated on iOS
+    #[test]
+    fn projects_refer_to_factory_samples_by_name() {
+        let dir = super::super::factory_presets_dir().unwrap();
+        let (loaded, _) = TrackGraph::load_preset(&dir.join("brass/trombone-section/trombone-section.json"), "".into(), RATE).unwrap();
+        let before = layers(&loaded.graph);
+        assert_eq!(before.len(), 18);
+        let (json, opened) = save_and_open(&loaded.graph);
+        assert!(json.contains("factory:brass/trombone-section/samples/A2.mp3"));
+        assert!(!json.contains(dir.to_str().unwrap()) && !json.contains("data_base64"));
+        assert_eq!(layers(&opened), before);
+    }
+
+    #[test]
+    fn projects_keep_large_samples_without_a_file_and_missing_ones() {
+        let mut graph = graph(&["MultiSampler"]);
+        let sampler = graph.get_node_mut(NodeIndex::new(0)).unwrap().as_any_mut().downcast_mut::<MultiSamplerNode>().unwrap();
+        let once = super::super::nodes::LoopMode::OneShot;
+        sampler.add_layer(None, vec![0.5; 200_000], 44100.0, 0, 60, 48, 0, 127, None, None, once);
+        sampler.add_layer(Some("/missing.wav".into()), Vec::new(), 44100.0, 61, 127, 72, 0, 127, None, None, once);
+        let expected = [(None, 200_000), (Some("/missing.wav".to_string()), 0)];
+        let (_, opened) = save_and_open(&graph);
+        assert_eq!(layers(&opened), expected);
+        assert_eq!(layers(&save_and_open(&opened).1), expected);
+    }
+
     /// Not a check: how long the largest preset takes. Run with --ignored --nocapture
     #[test]
     #[ignore]
