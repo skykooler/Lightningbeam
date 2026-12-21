@@ -67,6 +67,9 @@ pub struct VirtualPianoPane {
     tapped_notes: Vec<(u8, f64)>,
     /// The note each finger on the keys is playing, by touch ID
     touch_notes: HashMap<u64, u8>,
+    /// The key under each of those fingers, if the octave was changed since: the old note plays on until
+    /// the finger moves to another key
+    touch_keys: HashMap<u64, u8>,
     /// Fingers on the screen, anywhere, by touch ID. While there are any, the keys follow each finger rather than
     /// the one pointer egui makes from them; a mouse or trackpad works as usual the rest of the time.
     fingers_down: HashSet<u64>,
@@ -131,6 +134,7 @@ impl VirtualPianoPane {
             dragging_note: None,
             tapped_notes: Vec::new(),
             touch_notes: HashMap::new(),
+            touch_keys: HashMap::new(),
             fingers_down: HashSet::new(),
             octave_offset: 0, // Center on C4 (MIDI note 60)
             active_key_presses: HashMap::new(),
@@ -310,6 +314,7 @@ impl VirtualPianoPane {
                     self.send_note_off(note, shared);
                 }
             }
+            self.touch_keys.clear();
             for (_, note) in std::mem::take(&mut self.touch_notes) {
                 self.release_note(note, shared);
             }
@@ -588,7 +593,8 @@ impl VirtualPianoPane {
                 egui::TouchPhase::Move => {
                     let Some(&old) = self.touch_notes.get(&id.0) else { continue };
                     let Some((note, key_rect)) = geometry.key_at(pos) else { continue };
-                    if note != old {
+                    if note != self.touch_keys.get(&id.0).copied().unwrap_or(old) {
+                        self.touch_keys.remove(&id.0);
                         self.touch_notes.insert(id.0, note);
                         self.release_note(old, shared);
                         let velocity = self.calculate_velocity_from_mouse_y(pos.y, key_rect);
@@ -596,6 +602,7 @@ impl VirtualPianoPane {
                     }
                 }
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    self.touch_keys.remove(&id.0);
                     let Some(note) = self.touch_notes.remove(&id.0) else { continue };
                     let started_now = touches.iter().any(|&(other, phase, _)| other == id && phase == egui::TouchPhase::Start);
                     if started_now {
@@ -984,7 +991,7 @@ impl PaneRenderer for VirtualPianoPane {
                 self.octave_offset -= 1;
             }
             let center_note = 60 + (self.octave_offset as i32 * 12);
-            let octave_name = format!("C{}", center_note / 12);
+            let octave_name = format!("C{}", center_note / 12 - 1);
             ui.label(octave_name);
             if ui.button("+").clicked() && self.octave_offset < 2 {
                 self.octave_offset += 1;
@@ -1033,6 +1040,13 @@ impl PaneRenderer for VirtualPianoPane {
     ) {
         // On mobile, the octave is shared with the Piano Roll so they stay aligned.
         if shared.is_mobile {
+            let shift = (*shared.keyboard_octave as i32 - self.octave_offset as i32) * 12;
+            if shift != 0 {
+                for (&id, &note) in &self.touch_notes {
+                    let key = self.touch_keys.entry(id).or_insert(note);
+                    *key = (*key as i32 + shift).clamp(0, 127) as u8;
+                }
+            }
             self.octave_offset = *shared.keyboard_octave;
         }
 

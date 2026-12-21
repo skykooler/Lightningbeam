@@ -49,6 +49,12 @@ impl KeyboardLayout {
         Self { white_key_width, black_key_width, base_x, rect_left: origin_x, rect_width: width }
     }
 
+    /// The octave of the C nearest the middle, where C4 is middle C (MIDI 60)
+    pub fn middle_octave(&self) -> i32 {
+        let key = (self.rect_left + self.rect_width / 2.0 - self.base_x) / self.white_key_width - 0.5;
+        (key / 7.0).round() as i32 - 1
+    }
+
     /// Snap a pan offset to the nearest whole key (for release-snap).
     pub fn snap_pan(&self, pan_x: f32) -> f32 {
         (pan_x / self.white_key_width).round() * self.white_key_width
@@ -104,5 +110,19 @@ impl KeyboardLayout {
         }
         let a = ((x - self.base_x) / self.white_key_width).floor() as i32;
         white_note_from_awi(a.max(0)).min(127)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn middle_octave_follows_octave_and_pan() {
+        let octave = |octave, pan| KeyboardLayout::from_width(10.0, 375.0, octave, pan).middle_octave();
+        assert_eq!([octave(0, 0.0), octave(1, 0.0), octave(-4, 0.0), octave(4, 0.0)], [4, 5, 0, 8]);
+        let key = KeyboardLayout::from_width(10.0, 375.0, 0, 0.0).white_key_width;
+        // Dragging right shows lower keys
+        assert_eq!([octave(0, 3.0 * key), octave(0, 4.0 * key), octave(1, 7.0 * key)], [4, 3, 4]);
     }
 }

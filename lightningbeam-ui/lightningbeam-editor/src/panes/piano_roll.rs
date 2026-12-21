@@ -462,6 +462,9 @@ fn detect_snap(notes: &[&ResolvedNote]) -> SnapValue {
     SnapValue::None
 }
 
+/// Width of the mobile octave buttons and the octave between them
+const OCTAVE_BUTTONS_W: f32 = 92.0;
+
 impl PianoRollPane {
 
     fn render_midi_mode(
@@ -481,6 +484,8 @@ impl PianoRollPane {
             rect = Rect::from_min_max(pos2(rect.left(), bar.bottom()), rect.max);
             self.render_keys_notes_toggle(ui, bar, shared);
             if self.landscape_keys {
+                let octave = Rect::from_min_max(pos2(bar.right() - 8.0 - OCTAVE_BUTTONS_W, bar.top()), pos2(bar.right() - 8.0, bar.bottom()));
+                self.render_octave_buttons(ui, octave, bar, shared);
                 let kb_path: NodePath = Vec::new();
                 self.keyboard.render_content(ui, rect, &kb_path, shared);
                 return;
@@ -995,20 +1000,26 @@ impl PianoRollPane {
             (_, None) => "No instrument".to_string(),
         };
         let name_color = if loading.is_some() { "text-secondary" } else { "control-text" };
-        let name_rect = painter.text(
-            pos2(rect.left() + 12.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::proportional(14.0),
-            crate::theme::color(ui.ctx(), name_color),
-        );
+        let spinner_w = if loading.is_some() { 24.0 } else { 0.0 };
+
+        // From the right: REC, Presets, octave, then the name in what's left
+        let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
+        let pre = Rect::from_min_max(pos2(rec.left() - 72.0, rect.top() + 4.0), pos2(rec.left() - 8.0, rect.bottom() - 4.0));
+        let octave = Rect::from_min_max(pos2(pre.left() - 8.0 - OCTAVE_BUTTONS_W, rect.top()), pos2(pre.left() - 8.0, rect.bottom()));
+        self.render_octave_buttons(ui, octave, rect, shared);
+
+        let name_left = pos2(rect.left() + 12.0, rect.center().y);
+        let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(14.0), crate::theme::color(ui.ctx(), name_color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width((octave.left() - 6.0 - name_left.x - spinner_w).max(0.0));
+        let galley = painter.layout_job(job);
+        let name_rect = egui::Align2::LEFT_CENTER.anchor_size(name_left, galley.size());
+        painter.galley(name_rect.min, galley, Color32::WHITE);
         if loading.is_some() {
-            let center = pos2(name_rect.right() + 16.0, name_rect.center().y);
+            let center = pos2(name_rect.right() + 14.0, name_rect.center().y);
             egui::Spinner::new().paint_at(ui, Rect::from_center_size(center, egui::Vec2::splat(16.0)));
         }
 
-        // REC (rightmost).
-        let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
+        // REC
         let rec_resp = ui.interact(rec, ui.id().with("pr_rec"), egui::Sense::click());
         let recording = *shared.is_recording;
         let rec_bg = if recording { Color32::from_rgb(0xe0, 0x3a, 0x3a) } else { crate::theme::color(ui.ctx(), "control-bg-hover") };
@@ -1019,14 +1030,39 @@ impl PianoRollPane {
             *shared.pending_record_toggle = true;
         }
 
-        // Presets (left of REC).
-        let pre = Rect::from_min_max(pos2(rec.left() - 84.0, rect.top() + 4.0), pos2(rec.left() - 8.0, rect.bottom() - 4.0));
+        // Presets
         let pre_resp = ui.interact(pre, ui.id().with("pr_presets"), egui::Sense::click());
         painter.rect_filled(pre, 6.0, if pre_resp.hovered() { crate::theme::color(ui.ctx(), "control-bg-hover") } else { crate::theme::color(ui.ctx(), "control-bg") });
         painter.text(pre.center(), egui::Align2::CENTER_CENTER, "Presets", egui::FontId::proportional(12.0), crate::theme::color(ui.ctx(), "control-text"));
         if pre_resp.clicked() {
             *shared.open_instrument_browser = true;
         }
+    }
+
+    /// Mobile: − and + around the octave in the middle of the keys, which are as wide as `keys`
+    fn render_octave_buttons(&mut self, ui: &mut egui::Ui, rect: Rect, keys: Rect, shared: &mut SharedPaneState) {
+        use crate::mobile::icons;
+        let layout = super::keyboard_layout::KeyboardLayout::from_width(
+            keys.left(), keys.width(), *shared.keyboard_octave, *shared.keyboard_pan_x,
+        );
+        let octave = layout.middle_octave();
+        let text = crate::theme::color(ui.ctx(), "control-text");
+        let buttons = [
+            (Rect::from_min_size(rect.min, vec2(34.0, rect.height())), icons::MINUS, -1, octave > 0),
+            (Rect::from_min_size(pos2(rect.right() - 34.0, rect.top()), vec2(34.0, rect.height())), icons::PLUS, 1, octave < 8),
+        ];
+        for (r, icon, step, enabled) in buttons {
+            let resp = ui.interact(r, ui.id().with(("pr_octave", step)), egui::Sense::click());
+            let bg = if enabled && resp.is_pointer_button_down_on() { "control-bg-hover" } else { "control-bg" };
+            ui.painter().rect_filled(r.shrink2(vec2(2.0, 4.0)), 6.0, crate::theme::color(ui.ctx(), bg));
+            let color = if enabled { text } else { text.gamma_multiply(0.35) };
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon, icons::font(14.0), color);
+            if enabled && resp.clicked() {
+                *shared.keyboard_octave += step;
+                ui.ctx().request_repaint(); // the notes above were drawn for the old octave
+            }
+        }
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("C{octave}"), egui::FontId::proportional(12.0), text);
     }
 
     /// Landscape Keys/Notes segmented toggle drawn in `bar` (updates `self.landscape_keys`).
