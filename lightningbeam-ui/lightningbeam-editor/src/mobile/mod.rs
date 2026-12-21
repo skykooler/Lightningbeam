@@ -386,7 +386,7 @@ pub fn render_mobile_shell(
         egui::Rect::from_min_max(egui::pos2(region.left(), region.bottom() - h), region.max)
     };
 
-    // Tapping outside the inspector (but not on the transport) dismisses (hides) it. We only hide —
+    // Tapping outside the inspector (but not on the transport or top bar) dismisses (hides) it. We only hide —
     // NOT clear the selection — so actions dispatched from overlays (context menu, "+New" grid) still
     // see the selection. It stays dismissed until the selection changes (sig above).
     if inspector_shown || state.tool_settings_open {
@@ -395,7 +395,7 @@ pub fn render_mobile_shell(
             // Its menus and color pickers can reach outside it
             let in_popup = ui.ctx().layer_id_at(p).is_some_and(|layer| layer != ui.layer_id());
             let on_buttons = omni::buttons_rect(omni::area(region, Some(inspector_rect), landscape)).contains(p);
-            !inspector_rect.contains(p) && !transport_rect.contains(p) && !in_popup && !on_buttons
+            !inspector_rect.contains(p) && !transport_rect.contains(p) && !topbar_rect.contains(p) && !in_popup && !on_buttons
         });
         if dismiss {
             state.inspector_visible = false;
@@ -467,7 +467,7 @@ pub fn render_mobile_shell(
             egui::pos2(stack_rect.left(), region.top()),
             egui::pos2(stack_rect.right(), region.top() + hh),
         );
-        topbar::render_inline(ui, top_header, available_rect, rc, state, &pal);
+        topbar::render_inline(ui, top_header, sheet.map_or(f32::INFINITY, |sheet| sheet.left()), available_rect, rc, state, &pal);
     } else {
         topbar::render(ui, topbar_rect, available_rect, rc, state, &pal);
     }

@@ -1,5 +1,5 @@
-//! The mobile top bar: the project filename on the left, and on the right ⌕ (command palette) and
-//! ⋯ (overflow commands). Both open a modal sheet whose items dispatch `MenuAction`s (which
+//! The mobile top bar: the project filename on the left, and on the right undo, redo, ⌕ (command
+//! palette) and ⋯ (overflow commands). The last two open a modal sheet whose items dispatch `MenuAction`s (which
 //! `main.rs::handle_menu_action` already implements). Per the wireframe these are the
 //! "commands/destinations", as opposed to the omnibutton's "tools/objects".
 
@@ -10,9 +10,11 @@ use crate::menu::{MenuAction, MenuDef, MenuItemDef};
 use crate::RenderContext;
 
 const BTN: f32 = 40.0;
+/// Undo, redo, search and overflow
+const BUTTONS: f32 = 4.0;
 
 /// Curated overflow (⋯) commands.
-fn overflow_items() -> [(&'static str, MenuAction); 9] {
+fn overflow_items() -> [(&'static str, MenuAction); 7] {
     [
         ("Save", MenuAction::Save),
         ("Save As…", MenuAction::SaveAs),
@@ -20,8 +22,6 @@ fn overflow_items() -> [(&'static str, MenuAction); 9] {
         ("New file…", MenuAction::NewFile),
         ("Import…", MenuAction::Import),
         ("Export…", MenuAction::Export),
-        ("Undo", MenuAction::Undo),
-        ("Redo", MenuAction::Redo),
         ("Preferences", MenuAction::Preferences),
     ]
 }
@@ -69,26 +69,54 @@ pub fn render(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Lightningbeam".to_string());
     let name_left = bar.left() + 14.0;
-    let galley = elided_name(ui, name, bar.right() - 2.0 * BTN - name_left, pal);
+    let galley = elided_name(ui, name, bar.right() - BUTTONS * BTN - name_left, pal);
     ui.painter().galley(egui::pos2(name_left, bar.center().y - galley.rect.height() / 2.0), galley, pal.text);
 
-    // Right cluster: ⌕ (palette) then ⋯ (overflow).
-    let overflow_rect = egui::Rect::from_min_size(egui::pos2(bar.right() - BTN, bar.top()), egui::vec2(BTN, bar.height()));
-    let palette_rect = egui::Rect::from_min_size(egui::pos2(bar.right() - 2.0 * BTN, bar.top()), egui::vec2(BTN, bar.height()));
+    let size = egui::vec2(BTN, bar.height());
+    render_buttons(ui, egui::pos2(bar.right() - BUTTONS * BTN, bar.top()), size, full, rc, state, pal);
+}
 
-    let sresp = ui.interact(palette_rect, ui.id().with("mobile_topbar_search"), egui::Sense::click());
-    ui.painter().text(palette_rect.center(), egui::Align2::CENTER_CENTER, icons::SEARCH, icons::font(17.0),
-        if sresp.hovered() || state.palette_open { pal.text } else { pal.text_dim });
-    if sresp.clicked() {
+/// Undo, redo, ⌕ (palette) and ⋯ (overflow) in a row from `left_top`, and what the last two open
+fn render_buttons(
+    ui: &mut egui::Ui,
+    left_top: egui::Pos2,
+    size: egui::Vec2,
+    full: egui::Rect,
+    rc: &mut RenderContext,
+    state: &mut MobileState,
+    pal: &Palette,
+) {
+    // Undo also removes a pasted image that hasn't been placed yet
+    let can_undo = rc.shared.action_executor.can_undo() || rc.shared.selection.raster_floating.is_some();
+    let can_redo = rc.shared.action_executor.can_redo();
+    let button = |i: usize, id: &str, icon: &str, enabled: bool, active: bool| {
+        let rect = egui::Rect::from_min_size(left_top + egui::vec2(i as f32 * size.x, 0.0), size);
+        let resp = ui.interact(rect, ui.id().with(("mobile_topbar", id)), egui::Sense::click());
+        let color = match (enabled, active || resp.hovered()) {
+            (false, _) => pal.text_dim.gamma_multiply(0.35),
+            (true, true) => pal.text,
+            (true, false) => pal.text_dim,
+        };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, icons::font(17.0), color);
+        enabled && resp.clicked()
+    };
+    let undo = button(0, "undo", icons::UNDO_2, can_undo, false);
+    let redo = button(1, "redo", icons::REDO_2, can_redo, false);
+    let palette = button(2, "search", icons::SEARCH, true, state.palette_open);
+    let overflow = button(3, "overflow", icons::ELLIPSIS, true, state.overflow_open);
+
+    if undo {
+        rc.shared.pending_menu_actions.push(MenuAction::Undo);
+    }
+    if redo {
+        rc.shared.pending_menu_actions.push(MenuAction::Redo);
+    }
+    if palette {
         state.palette_open = !state.palette_open;
         state.overflow_open = false;
         state.palette_query.clear();
     }
-
-    let oresp = ui.interact(overflow_rect, ui.id().with("mobile_topbar_overflow"), egui::Sense::click());
-    ui.painter().text(overflow_rect.center(), egui::Align2::CENTER_CENTER, icons::ELLIPSIS, icons::font(18.0),
-        if oresp.hovered() || state.overflow_open { pal.text } else { pal.text_dim });
-    if oresp.clicked() {
+    if overflow {
         state.overflow_open = !state.overflow_open;
         state.palette_open = false;
     }
@@ -100,12 +128,14 @@ pub fn render(
     }
 }
 
-/// Landscape: the app bar folded into the middle of the top pane header — filename + ⌕ + ⋯ as a
+/// Landscape: the app bar folded into the middle of the top pane header — filename + buttons as a
 /// centered cluster (the pane's own grip/label sits to the left, its buttons to the right). No bar
-/// background or divider line; the header already drew them.
+/// background or divider line; the header already drew them. `right` is where a sheet covers the header,
+/// if one does.
 pub fn render_inline(
     ui: &mut egui::Ui,
     header: egui::Rect,
+    right: f32,
     full: egui::Rect,
     rc: &mut RenderContext,
     state: &mut MobileState,
@@ -125,15 +155,15 @@ pub fn render_inline(
     let left_gutter = 150.0;
     let right_gutter = 2.0 * BTN + 16.0;
     let span_left = header.left() + left_gutter;
-    let span_right = (header.right() - right_gutter).max(span_left);
+    let span_right = (header.right() - right_gutter).min(right - 8.0).max(span_left);
     let span_w = span_right - span_left;
 
-    // Filename elided to fit whatever's left after the two buttons.
-    let max_name_w = (span_w - gap - 2.0 * btn).max(0.0);
+    // Filename elided to fit whatever's left after the buttons.
+    let max_name_w = (span_w - gap - BUTTONS * btn).max(0.0);
     let galley = elided_name(ui, name, max_name_w, pal);
     let name_w = galley.rect.width();
     let name_h = galley.rect.height();
-    let cluster_w = name_w + gap + 2.0 * btn;
+    let cluster_w = name_w + gap + BUTTONS * btn;
     // Center within the reserved span, then clamp so the right edge stays inside it.
     let x0 = (span_left + (span_w - cluster_w) / 2.0).clamp(span_left, (span_right - cluster_w).max(span_left));
     let cy = header.center().y;
@@ -141,31 +171,7 @@ pub fn render_inline(
 
     ui.painter().galley(egui::pos2(x0, cy - name_h / 2.0), galley, pal.text);
 
-    let palette_rect = egui::Rect::from_min_size(egui::pos2(x0 + name_w + gap, bt), egui::vec2(btn, btn));
-    let overflow_rect = egui::Rect::from_min_size(egui::pos2(palette_rect.right(), bt), egui::vec2(btn, btn));
-
-    let sresp = ui.interact(palette_rect, ui.id().with("mobile_topbar_search"), egui::Sense::click());
-    ui.painter().text(palette_rect.center(), egui::Align2::CENTER_CENTER, icons::SEARCH, icons::font(17.0),
-        if sresp.hovered() || state.palette_open { pal.text } else { pal.text_dim });
-    if sresp.clicked() {
-        state.palette_open = !state.palette_open;
-        state.overflow_open = false;
-        state.palette_query.clear();
-    }
-
-    let oresp = ui.interact(overflow_rect, ui.id().with("mobile_topbar_overflow"), egui::Sense::click());
-    ui.painter().text(overflow_rect.center(), egui::Align2::CENTER_CENTER, icons::ELLIPSIS, icons::font(18.0),
-        if oresp.hovered() || state.overflow_open { pal.text } else { pal.text_dim });
-    if oresp.clicked() {
-        state.overflow_open = !state.overflow_open;
-        state.palette_open = false;
-    }
-
-    if state.overflow_open {
-        render_overflow(ui, full, rc, state, pal);
-    } else if state.palette_open {
-        render_palette(ui, full, rc, state, pal);
-    }
+    render_buttons(ui, egui::pos2(x0 + name_w + gap, bt), egui::Vec2::splat(btn), full, rc, state, pal);
 }
 
 /// The file name on one line, shortened to fit `max_width`
