@@ -534,3 +534,12 @@ jobs:
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Re-running a release for the same version updates the existing draft's files but leaves its
+      # notes as they were, so set them from the changelog every time.
+      - name: Refresh release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES: ${{ steps.notes.outputs.markdown }}
+        run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
