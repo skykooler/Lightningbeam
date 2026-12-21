@@ -7678,7 +7678,7 @@ impl eframe::App for EditorApp {
 
                             self.recording_clips.retain(|_, &mut cid| cid != backend_clip_id);
                         }
-                        AudioEvent::RecordingStopped(_backend_clip_id, pool_index, _waveform) => {
+                        AudioEvent::RecordingStopped(_backend_clip_id, pool_index, _waveform, duration) => {
                             eprintln!("[STOP] AudioEvent::RecordingStopped received (pool_index={})", pool_index);
 
                             // Clean up live recording waveform cache
@@ -7698,24 +7698,8 @@ impl eframe::App for EditorApp {
                                 }
                             }
 
-                            // Get accurate duration from backend (not calculated from waveform peaks)
-                            let duration = if let Some(ref controller_arc) = self.audio_controller {
-                                let mut controller = controller_arc.lock().unwrap();
-                                match controller.get_pool_file_info(pool_index) {
-                                    Ok((dur, _, _)) => {
-                                        let dur = dur.seconds_to_f64();
-                                        eprintln!("[AUDIO] Got duration from backend: {:.4}s", dur);
-                                        self.audio_duration_cache.insert(pool_index, dur);
-                                        dur
-                                    }
-                                    Err(e) => {
-                                        eprintln!("⚠️  Failed to get pool file info: {}", e);
-                                        0.0
-                                    }
-                                }
-                            } else {
-                                0.0
-                            };
+                            let duration = duration.seconds_to_f64();
+                            self.audio_duration_cache.insert(pool_index, duration);
 
                             // Finalize the recording clip with real pool_index and duration
                             // and sync to backend for playback
