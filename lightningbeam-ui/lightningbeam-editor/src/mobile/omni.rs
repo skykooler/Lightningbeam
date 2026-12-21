@@ -160,6 +160,13 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, area: egui::Rect, rc: &mut 
         state.omni_create_open = true;
     }
 
+    // Choosing a preset, there's nothing to add, and the button would cover the presets' own buttons
+    let only_presets = state.show_instruments && state.window_count == 1 && state.window_top == nodes_slot;
+    if only_presets && !state.omni_create_open {
+        close_all(state);
+        return;
+    }
+
     let fab_center = fab_center(area);
 
     if state.omni_grid_open {
