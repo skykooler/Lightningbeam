@@ -304,6 +304,27 @@ impl AudioFile {
         }
     }
 
+    /// All the samples, interleaved, for drawing a waveform. Unlike [`Self::data`], this also covers
+    /// mapped files that aren't 32-bit float, such as 16- and 24-bit WAVs, by converting them.
+    /// Empty for streamed storage, whose samples arrive as they're decoded.
+    pub fn interleaved_samples(&self) -> Vec<f32> {
+        let data = self.data();
+        if !data.is_empty() || !matches!(self.storage, AudioStorage::Mapped { .. }) {
+            return data.to_vec();
+        }
+        let channels = self.channels.max(1) as usize;
+        let frames = self.frames as usize;
+        let mut interleaved = vec![0.0; frames * channels];
+        let mut channel_samples = vec![0.0; frames];
+        for channel in 0..channels {
+            let read = self.read_samples(0, frames, channel, &mut channel_samples);
+            for (frame, &sample) in channel_samples[..read].iter().enumerate() {
+                interleaved[frame * channels + channel] = sample;
+            }
+        }
+        interleaved
+    }
+
     /// Read samples for a specific channel into the output buffer.
     /// Works for InMemory and Mapped storage. Returns the number of frames read.
     pub fn read_samples(

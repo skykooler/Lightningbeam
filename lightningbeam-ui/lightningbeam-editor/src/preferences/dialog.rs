@@ -55,6 +55,8 @@ struct PreferencesState {
     file_height: u32,
     scroll_speed: f64,
     audio_buffer_size: u32,
+    audio_input: Option<String>,
+    bluetooth_microphones: bool,
     cycle_midi_separate_takes: bool,
     reopen_last_session: bool,
     restore_layout_from_file: bool,
@@ -76,6 +78,8 @@ impl From<(&AppConfig, &Theme)> for PreferencesState {
             file_height: config.file_height,
             scroll_speed: config.scroll_speed,
             audio_buffer_size: config.audio_buffer_size,
+            audio_input: config.audio_input.clone(),
+            bluetooth_microphones: config.bluetooth_microphones,
             cycle_midi_separate_takes: config.cycle_midi_separate_takes,
             reopen_last_session: config.reopen_last_session,
             restore_layout_from_file: config.restore_layout_from_file,
@@ -99,6 +103,8 @@ impl Default for PreferencesState {
             file_height: 600,
             scroll_speed: 1.0,
             audio_buffer_size: 256,
+            audio_input: None,
+            bluetooth_microphones: false,
             cycle_midi_separate_takes: false,
             reopen_last_session: false,
             restore_layout_from_file: true,
@@ -558,6 +564,8 @@ impl PreferencesDialog {
 
                 ui.label("Requires app restart to take effect");
 
+                self.render_audio_routes(ui);
+
                 ui.separator();
 
                 ui.horizontal(|ui| {
@@ -591,6 +599,49 @@ impl PreferencesDialog {
                         });
                 });
             });
+    }
+
+    /// Where sound goes and comes from, where the system decides that (phones)
+    fn render_audio_routes(&mut self, ui: &mut egui::Ui) {
+        let Some(routes) = crate::system::audio_routes() else { return };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Output:");
+            ui.label(egui::RichText::new(&routes.output).strong());
+            if ui.button("Choose…").clicked() {
+                crate::system::choose_audio_output();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Microphone:");
+            let name_of = |id: &Option<String>| match id {
+                None => "Automatic".to_string(),
+                Some(id) => routes
+                    .inputs
+                    .iter()
+                    .find(|port| &port.id == id)
+                    .map_or_else(|| "Not connected".to_string(), |port| port.name.clone()),
+            };
+            egui::ComboBox::from_id_salt("audio_input")
+                .selected_text(name_of(&self.working_prefs.audio_input))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.working_prefs.audio_input, None, "Automatic");
+                    for port in &routes.inputs {
+                        ui.selectable_value(&mut self.working_prefs.audio_input, Some(port.id.clone()), &port.name);
+                    }
+                });
+        });
+        if let Some(current) = &routes.input {
+            ui.label(egui::RichText::new(format!("Recording from {current}")).weak());
+        }
+        ui.checkbox(&mut self.working_prefs.bluetooth_microphones, "Record from Bluetooth headsets")
+            .on_hover_text(
+                "Bluetooth headsets' microphones only work in their call mode, which makes what you \
+                 hear lower quality, and mono, while it's in use.",
+            );
+        if self.working_prefs.bluetooth_microphones {
+            ui.label(egui::RichText::new("Lowers the sound quality in Bluetooth headphones").weak());
+        }
     }
 
     fn render_appearance_section(&mut self, ui: &mut egui::Ui) {
@@ -697,24 +748,27 @@ impl PreferencesDialog {
                          Lower is faster on slower machines; higher gives smoother bends.",
                     );
                 });
-                ui.horizontal(|ui| {
-                    let threshold_gb = lightningbeam_core::beam_archive::LARGE_MEDIA_THRESHOLD
-                        as f64
-                        / (1024.0 * 1024.0 * 1024.0);
-                    ui.label(format!("Large media (>{:.0} GB):", threshold_gb));
-                    let label = |m: LargeMediaMode| match m {
-                        LargeMediaMode::Ask => "Ask each time",
-                        LargeMediaMode::Pack => "Pack into project",
-                        LargeMediaMode::Reference => "Reference external file",
-                    };
-                    egui::ComboBox::from_id_salt("large_media_default")
-                        .selected_text(label(self.working_prefs.large_media_default))
-                        .show_ui(ui, |ui| {
-                            for mode in [LargeMediaMode::Ask, LargeMediaMode::Pack, LargeMediaMode::Reference] {
-                                ui.selectable_value(&mut self.working_prefs.large_media_default, mode, label(mode));
-                            }
-                        });
-                });
+                // Where apps are sandboxed, a project can't refer to outside files, so always pack them
+                if !crate::file_dialog::SANDBOXED {
+                    ui.horizontal(|ui| {
+                        let threshold_gb = lightningbeam_core::beam_archive::LARGE_MEDIA_THRESHOLD
+                            as f64
+                            / (1024.0 * 1024.0 * 1024.0);
+                        ui.label(format!("Large media (>{:.0} GB):", threshold_gb));
+                        let label = |m: LargeMediaMode| match m {
+                            LargeMediaMode::Ask => "Ask each time",
+                            LargeMediaMode::Pack => "Pack into project",
+                            LargeMediaMode::Reference => "Reference external file",
+                        };
+                        egui::ComboBox::from_id_salt("large_media_default")
+                            .selected_text(label(self.working_prefs.large_media_default))
+                            .show_ui(ui, |ui| {
+                                for mode in [LargeMediaMode::Ask, LargeMediaMode::Pack, LargeMediaMode::Reference] {
+                                    ui.selectable_value(&mut self.working_prefs.large_media_default, mode, label(mode));
+                                }
+                            });
+                    });
+                }
             });
     }
 
@@ -776,6 +830,8 @@ impl PreferencesDialog {
         config.file_height = self.working_prefs.file_height;
         config.scroll_speed = self.working_prefs.scroll_speed;
         config.audio_buffer_size = self.working_prefs.audio_buffer_size;
+        config.audio_input = self.working_prefs.audio_input.clone();
+        config.bluetooth_microphones = self.working_prefs.bluetooth_microphones;
         config.cycle_midi_separate_takes = self.working_prefs.cycle_midi_separate_takes;
         config.reopen_last_session = self.working_prefs.reopen_last_session;
         config.restore_layout_from_file = self.working_prefs.restore_layout_from_file;
@@ -790,6 +846,7 @@ impl PreferencesDialog {
 
         // Apply theme immediately
         theme.set_mode(self.working_prefs.theme_mode);
+        crate::system::apply_audio_settings(config.bluetooth_microphones, config.audio_input.clone());
         crate::gpu_brush::set_skin_quality(self.working_prefs.skin_quality);
         crate::tablet::set_button_actions(
             self.working_prefs.tablet_button_lower,

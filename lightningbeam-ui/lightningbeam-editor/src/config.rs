@@ -35,6 +35,20 @@ pub struct AppConfig {
     #[serde(default = "defaults::audio_buffer_size")]
     pub audio_buffer_size: u32,
 
+    /// Where the system chooses the microphone (phones): the one to prefer, by the system's ID for
+    /// it, or `None` to leave it to the system
+    #[serde(default)]
+    pub audio_input: Option<String>,
+
+    /// Where the system chooses the microphone (phones): whether Bluetooth headsets' microphones may
+    /// be used. They lower the quality of what you hear while recording.
+    #[serde(default)]
+    pub bluetooth_microphones: bool,
+
+    /// The camera to use, by the system's ID for it, or `None` for the first
+    #[serde(default)]
+    pub camera: Option<String>,
+
     /// How a cycle MIDI recording treats its passes.
     ///
     /// `false` (default) = **merge**: every pass overdubs into one clip, and earlier passes play back
@@ -148,6 +162,9 @@ impl Default for AppConfig {
             file_height: defaults::file_height(),
             scroll_speed: defaults::scroll_speed(),
             audio_buffer_size: defaults::audio_buffer_size(),
+            audio_input: None,
+            camera: None,
+            bluetooth_microphones: false,
             cycle_midi_separate_takes: defaults::cycle_midi_separate_takes(),
             reopen_last_session: defaults::reopen_last_session(),
             restore_layout_from_file: defaults::restore_layout_from_file(),
@@ -189,7 +206,8 @@ impl AppConfig {
         }
 
         let contents = std::fs::read_to_string(&config_path)?;
-        let config: AppConfig = serde_json::from_str(&contents)?;
+        let mut config: AppConfig = serde_json::from_str(&contents)?;
+        config.recent_files = config.recent_files.into_iter().map(crate::file_dialog::relocate).collect();
         Ok(config)
     }
 

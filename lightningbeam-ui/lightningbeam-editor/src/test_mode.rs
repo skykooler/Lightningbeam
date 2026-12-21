@@ -567,11 +567,13 @@ fn render_idle_ui(ui: &mut egui::Ui, state: &mut TestModeState, action: &mut Sid
             };
             *action = SidebarAction::StartRecording(name, canvas);
         }
-        if ui.button("Load Test...").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
+        if !crate::file_dialog::SANDBOXED && ui.button("Load Test...").clicked() {
+            if let Some(path) = crate::file_dialog::FileDialog::new()
                 .add_filter("JSON", &["json"])
                 .set_directory(&state.test_dir)
                 .pick_file()
+                .poll()
+                .flatten()
             {
                 *action = SidebarAction::LoadTest(path);
             }

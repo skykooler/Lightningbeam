@@ -66,6 +66,11 @@ pub struct SequencerNode {
     prev_phase: f32,
     /// Notes currently "on" from the previous step
     prev_active_notes: Vec<u8>,
+    playing: bool,
+    /// The transport has just stopped: end the notes, unless the phase is still moving
+    stopping: bool,
+    /// No step is sounding, so the current one plays as soon as the phase moves
+    idle: bool,
 
     inputs: Vec<NodePort>,
     outputs: Vec<NodePort>,
@@ -117,10 +122,18 @@ impl SequencerNode {
             current_step: 0,
             prev_phase: 0.0,
             prev_active_notes: Vec::new(),
+            playing: false,
+            stopping: false,
+            idle: true,
             inputs,
             outputs,
             parameters,
         }
+    }
+
+    pub fn sync(&mut self, playing: bool) {
+        self.stopping |= self.playing && !playing;
+        self.playing = playing;
     }
 
     fn steps_from_param(v: f32) -> usize {
@@ -215,6 +228,15 @@ impl AudioNode for SequencerNode {
 
         let len = if !inputs.is_empty() { inputs[0].len() } else { return };
 
+        if std::mem::take(&mut self.stopping)
+            && (0..len).all(|i| cv_input_or_default(inputs, 0, i, 0.0).clamp(0.0, 1.0) == self.prev_phase)
+        {
+            for note in self.prev_active_notes.drain(..) {
+                midi_outputs[0].push(MidiEvent::note_off(Beats::ZERO, 0, note, 0));
+            }
+            self.idle = true;
+        }
+
         for i in 0..len {
             let phase = cv_input_or_default(inputs, 0, i, 0.0).clamp(0.0, 1.0);
 
@@ -232,7 +254,8 @@ impl AudioNode for SequencerNode {
                 }
             };
 
-            if new_step != self.current_step {
+            if new_step != self.current_step || (self.idle && phase != self.prev_phase) {
+                self.idle = false;
                 // Compute active notes for the new step
                 let mut new_notes = Vec::new();
                 for row in 0..NUM_ROWS {
@@ -268,6 +291,7 @@ impl AudioNode for SequencerNode {
         self.current_step = 0;
         self.prev_phase = 0.0;
         self.prev_active_notes.clear();
+        self.idle = true;
     }
 
     fn node_type(&self) -> &str {
@@ -292,6 +316,9 @@ impl AudioNode for SequencerNode {
             current_step: 0,
             prev_phase: 0.0,
             prev_active_notes: Vec::new(),
+            playing: false,
+            stopping: false,
+            idle: true,
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             parameters: self.parameters.clone(),

@@ -75,7 +75,10 @@ impl NamModel {
             .map_err(|e| NamError::ModelLoadFailed(format!("create_dir_all failed: {}", e)))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         data.hash(&mut hasher);
-        let file_path = dir.join(format!("{:016x}-{}.nam", hasher.finish(), std::process::id()));
+        // Numbered, as another thread may be loading the same model
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_path = dir.join(format!("{:016x}-{}-{count}.nam", hasher.finish(), std::process::id()));
         std::fs::write(&file_path, data)
             .map_err(|e| NamError::ModelLoadFailed(format!("{name}: write failed: {}", e)))?;
         let result = Self::from_file(&file_path);
@@ -86,6 +89,13 @@ impl NamModel {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, NamError> {
+        // The library fills its global tables during the first load, without a lock of its own
+        use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+        static READY: AtomicBool = AtomicBool::new(false);
+        static FIRST_LOAD: Mutex<()> = Mutex::new(());
+        let _first = (!READY.load(Ordering::Acquire))
+            .then(|| FIRST_LOAD.lock().unwrap_or_else(|e| e.into_inner()));
+
         let ptr = unsafe {
             #[cfg(windows)]
             {
@@ -104,6 +114,7 @@ impl NamModel {
         if ptr.is_null() {
             return Err(NamError::ModelLoadFailed(path.display().to_string()));
         }
+        READY.store(true, Ordering::Release);
 
         Ok(NamModel { ptr })
     }

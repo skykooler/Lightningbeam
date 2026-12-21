@@ -82,6 +82,20 @@ pub struct CqtRenderParams {
     pub _pad: f32,                   // 4 @ 92, total 96
 }
 
+impl CqtRenderParams {
+    /// The shader compares these with fragment positions, which are in physical pixels, while egui
+    /// lays out in points. They're the same only at one pixel per point, so convert.
+    fn in_pixels(mut self, pixels_per_point: f32) -> Self {
+        for v in &mut self.clip_rect {
+            *v *= pixels_per_point;
+        }
+        self.pixels_per_second *= pixels_per_point;
+        self.scroll_y *= pixels_per_point;
+        self.note_height *= pixels_per_point;
+        self
+    }
+}
+
 /// Per-pool-index cache entry with ring buffer and GPU resources.
 #[allow(dead_code)]
 struct CqtCacheEntry {
@@ -557,7 +571,7 @@ impl egui_wgpu::CallbackTrait for CqtCallback {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
@@ -689,7 +703,7 @@ impl egui_wgpu::CallbackTrait for CqtCallback {
 
         // Update render uniform buffer
         let entry = cqt_gpu.entries.get(&self.pool_index).unwrap();
-        let mut params = self.params;
+        let mut params = self.params.in_pixels(screen_descriptor.pixels_per_point);
         params.cache_start_column = entry.cache_start_column as f32;
         params.cache_valid_start = entry.cache_valid_start as f32;
         params.cache_valid_end = entry.cache_valid_end as f32;

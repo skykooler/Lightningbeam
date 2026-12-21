@@ -361,8 +361,6 @@ fn text_layer_to_svg(
     parent_opacity: f64,
     body: &mut String,
 ) {
-    use skrifa::MetadataProvider;
-
     if !tl.layer.visible {
         return;
     }
@@ -374,48 +372,9 @@ fn text_layer_to_svg(
     let (ox, oy) = (tl.box_origin.x, tl.box_origin.y);
     let mut d = String::new();
 
-    crate::fonts::with_layout(content, tl.box_width as f32, |layout| {
-        for line in layout.lines() {
-            for item in line.items() {
-                let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
-                let run = glyph_run.run();
-                let font = run.font();
-                let font_size = run.font_size();
-                let skew = run
-                    .synthesis()
-                    .skew()
-                    .map(|angle| (angle as f64).to_radians().tan())
-                    .unwrap_or(0.0);
-
-                let Ok(font_ref) = skrifa::FontRef::from_index(font.data.data(), font.index) else {
-                    continue;
-                };
-                let outlines = font_ref.outline_glyphs();
-
-                // Variable-font axis position for this run (empty for static fonts).
-                let coords: Vec<skrifa::instance::NormalizedCoord> = run
-                    .normalized_coords()
-                    .iter()
-                    .map(|&c| skrifa::instance::NormalizedCoord::from_bits(c))
-                    .collect();
-                let location = skrifa::instance::LocationRef::new(&coords);
-                let size = skrifa::instance::Size::new(font_size);
-
-                for g in glyph_run.positioned_glyphs() {
-                    let Some(glyph) = outlines.get(skrifa::GlyphId::new(g.id as u32)) else {
-                        continue;
-                    };
-                    let mut pen = SvgOutlinePen {
-                        gx: ox + g.x as f64,
-                        gy: oy + g.y as f64,
-                        skew,
-                        d: &mut d,
-                    };
-                    let settings = skrifa::outline::DrawSettings::unhinted(size, location);
-                    let _ = glyph.draw(settings, &mut pen);
-                }
-            }
-        }
+    let mut pen = SvgOutlinePen { gx: 0.0, gy: 0.0, skew: 0.0, d: &mut d };
+    crate::fonts::draw_glyphs(content, tl.box_width as f32, &mut pen, |pen, x, y, skew| {
+        (pen.gx, pen.gy, pen.skew) = (ox + x, oy + y, skew);
     });
 
     if d.is_empty() {

@@ -4,6 +4,7 @@
 //! the UI only ever reads state, so a slow or failing network never blocks a frame.
 
 use super::{client, display_name, logo, thumbs, write_sidecar};
+use crate::system;
 use daw_backend::audio::node_graph::nam_cache;
 use eframe::egui;
 use std::collections::HashMap;
@@ -25,7 +26,9 @@ pub struct Chosen {
 
 const MAX_THUMBS_IN_FLIGHT: usize = 4;
 const LIST_PAGE_SIZE: u32 = 30;
-const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long to wait for the browser. Where the page is part of the app, closing it is what ends the
+/// wait, so this only has to be long enough to browse the whole catalog.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(if system::SIGNS_IN_ON_THE_WEB { 3600 } else { 300 });
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
@@ -285,16 +288,21 @@ impl Tone3000Window {
         };
         let repaint = ctx.clone();
         self.spawn(ctx, move |c, tx| {
-            let url_tx = tx.clone();
+            let (url_tx, closed) = (tx.clone(), cancel.clone());
             let result = c.sign_in(
                 prompt,
                 move |url| {
+                    if system::SIGNS_IN_ON_THE_WEB {
+                        system::show_sign_in_page(url, closed);
+                        return;
+                    }
                     let _ = url_tx.send(Event::SignInUrl(url.to_string()));
                     repaint.request_repaint();
                 },
                 SIGN_IN_TIMEOUT,
                 &cancel,
             );
+            system::hide_sign_in_page();
             let _ = tx.send(Event::SignedIn(result, purpose));
         });
     }
@@ -573,7 +581,7 @@ impl Tone3000Window {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
-                    "Models are downloaded only when you choose one and stay on this computer. \
+                    "Models are downloaded only when you choose one and stay on this device. \
                      Lightningbeam never redistributes them; projects keep a reference and the creator's credit.",
                 )
                 .small()
@@ -591,10 +599,20 @@ impl Tone3000Window {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Waiting for you to finish in your browser…");
+            ui.label(if system::SIGNS_IN_ON_THE_WEB {
+                "Waiting for TONE3000…"
+            } else {
+                "Waiting for you to finish in your browser…"
+            });
         });
         ui.add_space(6.0);
         match url {
+            None if system::SIGNS_IN_ON_THE_WEB => {
+                if ui.button("Cancel").clicked() {
+                    cancel.store(true, Ordering::Relaxed);
+                    self.phase = if client().is_signed_in() { Phase::SignedIn } else { Phase::SignedOut };
+                }
+            }
             None => {
                 ui.label(egui::RichText::new("Preparing sign-in…").weak());
             }

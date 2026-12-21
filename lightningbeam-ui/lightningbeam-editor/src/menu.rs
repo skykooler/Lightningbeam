@@ -7,6 +7,7 @@
 /// and keyboard shortcut handlers from a single source.
 
 use eframe::egui;
+#[cfg(not(target_os = "ios"))]
 use muda::{
     accelerator::{Accelerator, Code, Modifiers},
     CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu,
@@ -158,6 +159,7 @@ impl Shortcut {
     }
 
     /// Convert to muda Accelerator
+    #[cfg(not(target_os = "ios"))]
     pub fn to_muda_accelerator(&self) -> Accelerator {
         let mut modifiers = Modifiers::empty();
         if self.ctrl {
@@ -311,6 +313,10 @@ pub enum MenuAction {
     BringToFront,
     SplitClip,
     DuplicateClip,
+    // For selected clips whose video hasn't arrived
+    CancelVideoLoad,
+    LoadVideoAgain,
+    ChooseVideoFile,
 
     // Layer menu
     AddLayer,
@@ -630,7 +636,22 @@ impl MenuItemDef {
     }
 }
 
+/// iOS has no menu bar; the mobile UI offers the same commands itself
+#[cfg(target_os = "ios")]
+pub struct MenuSystem;
+
+#[cfg(target_os = "ios")]
+impl MenuSystem {
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self)
+    }
+    pub fn update_recent_files(&mut self, _recent_files: &[std::path::PathBuf]) {}
+    pub fn apply_keybindings(&self, _keymap: &crate::keymap::KeymapManager) {}
+    pub fn set_enabled(&self, _action: MenuAction, _enabled: bool) {}
+}
+
 /// Menu system that holds all menu items and can dispatch actions
+#[cfg(not(target_os = "ios"))]
 pub struct MenuSystem {
     #[allow(dead_code)]
     menu: Menu,
@@ -648,6 +669,7 @@ pub struct MenuSystem {
     clicks: Option<std::sync::mpsc::Receiver<muda::MenuEvent>>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl MenuSystem {
     /// Create a new menu system with all menus and items
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -878,7 +900,9 @@ impl MenuSystem {
             }
         }
     }
+}
 
+impl MenuSystem {
     /// Check keyboard shortcuts from egui input and return the action.
     /// If a KeymapManager is provided, uses remapped bindings; otherwise falls back to static defaults.
     pub fn check_shortcuts(input: &egui::InputState, keymap: Option<&crate::keymap::KeymapManager>) -> Option<MenuAction> {
@@ -1174,7 +1198,10 @@ impl MenuSystem {
     pub fn format_shortcut(shortcut: &Shortcut) -> String {
         shortcut.hint_text()
     }
+}
 
+#[cfg(not(target_os = "ios"))]
+impl MenuSystem {
     /// Update native menu accelerator labels to match the current keymap
     pub fn apply_keybindings(&self, keymap: &crate::keymap::KeymapManager) {
         let accelerator = |action: MenuAction| {

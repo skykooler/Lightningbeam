@@ -47,14 +47,14 @@ macro_rules! node_templates {
             }
 
             /// Display label for the node finder
-            fn display_label(&self) -> &'static str {
+            pub fn display_label(&self) -> &'static str {
                 match self {
                     $(NodeTemplate::$variant => $label),+
                 }
             }
 
             /// Category for the node finder
-            fn category(&self) -> &'static str {
+            pub fn category(&self) -> &'static str {
                 match self {
                     $(NodeTemplate::$variant => $category),+
                 }
@@ -290,6 +290,12 @@ pub struct GraphState {
     pub pending_root_note_changes: Vec<(NodeId, u32, u8)>,
     /// Pending sequencer grid changes from bottom_ui (node_id, param_id, new_bitmask_value)
     pub pending_sequencer_changes: Vec<(NodeId, u32, f32)>,
+    /// Whether nodes are shown for fingers rather than a mouse
+    pub touch: bool,
+    /// Sequencer whose grid is open at full size (touch only)
+    pub open_sequencer: Option<NodeId>,
+    /// Where the finger last was on that grid, and whether it's setting or clearing steps
+    pub sequencer_stroke: Option<(egui::Pos2, bool)>,
     /// Time scale per oscilloscope node (in milliseconds)
     pub oscilloscope_time_scale: HashMap<NodeId, f32>,
     /// Available scripts for Script node dropdown, populated before draw
@@ -340,6 +346,9 @@ impl Default for GraphState {
             node_backend_ids: HashMap::new(),
             pending_root_note_changes: Vec::new(),
             pending_sequencer_changes: Vec::new(),
+            touch: false,
+            open_sequencer: None,
+            sequencer_stroke: None,
             oscilloscope_time_scale: HashMap::new(),
             available_scripts: Vec::new(),
             pending_script_assignment: None,
@@ -934,6 +943,10 @@ impl NodeTemplateTrait for NodeTemplate {
                     ValueType::float_param(2.0, 0.0, 6.0, "", 0,
                         Some(&["1/1", "1/2", "1/4", "1/8", "1/16", "1/4T", "1/8T"])),
                     InputParamKind::ConstantOnly, true);
+                graph.add_input_param(node_id, "When Stopped".into(), DataType::CV,
+                    ValueType::float_param(1.0, 0.0, 1.0, "", 1,
+                        Some(&["Hold", "Free run"])),
+                    InputParamKind::ConstantOnly, true);
                 graph.add_output_param(node_id, "BPM".into(), DataType::CV);
                 graph.add_output_param(node_id, "Beat Phase".into(), DataType::CV);
                 graph.add_output_param(node_id, "Bar Phase".into(), DataType::CV);
@@ -1052,7 +1065,7 @@ impl WidgetValueTrait for ValueType {
     }
 }
 
-const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+pub(super) const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
 fn midi_note_name(note: u8) -> String {
     let octave = (note as i32 / 12) - 1;
@@ -1160,7 +1173,7 @@ impl NodeDataTrait for NodeData {
                     }
                     close_popup = true;
                 }
-                if is_multi {
+                if is_multi && !crate::file_dialog::SANDBOXED {
                     if ui.button("Import Folder...").clicked() {
                         user_state.pending_sampler_load = Some(PendingSamplerLoad::MultiFromFolderFilesystem {
                             node_id,
@@ -1246,165 +1259,7 @@ impl NodeDataTrait for NodeData {
                     .logarithmic(true));
             });
         } else if self.template == NodeTemplate::Sequencer {
-            // Read grid parameters from graph inputs
-            let node = &_graph[node_id];
-
-            let num_steps = {
-                let v = node.get_input("Steps").ok()
-                    .and_then(|id| if let ValueType::Float { value, .. } = &_graph.get_input(id).value { Some(*value) } else { None })
-                    .unwrap_or(2.0);
-                match v.round() as i32 { 0 => 4usize, 1 => 8, _ => 16 }
-            };
-            let scale_mode_val = node.get_input("Scale").ok()
-                .and_then(|id| if let ValueType::Float { value, .. } = &_graph.get_input(id).value { Some(*value) } else { None })
-                .unwrap_or(0.0);
-            let key_val = node.get_input("Key").ok()
-                .and_then(|id| if let ValueType::Float { value, .. } = &_graph.get_input(id).value { Some(*value) } else { None })
-                .unwrap_or(0.0) as u8;
-            let scale_type_val = node.get_input("Scale Type").ok()
-                .and_then(|id| if let ValueType::Float { value, .. } = &_graph.get_input(id).value { Some(*value) } else { None })
-                .unwrap_or(0.0) as usize;
-            let octave_val = node.get_input("Octave").ok()
-                .and_then(|id| if let ValueType::Float { value, .. } = &_graph.get_input(id).value { Some(*value) } else { None })
-                .unwrap_or(4.0) as u8;
-            let is_diatonic = scale_mode_val.round() as i32 >= 1;
-
-            // Read row bitmasks
-            let num_rows = 8usize;
-            let mut row_patterns = [0u16; 16];
-            for row in 0..num_rows {
-                let name = format!("Row{}", row);
-                if let Ok(input_id) = node.get_input(&name) {
-                    if let ValueType::Float { value, .. } = &_graph.get_input(input_id).value {
-                        row_patterns[row] = value.round() as u16;
-                    }
-                }
-            }
-
-            // Scale intervals for diatonic mode
-            const SCALES: &[&[u8]] = &[
-                &[0,2,4,5,7,9,11], &[0,2,3,5,7,8,10], &[0,2,3,5,7,9,10], &[0,2,4,5,7,9,10],
-                &[0,2,4,7,9], &[0,3,5,7,10], &[0,3,5,6,7,10], &[0,2,3,5,7,8,11],
-            ];
-            let row_to_note_name = |row: usize| -> String {
-                let base = key_val as u16 + octave_val as u16 * 12;
-                let midi_note = if is_diatonic {
-                    let scale = SCALES[scale_type_val.min(SCALES.len() - 1)];
-                    let oct_off = row / scale.len();
-                    let degree = row % scale.len();
-                    base + oct_off as u16 * 12 + scale[degree] as u16
-                } else {
-                    base + row as u16
-                };
-                let midi_note = (midi_note as u8).min(127);
-                let name = NOTE_NAMES[(midi_note % 12) as usize];
-                let oct = midi_note / 12;
-                format!("{}{}", name, oct)
-            };
-
-            // Grid layout
-            let label_width = 28.0f32;
-            let cell_size = 14.0f32;
-            let grid_width = num_steps as f32 * cell_size;
-            let grid_height = num_rows as f32 * cell_size;
-            let total_width = label_width + grid_width;
-            let total_height = grid_height;
-
-            let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(total_width, total_height),
-                egui::Sense::click(),
-            );
-            let painter = ui.painter_at(rect);
-
-            let grid_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + label_width, rect.top()),
-                egui::vec2(grid_width, grid_height),
-            );
-
-            // Background
-            painter.rect_filled(grid_rect, 0.0, crate::theme::color(ui.ctx(), "display-bg"));
-
-            // Draw cells (bottom row = row 0 = lowest pitch)
-            let active_color = egui::Color32::from_rgb(0x4C, 0xAF, 0x50);
-            let hover_color = egui::Color32::from_rgb(0x66, 0xBB, 0x6A);
-            let grid_line_color = crate::theme::color(ui.ctx(), "display-grid");
-
-            // Get hover position
-            let hover_cell = response.hover_pos().and_then(|pos| {
-                if grid_rect.contains(pos) {
-                    let col = ((pos.x - grid_rect.left()) / cell_size).floor() as usize;
-                    let visual_row = ((pos.y - grid_rect.top()) / cell_size).floor() as usize;
-                    if col < num_steps && visual_row < num_rows {
-                        Some((num_rows - 1 - visual_row, col))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            });
-
-            for visual_row in 0..num_rows {
-                let row = num_rows - 1 - visual_row; // flip: top = highest pitch
-                for col in 0..num_steps {
-                    let cell_rect = egui::Rect::from_min_size(
-                        egui::pos2(
-                            grid_rect.left() + col as f32 * cell_size,
-                            grid_rect.top() + visual_row as f32 * cell_size,
-                        ),
-                        egui::vec2(cell_size, cell_size),
-                    );
-                    let active = row_patterns[row] & (1 << col) != 0;
-                    let hovered = hover_cell == Some((row, col));
-
-                    if active {
-                        let color = if hovered { hover_color } else { active_color };
-                        painter.rect_filled(cell_rect.shrink(0.5), 1.0, color);
-                    } else if hovered {
-                        painter.rect_filled(cell_rect.shrink(0.5), 1.0, crate::theme::color(ui.ctx(), "display-line"));
-                    }
-                }
-            }
-
-            // Grid lines
-            for i in 0..=num_steps {
-                let x = grid_rect.left() + i as f32 * cell_size;
-                let color = if i % 4 == 0 { crate::theme::color(ui.ctx(), "display-grid-strong") } else { grid_line_color };
-                painter.line_segment(
-                    [egui::pos2(x, grid_rect.top()), egui::pos2(x, grid_rect.bottom())],
-                    egui::Stroke::new(1.0, color),
-                );
-            }
-            for i in 0..=num_rows {
-                let y = grid_rect.top() + i as f32 * cell_size;
-                painter.line_segment(
-                    [egui::pos2(grid_rect.left(), y), egui::pos2(grid_rect.right(), y)],
-                    egui::Stroke::new(1.0, grid_line_color),
-                );
-            }
-
-            // Note labels on the left
-            for visual_row in 0..num_rows {
-                let row = num_rows - 1 - visual_row;
-                let label = row_to_note_name(row);
-                let y = grid_rect.top() + visual_row as f32 * cell_size + cell_size * 0.5;
-                painter.text(
-                    egui::pos2(rect.left() + label_width - 2.0, y),
-                    egui::Align2::RIGHT_CENTER,
-                    &label,
-                    egui::FontId::monospace(8.0),
-                    crate::theme::color(ui.ctx(), "display-label"),
-                );
-            }
-
-            // Handle click to toggle cell
-            if response.clicked() {
-                if let Some((row, col)) = hover_cell {
-                    let new_bitmask = row_patterns[row] ^ (1 << col);
-                    let param_id = 7 + row as u32;
-                    user_state.pending_sequencer_changes.push((node_id, param_id, new_bitmask as f32));
-                }
-            }
+            super::sequencer_grid::show(ui, node_id, _graph, user_state);
         } else if self.template == NodeTemplate::Script {
             let current_name = self.script_id
                 .and_then(|id| user_state.available_scripts.iter().find(|(sid, _)| *sid == id))
@@ -1517,7 +1372,7 @@ impl NodeDataTrait for NodeData {
                         ui.label(reference);
                     }
                     if !status.present {
-                        ui.colored_label(ui.visuals().warn_fg_color, "Model not downloaded on this computer");
+                        ui.colored_label(ui.visuals().warn_fg_color, "Model not downloaded on this device");
                     }
                     ui.label(egui::RichText::new(tone3000::branding::CREDIT_TEXT).small().weak());
                 });

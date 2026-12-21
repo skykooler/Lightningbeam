@@ -58,6 +58,28 @@ impl RasterSelection {
         }
     }
 
+    /// Whether this is `other` moved by (`dx`, `dy`), as when a selection is dragged.
+    pub fn is_moved(&self, other: &Self, dx: i32, dy: i32) -> bool {
+        match (self, other) {
+            (Self::Rect(x0, y0, x1, y1), Self::Rect(ox0, oy0, ox1, oy1)) => {
+                (*x0, *y0, *x1, *y1) == (ox0 + dx, oy0 + dy, ox1 + dx, oy1 + dy)
+            }
+            (Self::Lasso(pts), Self::Lasso(other)) => {
+                pts.len() == other.len()
+                    && pts.iter().zip(other).all(|(p, o)| *p == (o.0 + dx, o.1 + dy))
+            }
+            (
+                Self::Mask { data, width, height, origin_x, origin_y },
+                Self::Mask { data: o_data, width: o_width, height: o_height, origin_x: ox, origin_y: oy },
+            ) => {
+                (width, height) == (o_width, o_height)
+                    && (*origin_x, *origin_y) == (ox + dx, oy + dy)
+                    && data == o_data
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true if the given canvas pixel is inside the selection.
     pub fn contains_pixel(&self, px: i32, py: i32) -> bool {
         match self {

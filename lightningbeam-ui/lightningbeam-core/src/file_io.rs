@@ -91,6 +91,8 @@ pub struct SaveSettings {
     /// How to store files at/above [`LARGE_MEDIA_THRESHOLD`] (pack vs reference).
     /// `Ask` behaves as `Reference` here (safe default: don't bloat the DB).
     pub large_media_mode: LargeMediaMode,
+    /// Files at least this big count as large
+    pub large_media_threshold: u64,
     /// The project's *current* container, when this save goes to a different file.
     ///
     /// Media the editor has paged out of memory (raster frames, image assets, video, waveforms…)
@@ -99,13 +101,18 @@ pub struct SaveSettings {
     /// file. With this set, those rows are copied across from the source (read-only) instead of
     /// being dropped. `None` (or the same path as the target) = no copying.
     pub copy_media_from: Option<PathBuf>,
+    /// Instead of copying those rows, note where they are, and copy them when this file is opened. For
+    /// recovery files, which are saved often and rarely opened.
+    pub borrow_media: bool,
 }
 
 impl Default for SaveSettings {
     fn default() -> Self {
         Self {
             large_media_mode: LargeMediaMode::Ask,
+            large_media_threshold: LARGE_MEDIA_THRESHOLD,
             copy_media_from: None,
+            borrow_media: false,
         }
     }
 }
@@ -116,6 +123,8 @@ impl Default for SaveSettings {
 struct MediaCarry {
     /// The source archive (opened read-only) and its path.
     source: Option<(BeamArchive, PathBuf)>,
+    /// Rows left in the source, if that's allowed
+    borrowed: Option<std::cell::RefCell<HashSet<Uuid>>>,
 }
 
 impl MediaCarry {
@@ -131,7 +140,7 @@ impl MediaCarry {
                     None
                 }
             });
-        Self { source }
+        Self { source, borrowed: settings.borrow_media.then(Default::default) }
     }
 
     /// True if row `id` is in the target after this call (already there, or copied from the source).
@@ -140,10 +149,60 @@ impl MediaCarry {
             return Ok(true);
         }
         match &self.source {
+            Some((src, _)) if self.borrowed.is_some() => {
+                let there = src.media_info(id)?.is_some();
+                if let (true, Some(borrowed)) = (there, &self.borrowed) {
+                    borrowed.borrow_mut().insert(id);
+                }
+                Ok(there)
+            }
             Some((src, src_path)) => txn.copy_media_from(src, src_path, id),
             None => Ok(false),
         }
     }
+
+    /// Note in the target which rows it still needs from the source
+    fn note_borrowed(&self, txn: &crate::beam_archive::BeamTxn<'_>, project_dir: &Path) -> Result<(), String> {
+        let (Some(borrowed), Some((_, source))) = (&self.borrowed, &self.source) else { return Ok(()) };
+        let note = Borrowed {
+            relative: pathdiff::diff_paths(source, project_dir),
+            path: source.clone(),
+            ids: borrowed.borrow().iter().copied().collect(),
+        };
+        txn.set_meta(BORROWED, &serde_json::to_string(&note).map_err(|e| e.to_string())?)
+    }
+}
+
+/// The meta key for [`Borrowed`]
+const BORROWED: &str = "borrowed_media";
+
+/// Media that a recovery file needs from the project it's of
+#[derive(Default, Serialize, Deserialize)]
+struct Borrowed {
+    path: PathBuf,
+    /// From the recovery file's folder, as iOS can move both
+    relative: Option<PathBuf>,
+    ids: Vec<Uuid>,
+}
+
+/// Copy the media that `archive` has borrowed, so that it's complete
+fn return_borrowed(archive: &mut BeamArchive, project_dir: &Path) -> Result<(), String> {
+    let Some(note) = archive.get_meta(BORROWED)? else { return Ok(()) };
+    let note: Borrowed = serde_json::from_str(&note).map_err(|e| e.to_string())?;
+    if note.ids.is_empty() {
+        return Ok(());
+    }
+    let relative = note.relative.map(|path| project_dir.join(path)).filter(|path| path.is_file());
+    let path = relative.unwrap_or(note.path);
+    let source = BeamArchive::open_readonly(&path)?;
+    let txn = archive.transaction()?;
+    for id in note.ids {
+        if !txn.media_exists(id)? {
+            txn.copy_media_from(&source, &path, id)?;
+        }
+    }
+    txn.set_meta(BORROWED, &serde_json::to_string(&Borrowed::default()).map_err(|e| e.to_string())?)?;
+    txn.commit()
 }
 
 /// Result of loading a project
@@ -474,7 +533,7 @@ pub fn save_beam(
                 // Otherwise large files honor the user's pack-vs-reference choice
                 // (`Ask` == reference); smaller files are always packed.
                 let reference_it = entry.is_video_audio
-                    || (size >= LARGE_MEDIA_THRESHOLD
+                    || (size >= settings.large_media_threshold
                         && settings.large_media_mode != LargeMediaMode::Pack);
                 if reference_it {
                     referenced = Some(rel.clone());
@@ -650,7 +709,7 @@ pub fn save_beam(
             ..Default::default()
         };
         let reference_it =
-            size >= LARGE_MEDIA_THRESHOLD && settings.large_media_mode != LargeMediaMode::Pack;
+            size >= settings.large_media_threshold && settings.large_media_mode != LargeMediaMode::Pack;
         if reference_it {
             txn.put_media_referenced(*clip_id, MediaKind::Video, &codec, &clip.file_path, meta)?;
         } else {
@@ -674,6 +733,18 @@ pub fn save_beam(
             }
         }
         live_media.insert(*clip_id);
+
+        // The sound may not be linked, such as if this was recovered from before it was placed
+        if !reference_it {
+            for e in modified_entries.iter_mut().filter(|e| e.is_video_audio && e.media_id.is_none()) {
+                let Some(sound) = e.relative_path.as_ref().map(|path| project_dir.join(path)) else { continue };
+                if sound == full || matches!((sound.canonicalize(), full.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+                    e.media_id = Some(clip_id.to_string());
+                    e.relative_path = None;
+                    e.embedded_data = None;
+                }
+            }
+        }
     }
 
     // --- image assets -> media rows (original file bytes), keyed by asset id ---
@@ -750,6 +821,7 @@ pub fn save_beam(
     txn.set_meta("version", BEAM_VERSION)?;
     txn.set_meta("created", &created)?;
     txn.set_meta("modified", &now)?;
+    carry.note_borrowed(&txn, project_dir)?;
     txn.commit()?;
 
     // Close the connection before renaming (required on Windows; harmless elsewhere).
@@ -791,7 +863,10 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
     let fn_start = std::time::Instant::now();
     eprintln!("📊 [LOAD_BEAM] Starting load_beam() (SQLite container)...");
 
-    let archive = BeamArchive::open(path)?;
+    let mut archive = BeamArchive::open(path)?;
+    if let Err(e) = return_borrowed(&mut archive, path.parent().unwrap_or_else(|| Path::new("."))) {
+        eprintln!("⚠️ [LOAD_BEAM] Couldn't get media from the project this is a recovery file of: {e}");
+    }
 
     // Register document-embedded fonts into the runtime font collection so text
     // layers referencing them render faithfully even if the host lacks the font.
@@ -833,7 +908,8 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
         if let Some(id) = entry.media_id.as_ref().and_then(|s| Uuid::parse_str(s).ok()) {
             match archive.media_info(id) {
                 Ok(Some(info)) => {
-                    if is_streamable_audio_codec(&info.codec) {
+                    // A video's sound is streamed from the video. Reading that whole could take gigabytes.
+                    if entry.is_video_audio || is_streamable_audio_codec(&info.codec) {
                         // Stream: keep media_id, no embedded bytes. The engine opens
                         // the packed blob via the factory at activation time.
                         e.embedded_data = None;
@@ -964,7 +1040,12 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
                     } else {
                         project_dir.join(&clip.file_path)
                     };
-                    if !clip.file_path.is_empty() && !full.exists() {
+                    if clip.file_path.is_empty() || full.exists() {
+                        continue;
+                    }
+                    if let Some(moved) = moved_along(project_dir, &full) {
+                        clip.file_path = moved.to_string_lossy().into_owned();
+                    } else {
                         missing_files.push(MissingFileInfo {
                             pool_index: 0,
                             original_path: full,
@@ -1243,6 +1324,38 @@ fn load_beam_zip_legacy(path: &Path) -> Result<LoadedProject, String> {
     })
 }
 
+/// Where `file` is now, if a folder that had both it and the project was moved or renamed, as iOS does to
+/// an app's folder when the app is updated
+fn moved_along(project_dir: &Path, file: &Path) -> Option<PathBuf> {
+    project_dir.ancestors().find_map(|folder| {
+        let name = folder.file_name()?;
+        let parts: Vec<_> = file.components().collect();
+        let index = parts.iter().rposition(|part| part.as_os_str() == name)?;
+        let candidate = folder.join(parts[index + 1..].iter().collect::<PathBuf>());
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+#[cfg(test)]
+mod moved_along_tests {
+    use super::*;
+
+    #[test]
+    fn finds_files_that_moved_with_the_project() {
+        let root = std::env::temp_dir().join(format!("moved_along_{}", Uuid::new_v4()));
+        let app = root.join("new/app");
+        std::fs::create_dir_all(app.join("recovery")).unwrap();
+        std::fs::create_dir_all(app.join("imports")).unwrap();
+        std::fs::write(app.join("imports/a.mov"), "video").unwrap();
+
+        let recovery = app.join("recovery");
+        assert_eq!(moved_along(&recovery, &root.join("old/app/imports/a.mov")), Some(app.join("imports/a.mov")));
+        assert_eq!(moved_along(&recovery, &root.join("old/app/imports/b.mov")), None);
+        assert_eq!(moved_along(&recovery, Path::new("/elsewhere/a.mov")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod new_file_save_tests {
     use super::*;
@@ -1311,6 +1424,60 @@ mod new_file_save_tests {
 
         // The source file is untouched.
         assert!(has_row(&a, kf_id));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A video's sound is in the video, which can be far too big to read whole
+    #[test]
+    fn opening_a_project_does_not_read_a_video_for_its_sound() {
+        let d = dir("videosound");
+        let video = d.join("clip.mov");
+        std::fs::write(&video, vec![7u8; 100_000]).unwrap();
+        let mut doc = Document::new("t");
+        let clip = crate::clip::VideoClip::new("clip", video.to_string_lossy(), 64.0, 64.0, 1.0, 30.0);
+        let clip_id = clip.id;
+        doc.video_clips.insert(clip_id, clip);
+        let sound: AudioPoolEntry = serde_json::from_value(serde_json::json!({
+            "pool_index": 0, "name": "clip.mov", "relative_path": "clip.mov", "duration": 1.0,
+            "sample_rate": 48000, "channels": 2, "embedded_data": null, "is_video_audio": true,
+        })).unwrap();
+
+        let path = d.join("a.beam");
+        let mut audio = AudioProject::new(48_000);
+        save_beam(&path, &doc, &mut audio, vec![sound], &Default::default(), &Default::default(), &SaveSettings::default()).unwrap();
+        std::fs::remove_file(&video).unwrap();
+
+        let loaded = load_beam(&path).unwrap();
+        let entry = &loaded.audio_pool_entries[0];
+        assert_eq!(entry.media_id, Some(clip_id.to_string()));
+        assert!(entry.embedded_data.is_none());
+        assert!(loaded.missing_files.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A recovery file leaves such frames where they are, and gets them when it's opened
+    #[test]
+    fn a_recovery_file_gets_what_it_borrowed_when_opened() {
+        let d = dir("borrowed");
+        let (mut doc, kf_id) = project_with_frame();
+        let a = d.join("a.beam");
+        save(&a, &doc, &SaveSettings::default()).unwrap();
+        evict(&mut doc);
+
+        let b = d.join("b.beam");
+        let settings = SaveSettings { copy_media_from: Some(a.clone()), borrow_media: true, ..Default::default() };
+        save(&b, &doc, &settings).unwrap();
+        save(&b, &doc, &settings).unwrap(); // autosaves write to the same file again and again
+        assert!(!has_row(&b, kf_id));
+
+        load_beam(&b).unwrap();
+        assert!(has_row(&b, kf_id));
+        assert!(has_row(&b, raster_proxy_media_id(kf_id)));
+
+        // From now on it doesn't need the project
+        std::fs::remove_file(&a).unwrap();
+        load_beam(&b).unwrap();
+        assert!(has_row(&b, kf_id));
         let _ = std::fs::remove_dir_all(d);
     }
 

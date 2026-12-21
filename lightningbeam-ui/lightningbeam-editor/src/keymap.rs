@@ -345,6 +345,8 @@ impl From<MenuAction> for AppAction {
             MenuAction::ReturnToStart => Self::ReturnToStart,
             MenuAction::Play => Self::Play,
             MenuAction::ToggleCountIn => Self::Play, // not directly mappable to AppAction
+            // Only in a clip's own menu
+            MenuAction::CancelVideoLoad | MenuAction::LoadVideoAgain | MenuAction::ChooseVideoFile => Self::Import,
             MenuAction::ZoomIn => Self::ZoomIn,
             MenuAction::ZoomOut => Self::ZoomOut,
             MenuAction::ActualSize => Self::ActualSize,

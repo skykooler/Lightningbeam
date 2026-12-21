@@ -1,6 +1,10 @@
 // Lightningbeam Core Library
 // Shared data structures and types
 
+#[macro_use]
+#[path = "../../../daw-backend/src/print.rs"]
+mod print;
+
 pub mod beat_time;
 pub mod tempo_map;
 pub mod gpu;

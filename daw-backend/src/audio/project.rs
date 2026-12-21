@@ -555,7 +555,7 @@ impl Project {
                     let mut graph_output = buffer_pool.acquire();
                     graph_output.resize(output.len(), 0.0);
                     graph_output.fill(0.0);
-                    group.audio_graph.process(&mut graph_output, &[], ctx.playhead_beats());
+                    group.audio_graph.process(&mut graph_output, &[], ctx.playhead_beats(), !ctx.live_only);
 
                     for (out_sample, graph_sample) in output.iter_mut().zip(graph_output.iter()) {
                         *out_sample += graph_sample * group.volume;

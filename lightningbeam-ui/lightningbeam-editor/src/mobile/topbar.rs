@@ -68,13 +68,9 @@ pub fn render(
         .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Lightningbeam".to_string());
-    ui.painter().text(
-        egui::pos2(bar.left() + 14.0, bar.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(14.0),
-        pal.text,
-    );
+    let name_left = bar.left() + 14.0;
+    let galley = elided_name(ui, name, bar.right() - 2.0 * BTN - name_left, pal);
+    ui.painter().galley(egui::pos2(name_left, bar.center().y - galley.rect.height() / 2.0), galley, pal.text);
 
     // Right cluster: ⌕ (palette) then ⋯ (overflow).
     let overflow_rect = egui::Rect::from_min_size(egui::pos2(bar.right() - BTN, bar.top()), egui::vec2(BTN, bar.height()));
@@ -134,14 +130,7 @@ pub fn render_inline(
 
     // Filename elided to fit whatever's left after the two buttons.
     let max_name_w = (span_w - gap - 2.0 * btn).max(0.0);
-    let galley = {
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(14.0), pal.text);
-        job.wrap.max_width = max_name_w;
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        ui.painter().layout_job(job)
-    };
+    let galley = elided_name(ui, name, max_name_w, pal);
     let name_w = galley.rect.width();
     let name_h = galley.rect.height();
     let cluster_w = name_w + gap + 2.0 * btn;
@@ -179,9 +168,16 @@ pub fn render_inline(
     }
 }
 
+/// The file name on one line, shortened to fit `max_width`
+fn elided_name(ui: &egui::Ui, name: String, max_width: f32, pal: &Palette) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(14.0), pal.text);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    ui.painter().layout_job(job)
+}
+
 /// Common modal scrim + panel. Returns (backdrop-tapped, panel inner rect).
 fn open_panel(ui: &mut egui::Ui, full: egui::Rect, id: &str, pal: &Palette) -> (bool, egui::Rect) {
-    let scrim = ui.interact(full, ui.id().with(("mobile_topbar_scrim", id)), egui::Sense::click());
+    let scrim = ui.interact(full, ui.id().with(("mobile_topbar_scrim", id)), egui::Sense::click_and_drag());
     ui.painter().rect_filled(full, 0.0, pal.scrim);
     let panel = egui::Rect::from_min_max(
         egui::pos2(full.left() + 16.0, full.top() + 44.0),

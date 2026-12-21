@@ -45,6 +45,9 @@ beamdsp = { path = "../lightningbeam-ui/beamdsp" }
 # Neural Amp Modeler FFI
 nam-ffi = { path = "../nam-ffi" }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-avf-audio = "0.3"
+
 # Low-latency audio output. Same version as cpal.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

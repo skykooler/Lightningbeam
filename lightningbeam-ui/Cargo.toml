@@ -14,7 +14,8 @@ members = [
 # See: https://github.com/emilk/egui/pull/5198
 # Upgraded to 0.33 for shader editor (egui_code_editor) and continued bug fixes
 egui = "0.33.3"
-eframe = { version = "0.33.3", default-features = true, features = ["wgpu"] }
+# The default features minus glow (OpenGL), which we don't use and which doesn't build for iOS
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
 egui_extras = { version = "0.33.3", features = ["image", "svg", "syntect"] }
 egui-wgpu = "0.33.3"
 egui_code_editor = "0.2"
@@ -93,6 +94,20 @@ opt-level = 3
 [profile.dev.package.weezl]
 opt-level = 3
 
+# Copying, scaling and saving images: a photo takes many seconds unoptimized.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.base64]
+opt-level = 3
+
 # Use local egui fork with ibus/Wayland text input fix
 [patch.crates-io]
 egui = { path = "../../egui-fork/crates/egui" }
@@ -103,3 +118,8 @@ egui-winit = { path = "../../egui-fork/crates/egui-winit" }
 epaint = { path = "../../egui-fork/crates/epaint" }
 ecolor = { path = "../../egui-fork/crates/ecolor" }
 emath = { path = "../../egui-fork/crates/emath" }
+
+# Vello's shaders with an upstream fix backported (GPU page faults and freezes on iPhone and Mali).
+# Remove when upgrading to Vello 0.12.1+; see vendor/vello_shaders/README.lightningbeam.md.
+[patch."https://github.com/linebender/vello"]
+vello_shaders = { path = "../vendor/vello_shaders" }

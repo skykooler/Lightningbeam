@@ -125,6 +125,41 @@ cargo build --release
 
 **Note**: macOS uses CoreAudio for audio I/O (via cpal), so no additional audio libraries are needed.
 
+### iOS
+
+Needs a Mac with the full Xcode, not only the command line tools. If `xcode-select` points at the
+command line tools, the scripts find `/Applications/Xcode.app` themselves.
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+# Build FFmpeg, once for each platform
+scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-ios-sim ios-sim
+scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-ios ios
+```
+
+**Simulator**: boot one from Xcode (or `xcrun simctl boot "iPhone 18 Pro"`), then build, install and
+open the app:
+
+```bash
+scripts/build-ios.sh sim --run
+```
+
+**iPhone**: Xcode signs and installs it.
+
+1. In Xcode's settings, add your Apple ID under Accounts. A free one works, but its builds expire
+   after 7 days.
+2. Connect the iPhone, trust the Mac, and turn on Settings > Privacy & Security > Developer Mode.
+3. Open `packaging/ios/Lightningbeam.xcodeproj`. Under Signing & Capabilities, choose your team. If
+   the bundle identifier is taken, change it.
+4. Choose the iPhone and press Run. This runs `scripts/build-ios.sh device` first.
+
+To sign an app that was built elsewhere, such as in another account on the same Mac, set the
+`PREBUILT_APP` build setting to the path of its `Lightningbeam.app`.
+
+Projects and exports are in the Files app, under On My iPhone > Lightningbeam. The
+Simulator has no camera, so try camera recording on a real phone.
+
 ### Windows
 
 #### Using Visual Studio

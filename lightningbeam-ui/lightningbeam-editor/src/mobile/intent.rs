@@ -17,6 +17,8 @@ struct Intent {
     accent: egui::Color32,
     /// Argument to `create_new_project_with_focus` (0=Animation, 1=Video, 2=Music, 5=Painting).
     focus: usize,
+    /// Music focus only: start with an audio track to record onto instead of a MIDI track.
+    for_recording: bool,
     /// Initial mobile stack window: (window_top, window_count).
     window: (usize, usize),
     /// Initial pane weights (relative heights) for the window.
@@ -31,19 +33,20 @@ fn intents(pal: &Palette) -> [Intent; 6] {
     let music = [0.4, 1.6, 1.0];
     [
         // Stage indices (see super::STACK): Stage=2, Timeline=3, PianoRoll=4, VirtualPiano=5.
-        Intent { label: "Draw", icon: icons::BRUSH, accent: coral, focus: 5, window: (2, 1), weights: even },
-        Intent { label: "Animate", icon: icons::FILM, accent: cyan, focus: 0, window: (2, 2), weights: even },
-        Intent { label: "Compose", icon: icons::MUSIC, accent: amber, focus: 2, window: (3, 2), weights: music },
-        Intent { label: "Record", icon: icons::MIC, accent: pink, focus: 2, window: (3, 2), weights: music },
-        Intent { label: "Edit video", icon: icons::CLAPPERBOARD, accent: violet, focus: 1, window: (2, 2), weights: even },
-        Intent { label: "Blank", icon: icons::SQUARE_DASHED, accent: pal.text_dim, focus: 0, window: (2, 2), weights: even },
+        Intent { label: "Draw", icon: icons::BRUSH, accent: coral, focus: 5, for_recording: false, window: (2, 1), weights: even },
+        Intent { label: "Animate", icon: icons::FILM, accent: cyan, focus: 0, for_recording: false, window: (2, 2), weights: even },
+        Intent { label: "Compose", icon: icons::MUSIC, accent: amber, focus: 2, for_recording: false, window: (3, 2), weights: music },
+        Intent { label: "Record", icon: icons::MIC, accent: pink, focus: 2, for_recording: true, window: (3, 2), weights: music },
+        Intent { label: "Edit video", icon: icons::CLAPPERBOARD, accent: violet, focus: 1, for_recording: false, window: (2, 2), weights: even },
+        Intent { label: "Blank", icon: icons::SQUARE_DASHED, accent: pal.text_dim, focus: 0, for_recording: false, window: (2, 2), weights: even },
     ]
 }
 
 pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
     let pal = Palette::from_theme(&app.theme, ctx);
+    super::paint_background(ctx, &pal);
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(pal.bg))
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
             let rect = ui.available_rect_before_wrap();
             let margin = 16.0;
@@ -111,7 +114,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                 );
 
                 if resp.clicked() {
-                    app.create_new_project_with_focus(intent.focus);
+                    app.create_new_project(intent.focus, intent.for_recording);
                     app.mobile_state.window_top = intent.window.0;
                     app.mobile_state.window_count = intent.window.1;
                     app.mobile_state.weights = intent.weights;

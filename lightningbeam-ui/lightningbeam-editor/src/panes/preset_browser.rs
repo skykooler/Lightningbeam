@@ -334,7 +334,11 @@ impl PresetBrowserPane {
 
 /// Get the user presets directory ($XDG_DATA_HOME/lightningbeam/presets or ~/.local/share/lightningbeam/presets)
 fn user_presets_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+    if cfg!(target_os = "ios") {
+        // The only place for app data that's writable, backed up and hidden from the Files app
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        home.join("Library/Application Support/lightningbeam/presets")
+    } else if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         PathBuf::from(xdg).join("lightningbeam").join("presets")
     } else if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(".local/share/lightningbeam/presets")

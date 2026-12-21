@@ -34,7 +34,7 @@ pub fn cache_dir() -> PathBuf {
 fn default_cache_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
     } else {
         std::env::var_os("XDG_DATA_HOME")

@@ -24,6 +24,18 @@ pub struct AudioClipSnapshot {
 }
 
 /// Audio engine for Phase 6: hierarchical tracks with groups
+/// Events that the next one of the same kind replaces, such as meter readings, only take a slot
+/// while plenty are free. Otherwise, while the UI isn't drawing (as when the system shows a file
+/// picker over it), they fill the queue and the events that matter, such as a file being ready or a
+/// recording stopping, are lost.
+const SLOTS_KEPT_FOR_EVENTS_THAT_MATTER: usize = 64;
+
+fn push_disposable(event_tx: &mut rtrb::Producer<AudioEvent>, event: AudioEvent) {
+    if event_tx.slots() > SLOTS_KEPT_FOR_EVENTS_THAT_MATTER {
+        let _ = event_tx.push(event);
+    }
+}
+
 pub struct Engine {
     project: Project,
     audio_pool: AudioClipPool,
@@ -119,6 +131,8 @@ pub struct Engine {
 
     // Callback timing diagnostics (enabled by DAW_AUDIO_DEBUG=1)
     debug_audio: bool,
+    debug_peak: f32,
+    debug_bad_samples: u64,
     callback_count: u64,
     timing_worst_total_us: u64,
     timing_worst_commands_us: u64,
@@ -204,7 +218,11 @@ impl Engine {
             output_level_peak_r: 0.0,
             output_level_counter: 0,
             track_level_counter: 0,
-            debug_audio: std::env::var("DAW_AUDIO_DEBUG").map_or(false, |v| v == "1"),
+            // Environment variables are awkward to set on a phone, so debug builds there always report
+            debug_audio: std::env::var("DAW_AUDIO_DEBUG").map_or(false, |v| v == "1")
+                || cfg!(all(target_os = "ios", debug_assertions)),
+            debug_peak: 0.0,
+            debug_bad_samples: 0,
             callback_count: 0,
             timing_worst_total_us: 0,
             timing_worst_commands_us: 0,
@@ -629,9 +647,7 @@ impl Engine {
             {
                 // Clamp to 0 during count-in pre-roll (negative playhead = before project start)
                 let position_seconds = Seconds(self.playhead.max(0) as f64 / self.sample_rate as f64);
-                let _ = self
-                    .event_tx
-                    .push(AudioEvent::PlaybackPosition(position_seconds));
+                push_disposable(&mut self.event_tx, AudioEvent::PlaybackPosition(position_seconds));
                 self.frames_since_last_event = 0;
 
                 // Send MIDI recording progress if active
@@ -721,7 +737,7 @@ impl Engine {
             self.output_level_counter += output.len();
             let meter_interval = self.sample_rate as usize / 20; // ~50ms
             if self.output_level_counter >= meter_interval {
-                let _ = self.event_tx.push(AudioEvent::OutputLevel(self.output_level_peak_l, self.output_level_peak_r));
+                push_disposable(&mut self.event_tx, AudioEvent::OutputLevel(self.output_level_peak_l, self.output_level_peak_r));
                 self.output_level_peak_l = 0.0;
                 self.output_level_peak_r = 0.0;
                 self.output_level_counter = 0;
@@ -731,7 +747,7 @@ impl Engine {
             self.track_level_counter += output.len();
             if self.track_level_counter >= meter_interval {
                 let levels = self.project.collect_track_peaks();
-                let _ = self.event_tx.push(AudioEvent::TrackLevels(levels));
+                push_disposable(&mut self.event_tx, AudioEvent::TrackLevels(levels));
                 self.track_level_counter = 0;
             }
         }
@@ -764,7 +780,7 @@ impl Engine {
                     self.input_level_counter += self.recording_sample_buffer.len();
                     let meter_interval = self.sample_rate as usize / 20; // ~50ms
                     if self.input_level_counter >= meter_interval {
-                        let _ = self.event_tx.push(AudioEvent::InputLevel(self.input_level_peak));
+                        push_disposable(&mut self.event_tx, AudioEvent::InputLevel(self.input_level_peak));
                         self.input_level_peak = 0.0;
                         self.input_level_counter = 0;
                     }
@@ -839,8 +855,19 @@ impl Engine {
             let frames = output.len() as u64 / self.channels as u64;
             let deadline_us = frames * 1_000_000 / self.sample_rate as u64;
 
+            for &sample in output.iter() {
+                if sample.is_finite() {
+                    self.debug_peak = self.debug_peak.max(sample.abs());
+                } else {
+                    self.debug_bad_samples += 1;
+                }
+            }
+
             if total_us > deadline_us {
                 self.timing_overrun_count += 1;
+            }
+            // Printing takes time too, so don't add to the trouble when there are many
+            if total_us > deadline_us && self.timing_overrun_count <= 5 {
                 eprintln!(
                     "[AUDIO TIMING] OVERRUN #{}: total={} us (deadline={} us) | cmds={} us, render={} us | buf={} frames",
                     self.timing_overrun_count, total_us, deadline_us, commands_us, render_us, frames
@@ -848,14 +875,22 @@ impl Engine {
             }
 
             if self.callback_count % 860 == 0 {
-                let avg_us = self.timing_sum_total_us / self.callback_count;
+                let avg_us = self.timing_sum_total_us / 860;
                 eprintln!(
-                    "[AUDIO TIMING] avg={} us, worst: total={} us, cmds={} us, render={} us | overruns={}/{} ({:.1}%) | deadline={} us",
+                    "[AUDIO TIMING] avg={} us, worst: total={} us, cmds={} us, render={} us | overruns={}/{} ({:.1}%) | deadline={} us | peak={:.3}, not finite={}",
                     avg_us, self.timing_worst_total_us, self.timing_worst_commands_us, self.timing_worst_render_us,
-                    self.timing_overrun_count, self.callback_count,
-                    self.timing_overrun_count as f64 / self.callback_count as f64 * 100.0,
-                    deadline_us
+                    self.timing_overrun_count, 860,
+                    self.timing_overrun_count as f64 / 860.0 * 100.0,
+                    deadline_us, self.debug_peak, self.debug_bad_samples
                 );
+                // Each summary covers only the time since the last one
+                self.timing_sum_total_us = 0;
+                self.timing_worst_total_us = 0;
+                self.timing_worst_commands_us = 0;
+                self.timing_worst_render_us = 0;
+                self.timing_overrun_count = 0;
+                self.debug_peak = 0.0;
+                self.debug_bad_samples = 0;
             }
         }
     }
@@ -2793,7 +2828,7 @@ impl Engine {
         // do a blocking get_pool_audio_samples() query.
         if metadata.format == crate::io::AudioFormat::Pcm {
             if let Some(file) = self.audio_pool.get_file(pool_index) {
-                let samples = file.data().to_vec();
+                let samples = file.interleaved_samples();
                 if !samples.is_empty() {
                     let _ = self.event_tx.push(AudioEvent::AudioDecodeProgress {
                         pool_index,
@@ -3125,7 +3160,7 @@ impl Engine {
                             } if *decoded_frames > 0 => {
                                 decoded_for_waveform.clone()
                             }
-                            _ => file.data().to_vec(),
+                            _ => file.interleaved_samples(),
                         };
                         QueryResponse::PoolAudioSamples(Ok((
                             samples,

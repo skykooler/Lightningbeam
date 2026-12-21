@@ -162,30 +162,35 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Lightningbeam</tit
 
 /// One-shot HTTP listener on the registered loopback redirect.
 pub struct LoopbackServer {
-    listener: TcpListener,
+    /// Only `None` while listening again
+    listener: Option<TcpListener>,
     path: String,
-    port: u16,
+    addr: SocketAddr,
 }
 
 impl LoopbackServer {
     /// Bind the address from `cfg.redirect_uri`. Fails if the port is taken.
     pub fn bind(cfg: &Config) -> Result<Self> {
-        let addr = cfg.loopback_addr()?;
+        let listener = Self::listen(cfg.loopback_addr()?)?;
+        let addr = listener.local_addr()?;
+        Ok(Self { listener: Some(listener), path: cfg.redirect_path(), addr })
+    }
+
+    fn listen(addr: SocketAddr) -> Result<TcpListener> {
         let listener = TcpListener::bind(addr).map_err(|e| {
             Error::OAuth(format!("could not listen on {addr} for the TONE3000 redirect: {e}"))
         })?;
         listener.set_nonblocking(true)?;
-        let port = listener.local_addr()?.port();
-        Ok(Self { listener, path: cfg.redirect_path(), port })
+        Ok(listener)
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.addr.port()
     }
 
     /// Wait for the redirect. Requests for other paths, with a foreign `Host`, or with the
     /// wrong `state` are rejected and ignored. Polls `cancel` so the UI can abort.
-    pub fn wait(&self, expected_state: &str, timeout: Duration, cancel: &AtomicBool) -> Result<Callback> {
+    pub fn wait(&mut self, expected_state: &str, timeout: Duration, cancel: &AtomicBool) -> Result<Callback> {
         let deadline = Instant::now() + timeout;
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -194,7 +199,11 @@ impl LoopbackServer {
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
-            match self.listener.accept() {
+            let Some(listener) = &self.listener else {
+                self.listener = Some(Self::listen(self.addr)?);
+                continue;
+            };
+            match listener.accept() {
                 Ok((stream, _)) => {
                     if let Some(cb) = self.handle(stream, expected_state) {
                         return Ok(cb);
@@ -203,7 +212,12 @@ impl LoopbackServer {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => return Err(e.into()),
+                Err(_) => {
+                    // iOS takes sockets away from an app that's suspended, such as while the person
+                    // gets a code from another app. So close this one and listen again.
+                    self.listener = None;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -344,7 +358,7 @@ mod tests {
 
     #[test]
     fn loopback_server_ignores_junk_and_returns_genuine_callback() {
-        let server = LoopbackServer::bind(&cfg_on(0)).unwrap();
+        let mut server = LoopbackServer::bind(&cfg_on(0)).unwrap();
         let port = server.port();
         let client = std::thread::spawn(move || {
             assert!(get(port, "/favicon.ico", "127.0.0.1").contains("404"));
@@ -360,7 +374,7 @@ mod tests {
 
     #[test]
     fn loopback_server_times_out_and_cancels() {
-        let server = LoopbackServer::bind(&cfg_on(0)).unwrap();
+        let mut server = LoopbackServer::bind(&cfg_on(0)).unwrap();
         let r = server.wait("S", Duration::from_millis(150), &AtomicBool::new(false));
         assert!(matches!(r, Err(Error::Timeout)));
         let r = server.wait("S", Duration::from_secs(5), &AtomicBool::new(true));

@@ -5,9 +5,12 @@
 pub mod actions;
 pub mod audio_backend;
 pub mod backend;
+mod chain_layout;
 mod clipboard;
 pub mod graph_data;
 mod mobile;
+mod sequencer_grid;
+mod wiring;
 
 use backend::{BackendNodeId, GraphBackend};
 use graph_data::{AllNodeTemplates, SubgraphNodeTemplates, VoiceAllocatorNodeTemplates, DataType, GraphState, NamModelInfo, NodeData, NodeTemplate, PendingAmpSimLoad, PendingTone3000, ValueType};
@@ -154,8 +157,34 @@ pub struct NodeGraphPane {
     /// Mobile (touch) Focus/Patch view state.
     mobile: mobile::MobileNodeState,
 
-    /// "Browse TONE3000" window for amp nodes (also used by the mobile layout; untested there).
+    /// "Browse TONE3000" window for amp nodes (also used by the mobile layout).
     tone3000: crate::t3k::Tone3000Window,
+
+    /// What to do with files the user is still choosing
+    file_requests: crate::file_dialog::FileRequests<FileChosen>,
+}
+
+type FileChosen = Box<dyn FnOnce(&mut NodeGraphPane, std::path::PathBuf, &mut crate::panes::SharedPaneState)>;
+
+/// Load an amp's model. The engine's command for that only reaches a track's own graph, so an amp in a
+/// voice allocator's template is taken out and put back with the new model, under the same id.
+fn set_amp_model(controller: &mut daw_backend::EngineController, track: u32, va: Option<u32>, node: u32, path: String) {
+    if va.is_none() {
+        controller.amp_sim_load_model(track, node, path);
+        return;
+    }
+    let result = controller.take_graph_nodes(track, va, vec![node]).and_then(|taken| {
+        let mut changed = taken.clone();
+        for amp in &mut changed.nodes {
+            amp.nam_model_path = Some(path.clone());
+            amp.nam_model_data = None;
+        }
+        controller.restore_graph_nodes(track, va, &changed)
+            .or_else(|e| controller.restore_graph_nodes(track, va, &taken).and(Err(e)))
+    });
+    if let Err(e) = result {
+        eprintln!("Failed to load amp model: {e}");
+    }
 }
 
 impl NodeGraphPane {
@@ -190,6 +219,24 @@ impl NodeGraphPane {
             backend_track_id: None,
             mobile: mobile::MobileNodeState::default(),
             tone3000: crate::t3k::Tone3000Window::new(),
+            file_requests: Default::default(),
+        }
+    }
+
+    /// Do something with a file once the user has chosen it, which on desktops is right away
+    fn when_chosen(
+        &mut self,
+        file: crate::file_dialog::PendingFile,
+        shared: &mut crate::panes::SharedPaneState,
+        then: impl FnOnce(&mut Self, std::path::PathBuf, &mut crate::panes::SharedPaneState) + 'static,
+    ) {
+        self.file_requests.push(file, Box::new(then));
+        self.run_file_requests(shared);
+    }
+
+    fn run_file_requests(&mut self, shared: &mut crate::panes::SharedPaneState) {
+        while let Some((path, then)) = self.file_requests.next() {
+            then(self, path, shared);
         }
     }
 
@@ -199,38 +246,500 @@ impl NodeGraphPane {
     fn handle_pending_amp_sim_load(&mut self, shared: &mut crate::panes::SharedPaneState) {
         let Some(load) = self.user_state.pending_amp_sim_load.take() else { return };
         let Some(backend_track_id) = self.backend_track_id else { return };
-        let Some(controller_arc) = &shared.audio_controller else { return };
+        let Some(controller_arc) = shared.audio_controller.cloned() else { return };
+        let va = self.va_context();
 
         match load {
             PendingAmpSimLoad::FromPath { node_id, backend_node_id, path, name } => {
-                controller_arc.lock().unwrap().amp_sim_load_model(backend_track_id, backend_node_id, path.clone());
+                set_amp_model(&mut controller_arc.lock().unwrap(), backend_track_id, va, backend_node_id, path.clone());
                 if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
                     node.user_data.nam_model_name = Some(name);
                     node.user_data.nam_model_ref = path.starts_with("tone3000:").then_some(path);
                 }
             }
             PendingAmpSimLoad::FromFile { node_id, backend_node_id } => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("NAM Model", &["nam"]).pick_file() {
+                let file = crate::file_dialog::FileDialog::new().add_filter("NAM Model", &["nam"]).pick_file();
+                self.when_chosen(file, shared, move |this, path, _shared| {
                     let model_name = path
                         .file_stem()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Model".to_string());
                     let path_str = path.to_string_lossy().to_string();
-                    controller_arc.lock().unwrap().amp_sim_load_model(backend_track_id, backend_node_id, path_str.clone());
-                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    set_amp_model(&mut controller_arc.lock().unwrap(), backend_track_id, va, backend_node_id, path_str.clone());
+                    if let Some(node) = this.state.graph.nodes.get_mut(node_id) {
                         node.user_data.nam_model_name = Some(model_name.clone());
                         node.user_data.nam_model_ref = None;
                     }
                     // Add user-loaded model to the available list if not already present
-                    if !self.user_state.available_nam_models.iter().any(|m| m.path == path_str) {
-                        self.user_state.available_nam_models.push(NamModelInfo {
+                    if !this.user_state.available_nam_models.iter().any(|m| m.path == path_str) {
+                        this.user_state.available_nam_models.push(NamModelInfo {
                             name: model_name,
                             path: path_str,
                             is_bundled: false,
                         });
                     }
+                });
+            }
+        }
+    }
+
+    /// Fill the lists that nodes offer to choose from (clips, folders, scripts and amp models), and the
+    /// backend IDs they need. Shared by the desktop and mobile layouts.
+    fn update_node_choices(&mut self, shared: &crate::panes::SharedPaneState) {
+        use lightningbeam_core::clip::AudioClipType;
+
+        let doc = shared.action_executor.document();
+
+        // Available audio clips
+        self.user_state.available_clips = doc.audio_clips.values()
+            .filter_map(|clip| match &clip.clip_type {
+                AudioClipType::Sampled { audio_pool_index } => Some(graph_data::SamplerClipInfo {
+                    name: clip.name.clone(),
+                    pool_index: *audio_pool_index,
+                }),
+                _ => None,
+            })
+            .collect();
+        self.user_state.available_clips.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        // Available folders (with their contained audio clips)
+        self.user_state.available_folders = doc.audio_folders.folders.values()
+            .map(|folder| {
+                let clips_in_folder: Vec<(String, usize)> = doc.audio_clips.values()
+                    .filter(|clip| clip.folder_id == Some(folder.id))
+                    .filter_map(|clip| match &clip.clip_type {
+                        AudioClipType::Sampled { audio_pool_index } => Some((clip.name.clone(), *audio_pool_index)),
+                        _ => None,
+                    })
+                    .collect();
+                graph_data::SamplerFolderInfo {
+                    folder_id: folder.id,
+                    name: folder.name.clone(),
+                    clip_pool_indices: clips_in_folder,
+                }
+            })
+            .filter(|f| !f.clip_pool_indices.is_empty())
+            .collect();
+        self.user_state.available_folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        // Available scripts for Script node dropdown
+        self.user_state.available_scripts = doc.script_definitions()
+            .map(|s| (s.id, s.name.clone()))
+            .collect();
+        self.user_state.available_scripts.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+
+        // Bundled NAM models — populate from embedded registry
+        if self.user_state.available_nam_models.is_empty() {
+            for name in daw_backend::audio::node_graph::nodes::bundled_models::bundled_model_names() {
+                self.user_state.available_nam_models.push(NamModelInfo {
+                    name: name.to_string(),
+                    path: format!("bundled:{}", name),
+                    is_bundled: true,
+                });
+            }
+            self.user_state.available_nam_models.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+
+        // Node backend ID map
+        self.user_state.node_backend_ids = self.node_id_map.iter()
+            .map(|(&node_id, backend_id)| {
+                let id = match backend_id {
+                    BackendNodeId::Audio(idx) => idx.index() as u32,
+                };
+                (node_id, id)
+            })
+            .collect();
+    }
+
+    /// Do what the controls inside nodes asked for: load samples, models and scripts, and send changes that
+    /// aren't plain parameters. Shared by the desktop and mobile layouts.
+    fn run_node_requests(&mut self, ctx: &egui::Context, shared: &mut crate::panes::SharedPaneState) {
+        let va = self.va_context();
+
+        self.run_file_requests(shared);
+
+        // Handle pending sampler load requests from bottom_ui()
+        if let Some(load) = self.user_state.pending_sampler_load.take() {
+            self.handle_pending_sampler_load(load, shared);
+        }
+
+        // Handle pending AmpSim model load from bottom_ui(), and the TONE3000 window
+        self.handle_pending_amp_sim_load(shared);
+        self.tone3000_tick(ctx, shared);
+
+        // Render sample import dialog if active
+        if let Some(dialog) = &mut self.user_state.sample_import_dialog {
+            let still_open = dialog.show(ctx);
+            if !still_open {
+                // Dialog closed — check if confirmed
+                let dialog = self.user_state.sample_import_dialog.take().unwrap();
+                if dialog.confirmed {
+                    let backend_track_id = dialog.track_id;
+                    let backend_node_id = dialog.backend_node_id;
+                    let node_id = dialog.node_id;
+                    let loop_mode = dialog.loop_mode;
+                    let enabled_layers: Vec<_> = dialog.scan_result.layers.iter()
+                        .filter(|l| l.enabled)
+                        .collect();
+                    let layer_count = enabled_layers.len();
+                    let folder_name = dialog.folder_path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Folder".to_string());
+
+                    if let Some(controller_arc) = &shared.audio_controller {
+                        let mut controller = controller_arc.lock().unwrap();
+                        // Clear existing layers before importing new ones
+                        controller.multi_sampler_clear_layers(backend_track_id, backend_node_id);
+                        for layer in &enabled_layers {
+                            controller.multi_sampler_add_layer(
+                                backend_track_id,
+                                backend_node_id,
+                                layer.path.to_string_lossy().to_string(),
+                                layer.key_min,
+                                layer.key_max,
+                                layer.root_key,
+                                layer.velocity_min,
+                                layer.velocity_max,
+                                None, None, // loop points auto-detected by backend
+                                loop_mode,
+                            );
+                        }
+                    }
+
+                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                        node.user_data.sample_display_name = Some(
+                            format!("{} ({} layers)", folder_name, layer_count)
+                        );
+                    }
                 }
             }
+        }
+
+        // Handle pending script sample load requests from bottom_ui()
+        if let Some(load) = self.user_state.pending_script_sample_load.take() {
+            self.handle_pending_script_sample_load(load, shared);
+        }
+
+        // Handle pending root note changes
+        if !self.user_state.pending_root_note_changes.is_empty() {
+            let changes: Vec<_> = self.user_state.pending_root_note_changes.drain(..).collect();
+            if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                if let Some(controller_arc) = &shared.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    for (node_id, backend_node_id, root_note) in changes {
+                        controller.sampler_set_root_note(backend_track_id, backend_node_id, root_note);
+                        if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                            node.user_data.root_note = root_note;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle pending sequencer grid changes
+        if !self.user_state.pending_sequencer_changes.is_empty() {
+            let changes: Vec<_> = self.user_state.pending_sequencer_changes.drain(..).collect();
+            if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                if let Some(controller_arc) = &shared.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    for (node_id, param_id, value) in changes {
+                        // Send to backend
+                        if let Some(backend_id) = self.node_id_map.get(&node_id) {
+                            match va {
+                                    Some(va) => controller.graph_set_parameter_in_template(backend_track_id, va, backend_id.index(), param_id, value),
+                                    None => controller.graph_set_parameter(backend_track_id, backend_id.index(), param_id, value),
+                                }
+                        }
+                        // Update frontend graph value
+                        let row_name = format!("Row{}", param_id - 7);
+                        if let Ok(input_id) = self.state.graph[node_id].get_input(&row_name) {
+                            if let ValueType::Float { value: ref mut v, .. } = self.state.graph.inputs[input_id].value {
+                                *v = value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Populate automation name edit buffers (deferred after load)
+        if !self.user_state.pending_automation_name_queries.is_empty() {
+            let queries: Vec<_> = self.user_state.pending_automation_name_queries.drain(..).collect();
+            if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                if let Some(controller_arc) = &shared.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    for (node_id, backend_node_id) in queries {
+                        if let Ok(name) = controller.query_automation_name(backend_track_id, backend_node_id) {
+                            self.user_state.automation_name_edits.insert(node_id, name);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle pending automation name changes
+        if !self.user_state.pending_automation_name_changes.is_empty() {
+            let changes: Vec<_> = self.user_state.pending_automation_name_changes.drain(..).collect();
+            if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                if let Some(controller_arc) = &shared.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    for (_node_id, backend_node_id, name) in changes {
+                        controller.automation_set_name(backend_track_id, backend_node_id, name);
+                    }
+                    // Invalidate timeline automation cache so renamed lanes appear immediately
+                    drop(controller);
+                    self.graph_changed(shared);
+                }
+            }
+        }
+
+        // Handle param changes from draw block (canvas knob drag etc.)
+        if !self.user_state.pending_draw_param_changes.is_empty() {
+            let changes: Vec<_> = self.user_state.pending_draw_param_changes.drain(..).collect();
+            if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                if let Some(controller_arc) = &shared.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    for (node_id, param_id, value) in changes {
+                        // Send to backend
+                        if let Some(backend_id) = self.node_id_map.get(&node_id) {
+                            match va {
+                                    Some(va) => controller.graph_set_parameter_in_template(backend_track_id, va, backend_id.index(), param_id, value),
+                                    None => controller.graph_set_parameter(backend_track_id, backend_id.index(), param_id, value),
+                                }
+                        }
+                        // Update frontend graph input port value
+                        if let Some(node) = self.state.graph.nodes.get(node_id) {
+                            for (_name, input_id) in &node.inputs {
+                                if let ValueType::Float { value: ref mut v, backend_param_id: Some(pid), .. } = self.state.graph.inputs[*input_id].value {
+                                    if pid == param_id {
+                                        *v = value;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve Script nodes loaded from preset: find or create ScriptDefinitions
+        // (ports were already rebuilt during load_graph_from_json, this just sets script_id)
+        if !self.pending_script_resolutions.is_empty() {
+            let resolutions = std::mem::take(&mut self.pending_script_resolutions);
+            for (node_id, source) in resolutions {
+                // Try to find an existing ScriptDefinition with matching source
+                let existing_id = shared.action_executor.document()
+                    .script_definitions()
+                    .find(|s| s.source == source)
+                    .map(|s| s.id);
+
+                let script_id = if let Some(id) = existing_id {
+                    id
+                } else {
+                    // Create a new ScriptDefinition from the source
+                    use lightningbeam_core::script::ScriptDefinition;
+                    let name = beamdsp::compile(&source)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|_| "Imported Script".to_string());
+                    let script = ScriptDefinition::new(name, source.clone());
+                    let id = script.id;
+                    shared.action_executor.document_mut().add_script_definition(script);
+                    id
+                };
+
+                // Set script_id on the node
+                if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    node.user_data.script_id = Some(script_id);
+                }
+            }
+        }
+
+        // Handle pending script assignment from Script node dropdown
+        if let Some((node_id, script_id)) = self.user_state.pending_script_assignment.take() {
+            // Update the node's script_id
+            if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                node.user_data.script_id = Some(script_id);
+            }
+            // Look up script source, compile locally to rebuild ports, and send to backend
+            let source = shared.action_executor.document()
+                .get_script_definition(&script_id)
+                .map(|s| s.source.clone());
+            if let Some(source) = source {
+                // Compile locally to get port info and rebuild the node UI
+                if let Ok(compiled) = beamdsp::compile(&source) {
+                    self.rebuild_script_node_ports(node_id, &compiled);
+                }
+                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                    if let Some(&backend_id) = self.node_id_map.get(&node_id) {
+                        if let Some(controller_arc) = &shared.audio_controller {
+                            let mut controller = controller_arc.lock().unwrap();
+                            controller.send_command(daw_backend::Command::GraphSetScript(
+                                backend_track_id, backend_id.index(), source,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle "New script..." from dropdown
+        if let Some(node_id) = self.user_state.pending_new_script.take() {
+            use lightningbeam_core::script::ScriptDefinition;
+            let script = ScriptDefinition::new(
+                "New Script".to_string(),
+                "name \"New Script\"\ncategory effect\n\ninputs {\n    audio_in: audio\n}\n\noutputs {\n    audio_out: audio\n}\n\nprocess {\n    for i in 0..buffer_size {\n        audio_out[i * 2] = audio_in[i * 2];\n        audio_out[i * 2 + 1] = audio_in[i * 2 + 1];\n    }\n}\n".to_string(),
+            );
+            let script_id = script.id;
+            shared.action_executor.document_mut().add_script_definition(script);
+            if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                node.user_data.script_id = Some(script_id);
+            }
+            // Open in editor
+            *shared.script_to_edit = Some(script_id);
+        }
+
+        // Handle "Load from file..." from dropdown
+        if let Some(node_id) = self.user_state.pending_load_script_file.take() {
+            let file = crate::file_dialog::FileDialog::new()
+                .set_title("Load BeamDSP Script")
+                .add_filter("BeamDSP Script", &["bdsp"])
+                .pick_file();
+            self.when_chosen(file, shared, move |this, path, shared| {
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    use lightningbeam_core::script::ScriptDefinition;
+                    let name = path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Imported Script")
+                        .to_string();
+                    let script = ScriptDefinition::new(name, source.clone());
+                    let script_id = script.id;
+                    shared.action_executor.document_mut().add_script_definition(script);
+                    if let Some(node) = this.state.graph.nodes.get_mut(node_id) {
+                        node.user_data.script_id = Some(script_id);
+                    }
+                    // Compile locally to rebuild ports, then send to backend
+                    if let Ok(compiled) = beamdsp::compile(&source) {
+                        this.rebuild_script_node_ports(node_id, &compiled);
+                    }
+                    if let Some(backend_track_id) = this.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                        if let Some(&backend_id) = this.node_id_map.get(&node_id) {
+                            if let Some(controller_arc) = &shared.audio_controller {
+                                let mut controller = controller_arc.lock().unwrap();
+                                controller.send_command(daw_backend::Command::GraphSetScript(
+                                    backend_track_id, backend_id.index(), source,
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Handle script_saved: auto-recompile all Script nodes using that script
+        if let Some(saved_script_id) = shared.script_saved.take() {
+            let source = shared.action_executor.document()
+                .get_script_definition(&saved_script_id)
+                .map(|s| s.source.clone());
+            if let Some(source) = source {
+                // Compile locally to get updated port info
+                let compiled = beamdsp::compile(&source).ok();
+
+                // Collect matching node IDs first (can't mutate graph while iterating)
+                let matching_nodes: Vec<NodeId> = self.state.graph.nodes.iter()
+                    .filter(|(_, node)| node.user_data.script_id == Some(saved_script_id))
+                    .map(|(id, _)| id)
+                    .collect();
+
+                // Rebuild ports for all matching nodes
+                if let Some(ref compiled) = compiled {
+                    for &node_id in &matching_nodes {
+                        self.rebuild_script_node_ports(node_id, compiled);
+                    }
+                }
+
+                // Send to backend
+                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
+                    if let Some(controller_arc) = &shared.audio_controller {
+                        let mut controller = controller_arc.lock().unwrap();
+                        for &node_id in &matching_nodes {
+                            if let Some(&backend_id) = self.node_id_map.get(&node_id) {
+                                controller.send_command(daw_backend::Command::GraphSetScript(
+                                    backend_track_id, backend_id.index(), source.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetch what the oscilloscopes in view should show.
+    fn poll_oscilloscopes(&mut self, ctx: &egui::Context, shared: &mut crate::panes::SharedPaneState) {
+        // Poll oscilloscope data at ~20 FPS
+        let has_oscilloscopes;
+        if self.last_oscilloscope_poll.elapsed() >= std::time::Duration::from_millis(50) {
+            self.last_oscilloscope_poll = std::time::Instant::now();
+
+            // Find all Oscilloscope nodes in the current graph
+            let oscilloscope_nodes: Vec<(NodeId, u32)> = self.state.graph.iter_nodes()
+                .filter(|&node_id| {
+                    self.state.graph.nodes.get(node_id)
+                        .map(|n| n.user_data.template == NodeTemplate::Oscilloscope)
+                        .unwrap_or(false)
+                })
+                .filter_map(|node_id| {
+                    self.node_id_map.get(&node_id).and_then(|backend_id| {
+                        match backend_id {
+                            BackendNodeId::Audio(idx) => Some((node_id, idx.index() as u32)),
+                        }
+                    })
+                })
+                .collect();
+
+            has_oscilloscopes = !oscilloscope_nodes.is_empty();
+
+            if has_oscilloscopes {
+                if let (Some(backend_track_id), Some(audio_controller)) = (self.backend_track_id, &shared.audio_controller) {
+                    // Check if we're inside a VoiceAllocator subgraph
+                    let va_backend_id = self.subgraph_stack.iter().rev().find_map(|frame| {
+                        if let SubgraphContext::VoiceAllocator { backend_id } = &frame.context {
+                            match backend_id {
+                                BackendNodeId::Audio(idx) => Some(idx.index() as u32),
+                            }
+                        } else {
+                            None
+                        }
+                    });
+
+                    let mut controller = audio_controller.lock().unwrap();
+                    for (node_id, backend_node_id) in oscilloscope_nodes {
+                        // Calculate sample count from per-node time scale (default 100ms)
+                        let time_ms = self.user_state.oscilloscope_time_scale
+                            .get(&node_id).copied().unwrap_or(100.0);
+                        let sample_count = ((time_ms / 1000.0) * 48000.0) as usize;
+                        let result = if let Some(va_id) = va_backend_id {
+                            controller.query_voice_oscilloscope_data(backend_track_id, va_id, backend_node_id, sample_count)
+                        } else {
+                            controller.query_oscilloscope_data(backend_track_id, backend_node_id, sample_count)
+                        };
+                        if let Ok(data) = result {
+                            self.user_state.oscilloscope_data.insert(node_id, graph_data::OscilloscopeCache {
+                                audio: data.audio,
+                                cv: data.cv,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            // Between polls, check if we have cached oscilloscope data
+            has_oscilloscopes = !self.user_state.oscilloscope_data.is_empty();
+        }
+
+        // Continuously repaint when oscilloscopes are present
+        if has_oscilloscopes {
+            ctx.request_repaint();
         }
     }
 
@@ -256,7 +765,7 @@ impl NodeGraphPane {
         if let Some(chosen) = self.tone3000.show(ctx, shared.is_mobile) {
             let (node_id, backend_node_id) = chosen.target;
             if let (Some(track), Some(controller)) = (self.backend_track_id, &shared.audio_controller) {
-                controller.lock().unwrap().amp_sim_load_model(track, backend_node_id, chosen.reference.clone());
+                set_amp_model(&mut controller.lock().unwrap(), track, self.va_context(), backend_node_id, chosen.reference.clone());
             }
             if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
                 node.user_data.nam_model_name = Some(chosen.display_name);
@@ -498,10 +1007,9 @@ impl NodeGraphPane {
                                                     // Auto-load default NAM model for new AmpSim nodes
                                                     if node_type == "AmpSim" {
                                                         if let Some(model) = self.user_state.available_nam_models.iter().find(|m| m.is_bundled) {
-                                                            controller.amp_sim_load_model(
-                                                                backend_track_id,
-                                                                backend_node.id,
-                                                                model.path.clone(),
+                                                            set_amp_model(
+                                                                &mut controller, backend_track_id, Some(va_id),
+                                                                backend_node.id, model.path.clone(),
                                                             );
                                                             if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
                                                                 node.user_data.nam_model_name = Some(model.name.clone());
@@ -830,10 +1338,10 @@ impl NodeGraphPane {
                 }
             }
             graph_data::PendingSamplerLoad::SimpleFromFile { node_id, backend_node_id } => {
-                if let Some(path) = rfd::FileDialog::new()
+                let file = crate::file_dialog::FileDialog::new()
                     .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aiff"])
-                    .pick_file()
-                {
+                    .pick_file();
+                self.when_chosen(file, shared, move |this, path, shared| {
                     let file_name = path.file_stem()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Sample".to_string());
@@ -855,10 +1363,10 @@ impl NodeGraphPane {
                             eprintln!("Failed to import audio '{}': {}", path.display(), e);
                         }
                     }
-                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    if let Some(node) = this.state.graph.nodes.get_mut(node_id) {
                         node.user_data.sample_display_name = Some(file_name);
                     }
-                }
+                });
             }
             graph_data::PendingSamplerLoad::MultiFromPool { node_id, backend_node_id, pool_index, name } => {
                 let mut controller = controller_arc.lock().unwrap();
@@ -893,10 +1401,10 @@ impl NodeGraphPane {
                 }
             }
             graph_data::PendingSamplerLoad::MultiFromFilesystem { node_id, backend_node_id } => {
-                if let Some(path) = rfd::FileDialog::new()
+                let file = crate::file_dialog::FileDialog::new()
                     .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aiff"])
-                    .pick_file()
-                {
+                    .pick_file();
+                self.when_chosen(file, shared, move |this, path, shared| {
                     let file_name = path.file_stem()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Sample".to_string());
@@ -919,13 +1427,14 @@ impl NodeGraphPane {
                             eprintln!("Failed to import audio '{}': {}", path.display(), e);
                         }
                     }
-                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    if let Some(node) = this.state.graph.nodes.get_mut(node_id) {
                         node.user_data.sample_display_name = Some(file_name);
                     }
-                }
+                });
             }
             graph_data::PendingSamplerLoad::MultiFromFolderFilesystem { node_id, backend_node_id } => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                let file = crate::file_dialog::FileDialog::new().pick_folder();
+                self.when_chosen(file, shared, move |this, path, _shared| {
                     match crate::sample_import::scan_folder(&path) {
                         Ok(samples) => {
                             let scan_result = crate::sample_import::build_import_layers(samples);
@@ -933,13 +1442,13 @@ impl NodeGraphPane {
                             let dialog = crate::sample_import_dialog::SampleImportDialog::new(
                                 path, scan_result, track_id, backend_node_id, node_id,
                             );
-                            self.user_state.sample_import_dialog = Some(dialog);
+                            this.user_state.sample_import_dialog = Some(dialog);
                         }
                         Err(e) => {
                             eprintln!("Failed to scan folder '{}': {}", path.display(), e);
                         }
                     }
-                }
+                });
             }
         }
     }
@@ -978,10 +1487,10 @@ impl NodeGraphPane {
                 }
             }
             graph_data::PendingScriptSampleLoad::FromFile { node_id, backend_node_id, slot_index } => {
-                if let Some(path) = rfd::FileDialog::new()
+                let file = crate::file_dialog::FileDialog::new()
                     .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "aiff"])
-                    .pick_file()
-                {
+                    .pick_file();
+                self.when_chosen(file, shared, move |this, path, shared| {
                     let file_name = path.file_stem()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "Sample".to_string());
@@ -1012,10 +1521,10 @@ impl NodeGraphPane {
                             eprintln!("Failed to import audio '{}': {}", path.display(), e);
                         }
                     }
-                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
+                    if let Some(node) = this.state.graph.nodes.get_mut(node_id) {
                         node.user_data.script_sample_names.insert(slot_index, file_name);
                     }
-                }
+                });
             }
         }
     }
@@ -2493,71 +3002,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
         }
         let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, false);
 
-        // Poll oscilloscope data at ~20 FPS
-        let has_oscilloscopes;
-        if self.last_oscilloscope_poll.elapsed() >= std::time::Duration::from_millis(50) {
-            self.last_oscilloscope_poll = std::time::Instant::now();
-
-            // Find all Oscilloscope nodes in the current graph
-            let oscilloscope_nodes: Vec<(NodeId, u32)> = self.state.graph.iter_nodes()
-                .filter(|&node_id| {
-                    self.state.graph.nodes.get(node_id)
-                        .map(|n| n.user_data.template == NodeTemplate::Oscilloscope)
-                        .unwrap_or(false)
-                })
-                .filter_map(|node_id| {
-                    self.node_id_map.get(&node_id).and_then(|backend_id| {
-                        match backend_id {
-                            BackendNodeId::Audio(idx) => Some((node_id, idx.index() as u32)),
-                        }
-                    })
-                })
-                .collect();
-
-            has_oscilloscopes = !oscilloscope_nodes.is_empty();
-
-            if has_oscilloscopes {
-                if let (Some(backend_track_id), Some(audio_controller)) = (self.backend_track_id, &shared.audio_controller) {
-                    // Check if we're inside a VoiceAllocator subgraph
-                    let va_backend_id = self.subgraph_stack.iter().rev().find_map(|frame| {
-                        if let SubgraphContext::VoiceAllocator { backend_id } = &frame.context {
-                            match backend_id {
-                                BackendNodeId::Audio(idx) => Some(idx.index() as u32),
-                            }
-                        } else {
-                            None
-                        }
-                    });
-
-                    let mut controller = audio_controller.lock().unwrap();
-                    for (node_id, backend_node_id) in oscilloscope_nodes {
-                        // Calculate sample count from per-node time scale (default 100ms)
-                        let time_ms = self.user_state.oscilloscope_time_scale
-                            .get(&node_id).copied().unwrap_or(100.0);
-                        let sample_count = ((time_ms / 1000.0) * 48000.0) as usize;
-                        let result = if let Some(va_id) = va_backend_id {
-                            controller.query_voice_oscilloscope_data(backend_track_id, va_id, backend_node_id, sample_count)
-                        } else {
-                            controller.query_oscilloscope_data(backend_track_id, backend_node_id, sample_count)
-                        };
-                        if let Ok(data) = result {
-                            self.user_state.oscilloscope_data.insert(node_id, graph_data::OscilloscopeCache {
-                                audio: data.audio,
-                                cv: data.cv,
-                            });
-                        }
-                    }
-                }
-            }
-        } else {
-            // Between polls, check if we have cached oscilloscope data
-            has_oscilloscopes = !self.user_state.oscilloscope_data.is_empty();
-        }
-
-        // Continuously repaint when oscilloscopes are present
-        if has_oscilloscopes {
-            ui.ctx().request_repaint();
-        }
+        self.poll_oscilloscopes(ui.ctx(), shared);
 
         // Get colors from theme
         let bg_style = shared.theme.style(".node-graph-background", ui.ctx());
@@ -2648,72 +3093,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             }
 
-            // Populate sampler clip list and node backend ID map for bottom_ui()
-            {
-                use lightningbeam_core::clip::AudioClipType;
-
-                let doc = shared.action_executor.document();
-
-                // Available audio clips
-                self.user_state.available_clips = doc.audio_clips.values()
-                    .filter_map(|clip| match &clip.clip_type {
-                        AudioClipType::Sampled { audio_pool_index } => Some(graph_data::SamplerClipInfo {
-                            name: clip.name.clone(),
-                            pool_index: *audio_pool_index,
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                self.user_state.available_clips.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
-                // Available folders (with their contained audio clips)
-                self.user_state.available_folders = doc.audio_folders.folders.values()
-                    .map(|folder| {
-                        let clips_in_folder: Vec<(String, usize)> = doc.audio_clips.values()
-                            .filter(|clip| clip.folder_id == Some(folder.id))
-                            .filter_map(|clip| match &clip.clip_type {
-                                AudioClipType::Sampled { audio_pool_index } => Some((clip.name.clone(), *audio_pool_index)),
-                                _ => None,
-                            })
-                            .collect();
-                        graph_data::SamplerFolderInfo {
-                            folder_id: folder.id,
-                            name: folder.name.clone(),
-                            clip_pool_indices: clips_in_folder,
-                        }
-                    })
-                    .filter(|f| !f.clip_pool_indices.is_empty())
-                    .collect();
-                self.user_state.available_folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
-                // Available scripts for Script node dropdown
-                self.user_state.available_scripts = doc.script_definitions()
-                    .map(|s| (s.id, s.name.clone()))
-                    .collect();
-                self.user_state.available_scripts.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
-
-                // Bundled NAM models — populate from embedded registry
-                if self.user_state.available_nam_models.is_empty() {
-                    for name in daw_backend::audio::node_graph::nodes::bundled_models::bundled_model_names() {
-                        self.user_state.available_nam_models.push(NamModelInfo {
-                            name: name.to_string(),
-                            path: format!("bundled:{}", name),
-                            is_bundled: true,
-                        });
-                    }
-                    self.user_state.available_nam_models.sort_by(|a, b| a.name.cmp(&b.name));
-                }
-
-                // Node backend ID map
-                self.user_state.node_backend_ids = self.node_id_map.iter()
-                    .map(|(&node_id, backend_id)| {
-                        let id = match backend_id {
-                            BackendNodeId::Audio(idx) => idx.index() as u32,
-                        };
-                        (node_id, id)
-                    })
-                    .collect();
-            }
+            self.update_node_choices(shared);
 
             // Draw dot grid background with pan/zoom
             let pan_zoom = &self.state.pan_zoom;
@@ -2762,314 +3142,7 @@ impl crate::panes::PaneRenderer for NodeGraphPane {
                 }
             }
 
-            // Handle pending sampler load requests from bottom_ui()
-            if let Some(load) = self.user_state.pending_sampler_load.take() {
-                self.handle_pending_sampler_load(load, shared);
-            }
-
-            // Handle pending AmpSim model load from bottom_ui(), and the TONE3000 window
-            self.handle_pending_amp_sim_load(shared);
-            self.tone3000_tick(ui.ctx(), shared);
-
-            // Render sample import dialog if active
-            if let Some(dialog) = &mut self.user_state.sample_import_dialog {
-                let still_open = dialog.show(ui.ctx());
-                if !still_open {
-                    // Dialog closed — check if confirmed
-                    let dialog = self.user_state.sample_import_dialog.take().unwrap();
-                    if dialog.confirmed {
-                        let backend_track_id = dialog.track_id;
-                        let backend_node_id = dialog.backend_node_id;
-                        let node_id = dialog.node_id;
-                        let loop_mode = dialog.loop_mode;
-                        let enabled_layers: Vec<_> = dialog.scan_result.layers.iter()
-                            .filter(|l| l.enabled)
-                            .collect();
-                        let layer_count = enabled_layers.len();
-                        let folder_name = dialog.folder_path.file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Folder".to_string());
-
-                        if let Some(controller_arc) = &shared.audio_controller {
-                            let mut controller = controller_arc.lock().unwrap();
-                            // Clear existing layers before importing new ones
-                            controller.multi_sampler_clear_layers(backend_track_id, backend_node_id);
-                            for layer in &enabled_layers {
-                                controller.multi_sampler_add_layer(
-                                    backend_track_id,
-                                    backend_node_id,
-                                    layer.path.to_string_lossy().to_string(),
-                                    layer.key_min,
-                                    layer.key_max,
-                                    layer.root_key,
-                                    layer.velocity_min,
-                                    layer.velocity_max,
-                                    None, None, // loop points auto-detected by backend
-                                    loop_mode,
-                                );
-                            }
-                        }
-
-                        if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                            node.user_data.sample_display_name = Some(
-                                format!("{} ({} layers)", folder_name, layer_count)
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Handle pending script sample load requests from bottom_ui()
-            if let Some(load) = self.user_state.pending_script_sample_load.take() {
-                self.handle_pending_script_sample_load(load, shared);
-            }
-
-            // Handle pending root note changes
-            if !self.user_state.pending_root_note_changes.is_empty() {
-                let changes: Vec<_> = self.user_state.pending_root_note_changes.drain(..).collect();
-                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        let mut controller = controller_arc.lock().unwrap();
-                        for (node_id, backend_node_id, root_note) in changes {
-                            controller.sampler_set_root_note(backend_track_id, backend_node_id, root_note);
-                            if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                                node.user_data.root_note = root_note;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Handle pending sequencer grid changes
-            if !self.user_state.pending_sequencer_changes.is_empty() {
-                let changes: Vec<_> = self.user_state.pending_sequencer_changes.drain(..).collect();
-                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        let mut controller = controller_arc.lock().unwrap();
-                        for (node_id, param_id, value) in changes {
-                            // Send to backend
-                            if let Some(backend_id) = self.node_id_map.get(&node_id) {
-                                controller.graph_set_parameter(backend_track_id, backend_id.index(), param_id, value);
-                            }
-                            // Update frontend graph value
-                            let row_name = format!("Row{}", param_id - 7);
-                            if let Ok(input_id) = self.state.graph[node_id].get_input(&row_name) {
-                                if let ValueType::Float { value: ref mut v, .. } = self.state.graph.inputs[input_id].value {
-                                    *v = value;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Populate automation name edit buffers (deferred after load)
-            if !self.user_state.pending_automation_name_queries.is_empty() {
-                let queries: Vec<_> = self.user_state.pending_automation_name_queries.drain(..).collect();
-                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        let mut controller = controller_arc.lock().unwrap();
-                        for (node_id, backend_node_id) in queries {
-                            if let Ok(name) = controller.query_automation_name(backend_track_id, backend_node_id) {
-                                self.user_state.automation_name_edits.insert(node_id, name);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Handle pending automation name changes
-            if !self.user_state.pending_automation_name_changes.is_empty() {
-                let changes: Vec<_> = self.user_state.pending_automation_name_changes.drain(..).collect();
-                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        let mut controller = controller_arc.lock().unwrap();
-                        for (_node_id, backend_node_id, name) in changes {
-                            controller.automation_set_name(backend_track_id, backend_node_id, name);
-                        }
-                        // Invalidate timeline automation cache so renamed lanes appear immediately
-                        drop(controller);
-                        self.graph_changed(shared);
-                    }
-                }
-            }
-
-            // Handle param changes from draw block (canvas knob drag etc.)
-            if !self.user_state.pending_draw_param_changes.is_empty() {
-                let changes: Vec<_> = self.user_state.pending_draw_param_changes.drain(..).collect();
-                if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                    if let Some(controller_arc) = &shared.audio_controller {
-                        let mut controller = controller_arc.lock().unwrap();
-                        for (node_id, param_id, value) in changes {
-                            // Send to backend
-                            if let Some(backend_id) = self.node_id_map.get(&node_id) {
-                                controller.graph_set_parameter(backend_track_id, backend_id.index(), param_id, value);
-                            }
-                            // Update frontend graph input port value
-                            if let Some(node) = self.state.graph.nodes.get(node_id) {
-                                for (_name, input_id) in &node.inputs {
-                                    if let ValueType::Float { value: ref mut v, backend_param_id: Some(pid), .. } = self.state.graph.inputs[*input_id].value {
-                                        if pid == param_id {
-                                            *v = value;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Resolve Script nodes loaded from preset: find or create ScriptDefinitions
-            // (ports were already rebuilt during load_graph_from_json, this just sets script_id)
-            if !self.pending_script_resolutions.is_empty() {
-                let resolutions = std::mem::take(&mut self.pending_script_resolutions);
-                for (node_id, source) in resolutions {
-                    // Try to find an existing ScriptDefinition with matching source
-                    let existing_id = shared.action_executor.document()
-                        .script_definitions()
-                        .find(|s| s.source == source)
-                        .map(|s| s.id);
-
-                    let script_id = if let Some(id) = existing_id {
-                        id
-                    } else {
-                        // Create a new ScriptDefinition from the source
-                        use lightningbeam_core::script::ScriptDefinition;
-                        let name = beamdsp::compile(&source)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|_| "Imported Script".to_string());
-                        let script = ScriptDefinition::new(name, source.clone());
-                        let id = script.id;
-                        shared.action_executor.document_mut().add_script_definition(script);
-                        id
-                    };
-
-                    // Set script_id on the node
-                    if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                        node.user_data.script_id = Some(script_id);
-                    }
-                }
-            }
-
-            // Handle pending script assignment from Script node dropdown
-            if let Some((node_id, script_id)) = self.user_state.pending_script_assignment.take() {
-                // Update the node's script_id
-                if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                    node.user_data.script_id = Some(script_id);
-                }
-                // Look up script source, compile locally to rebuild ports, and send to backend
-                let source = shared.action_executor.document()
-                    .get_script_definition(&script_id)
-                    .map(|s| s.source.clone());
-                if let Some(source) = source {
-                    // Compile locally to get port info and rebuild the node UI
-                    if let Ok(compiled) = beamdsp::compile(&source) {
-                        self.rebuild_script_node_ports(node_id, &compiled);
-                    }
-                    if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                        if let Some(&backend_id) = self.node_id_map.get(&node_id) {
-                            if let Some(controller_arc) = &shared.audio_controller {
-                                let mut controller = controller_arc.lock().unwrap();
-                                controller.send_command(daw_backend::Command::GraphSetScript(
-                                    backend_track_id, backend_id.index(), source,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Handle "New script..." from dropdown
-            if let Some(node_id) = self.user_state.pending_new_script.take() {
-                use lightningbeam_core::script::ScriptDefinition;
-                let script = ScriptDefinition::new(
-                    "New Script".to_string(),
-                    "name \"New Script\"\ncategory effect\n\ninputs {\n    audio_in: audio\n}\n\noutputs {\n    audio_out: audio\n}\n\nprocess {\n    for i in 0..buffer_size {\n        audio_out[i * 2] = audio_in[i * 2];\n        audio_out[i * 2 + 1] = audio_in[i * 2 + 1];\n    }\n}\n".to_string(),
-                );
-                let script_id = script.id;
-                shared.action_executor.document_mut().add_script_definition(script);
-                if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                    node.user_data.script_id = Some(script_id);
-                }
-                // Open in editor
-                *shared.script_to_edit = Some(script_id);
-            }
-
-            // Handle "Load from file..." from dropdown
-            if let Some(node_id) = self.user_state.pending_load_script_file.take() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Load BeamDSP Script")
-                    .add_filter("BeamDSP Script", &["bdsp"])
-                    .pick_file()
-                {
-                    if let Ok(source) = std::fs::read_to_string(&path) {
-                        use lightningbeam_core::script::ScriptDefinition;
-                        let name = path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Imported Script")
-                            .to_string();
-                        let script = ScriptDefinition::new(name, source.clone());
-                        let script_id = script.id;
-                        shared.action_executor.document_mut().add_script_definition(script);
-                        if let Some(node) = self.state.graph.nodes.get_mut(node_id) {
-                            node.user_data.script_id = Some(script_id);
-                        }
-                        // Compile locally to rebuild ports, then send to backend
-                        if let Ok(compiled) = beamdsp::compile(&source) {
-                            self.rebuild_script_node_ports(node_id, &compiled);
-                        }
-                        if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                            if let Some(&backend_id) = self.node_id_map.get(&node_id) {
-                                if let Some(controller_arc) = &shared.audio_controller {
-                                    let mut controller = controller_arc.lock().unwrap();
-                                    controller.send_command(daw_backend::Command::GraphSetScript(
-                                        backend_track_id, backend_id.index(), source,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Handle script_saved: auto-recompile all Script nodes using that script
-            if let Some(saved_script_id) = shared.script_saved.take() {
-                let source = shared.action_executor.document()
-                    .get_script_definition(&saved_script_id)
-                    .map(|s| s.source.clone());
-                if let Some(source) = source {
-                    // Compile locally to get updated port info
-                    let compiled = beamdsp::compile(&source).ok();
-
-                    // Collect matching node IDs first (can't mutate graph while iterating)
-                    let matching_nodes: Vec<NodeId> = self.state.graph.nodes.iter()
-                        .filter(|(_, node)| node.user_data.script_id == Some(saved_script_id))
-                        .map(|(id, _)| id)
-                        .collect();
-
-                    // Rebuild ports for all matching nodes
-                    if let Some(ref compiled) = compiled {
-                        for &node_id in &matching_nodes {
-                            self.rebuild_script_node_ports(node_id, compiled);
-                        }
-                    }
-
-                    // Send to backend
-                    if let Some(backend_track_id) = self.track_id.and_then(|tid| shared.layer_to_track_map.get(&tid).copied()) {
-                        if let Some(controller_arc) = &shared.audio_controller {
-                            let mut controller = controller_arc.lock().unwrap();
-                            for &node_id in &matching_nodes {
-                                if let Some(&backend_id) = self.node_id_map.get(&node_id) {
-                                    controller.send_command(daw_backend::Command::GraphSetScript(
-                                        backend_track_id, backend_id.index(), source.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.run_node_requests(ui.ctx(), shared);
 
             // Detect right-click on nodes — intercept the library's node finder and show our context menu instead
             {

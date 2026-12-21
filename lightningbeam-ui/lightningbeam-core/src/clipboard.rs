@@ -147,6 +147,7 @@ pub enum ClipboardContent {
     /// On macOS and Windows an `image/png` secondary format is also set so the
     /// content can be pasted into external apps.
     RasterPixels {
+        #[serde(with = "pixels_as_base64")]
         pixels: Vec<u8>,
         width: u32,
         height: u32,
@@ -529,6 +530,21 @@ pub(crate) fn encode_raster_as_png(pixels: &[u8], width: u32, height: u32) -> Op
     }
 }
 
+/// Pixels as base64 text. As a JSON list of numbers, copying a photo took several seconds and
+/// hundreds of megabytes.
+mod pixels_as_base64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(pixels: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(pixels))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD.decode(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
 // ───────────────────────────── ClipboardManager ─────────────────────────────
 
 /// Manages clipboard operations with internal + system clipboard.
@@ -536,14 +552,18 @@ pub struct ClipboardManager {
     /// Internal clipboard (preserves rich data without serialization loss).
     internal: Option<ClipboardContent>,
     /// System clipboard handle (lazy-initialized).
+    #[cfg(not(target_os = "ios"))]
     system: Option<arboard::Clipboard>,
 }
 
 impl ClipboardManager {
     /// Create a new clipboard manager.
     pub fn new() -> Self {
-        let system = arboard::Clipboard::new().ok();
-        Self { internal: None, system }
+        Self {
+            internal: None,
+            #[cfg(not(target_os = "ios"))]
+            system: arboard::Clipboard::new().ok(),
+        }
     }
 
     /// Copy content to the internal clipboard, the platform custom-MIME clipboard,
@@ -606,21 +626,28 @@ impl ClipboardManager {
     ///
     /// `pixels` must be sRGB-encoded premultiplied RGBA (`w × h × 4` bytes).
     /// Converts to straight-alpha RGBA8 for arboard.  Silently ignores errors.
+    #[cfg_attr(target_os = "ios", allow(unused_variables))]
     pub fn try_set_raster_image(&mut self, pixels: &[u8], width: u32, height: u32) {
-        let Some(system) = self.system.as_mut() else { return };
-        let straight = premul_to_straight(pixels);
-        let img = arboard::ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: std::borrow::Cow::Owned(straight),
-        };
-        let _ = system.set_image(img);
+        #[cfg(not(target_os = "ios"))]
+        {
+            let Some(system) = self.system.as_mut() else { return };
+            let straight = premul_to_straight(pixels);
+            let img = arboard::ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: std::borrow::Cow::Owned(straight),
+            };
+            let _ = system.set_image(img);
+        }
     }
 
     /// Try to read an image from the system clipboard.
     ///
     /// Returns sRGB-encoded premultiplied RGBA pixels on success, or `None` if
     /// no image is available.  Silently ignores errors.
+    ///
+    /// Not on iOS, where reading can wait for the person: see [`read_raster_image`].
+    #[cfg(not(target_os = "ios"))]
     pub fn try_get_raster_image(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         // On Linux arboard's get_image() does not reliably read clipboard images
         // set by other apps on Wayland.  Use clipboard_platform (wl-clipboard-rs /
@@ -651,5 +678,32 @@ impl ClipboardManager {
     /// Check if there is content available to paste.
     pub fn has_content(&self) -> bool {
         self.internal.is_some()
+    }
+}
+
+/// Like `ClipboardManager::try_get_raster_image`, for a thread other than the UI's: iOS asks the
+/// person to allow pasting from another app, and this waits for the answer.
+#[cfg(target_os = "ios")]
+pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
+    // Whatever form the image was copied in, UIKit hands it over as PNG
+    let png = clipboard_platform::get_image_as_png()?;
+    let img = image::load_from_memory(&png).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some((straight_to_premul(img.as_raw()), width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_pixels_survive_the_clipboard() {
+        let original: Vec<u8> = (0..=255).collect();
+        let copied = ClipboardContent::RasterPixels { pixels: original.clone(), width: 8, height: 8 };
+        let json = serde_json::to_string(&copied).unwrap();
+        let ClipboardContent::RasterPixels { pixels, width, height } = serde_json::from_str(&json).unwrap() else {
+            panic!("pasted as something else");
+        };
+        assert_eq!((pixels, width, height), (original, 8, 8));
     }
 }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Lets Simulator builds use the Keychain. On a device, these come from Xcode's signing. -->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>com.lightningbeam.editor</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.lightningbeam.editor</string>
+	</array>
+</dict>
+</plist>

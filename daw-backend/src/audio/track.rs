@@ -854,7 +854,7 @@ impl MidiTrack {
         // Create a silent buffer to process the note-offs
         let buffer_size = 512 * 2; // stereo
         let mut silent_buffer = vec![0.0f32; buffer_size];
-        self.instrument_graph.process(&mut silent_buffer, &note_offs, Beats::ZERO);
+        self.instrument_graph.process(&mut silent_buffer, &note_offs, Beats::ZERO, false);
     }
 
     /// Queue a live MIDI event (from virtual keyboard or MIDI controller)
@@ -924,7 +924,7 @@ impl MidiTrack {
         midi_events.extend(self.live_midi_queue.drain(..));
 
         // Generate audio using instrument graph
-        self.instrument_graph.process(output, &midi_events, ctx.playhead_beats());
+        self.instrument_graph.process(output, &midi_events, ctx.playhead_beats(), !ctx.live_only);
 
         // Evaluate and apply automation (skip automation in live_only mode — no playhead to evaluate at)
         let effective_volume = if ctx.live_only { self.volume } else { self.evaluate_automation_at_time(ctx.playhead_beats()) };
@@ -1206,7 +1206,7 @@ impl AudioTrack {
         }
 
         // Process through the effects graph (this will write to output buffer)
-        self.effects_graph.process(output, &[], ctx.playhead_beats());
+        self.effects_graph.process(output, &[], ctx.playhead_beats(), !ctx.live_only);
 
         // Put the buffer back for reuse next callback
         self.clip_render_buffer = clip_buffer;

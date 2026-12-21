@@ -210,12 +210,21 @@ impl ExportDialog {
         }
         self.current_project = project_name.to_owned();
 
-        // Restore the last exported path if available; otherwise default to project name.
-        if let Some(ref last) = self.last_exported_path.clone() {
-            if let Some(dir) = last.parent() { self.output_dir = dir.to_path_buf(); }
-            if let Some(name) = last.file_name() { self.output_filename = name.to_string_lossy().into_owned(); }
+        // Restore the last exported path if available; otherwise default to project name. Another
+        // project only shares the folder, or it would overwrite the last one's export.
+        let last = self.last_exported_path.clone();
+        if let Some(dir) = last.as_ref().and_then(|last| last.parent()) {
+            self.output_dir = dir.to_path_buf();
+        }
+        if let Some(name) = last.as_ref().and_then(|last| last.file_name()).filter(|_| same_project) {
+            self.output_filename = name.to_string_lossy().into_owned();
+        } else if last.is_some() {
+            self.output_filename = format!("{}.{}", project_name, self.current_extension());
         } else if self.output_filename.is_empty() || !self.output_filename.contains(project_name) {
             self.output_filename = format!("{}.{}", project_name, self.current_extension());
+        }
+        if let Some(dir) = crate::file_dialog::exports_dir() {
+            self.output_dir = dir;
         }
     }
 
@@ -362,6 +371,9 @@ impl ExportDialog {
         }
 
         if should_export {
+            if crate::file_dialog::SANDBOXED {
+                self.update_filename_extension(); // the name was typed by hand
+            }
             self.output_path = Some(self.build_output_path());
             return self.handle_export();
         }
@@ -812,20 +824,29 @@ impl ExportDialog {
         ui.horizontal(|ui| {
             // Show the current path (truncated if long).
             let full_path = self.build_output_path();
-            let path_str = full_path.display().to_string();
+            let path_str = if crate::file_dialog::SANDBOXED {
+                "Files › On My iPhone › Lightningbeam › Exports".to_owned()
+            } else {
+                full_path.display().to_string()
+            };
             ui.label("Save to:");
             ui.add(egui::Label::new(
                 egui::RichText::new(&path_str).weak()
             ).truncate());
         });
 
-        if ui.button("Choose location...").clicked() {
+        if crate::file_dialog::SANDBOXED {
+            // Goes to the app's own folder; afterwards the user can put it somewhere else
+            if ui.text_edit_singleline(&mut self.output_filename).lost_focus() {
+                self.update_filename_extension();
+            }
+        } else if ui.button("Choose location...").clicked() {
             let ext = self.current_extension();
-            let dialog = rfd::FileDialog::new()
+            let dialog = crate::file_dialog::FileDialog::new()
                 .set_directory(&self.output_dir)
                 .set_file_name(&self.output_filename)
                 .add_filter(ext.to_uppercase(), &[ext]);
-            if let Some(path) = dialog.save_file() {
+            if let Some(path) = dialog.save_file().poll().flatten() {
                 if let Some(dir) = path.parent() {
                     self.output_dir = dir.to_path_buf();
                 }
@@ -850,6 +871,9 @@ impl ExportDialog {
         // Remember this export type and path for next time the dialog is opened.
         self.last_export_type = Some(self.export_type);
         self.last_exported_path = Some(output_path.clone());
+
+        // Where there's no save dialog to ask about replacing a file, don't replace it
+        let output_path = crate::file_dialog::export_path(output_path);
 
         let result = match self.export_type {
             ExportType::Image => {
@@ -1060,5 +1084,22 @@ mod tests {
     fn current_year_is_plausible() {
         let y = current_year();
         assert!((2020..3000).contains(&y), "implausible year: {y}");
+    }
+
+    #[test]
+    fn another_project_does_not_reuse_the_last_export_name() {
+        let hint = |has_video| DocumentHint {
+            has_video, has_audio: !has_video, has_raster: false, has_vector: false, current_time: 0.0,
+        };
+        let mut dialog = ExportDialog::default();
+        dialog.last_export_type = Some(ExportType::Video);
+        dialog.last_exported_path = Some(PathBuf::from("/exports/custom.mp4"));
+        dialog.current_project = "first".to_owned();
+
+        dialog.open(1.0, "first", &hint(true), "", "");
+        assert_eq!(dialog.output_filename, "custom.mp4");
+
+        dialog.open(1.0, "second", &hint(false), "", "");
+        assert_eq!(dialog.output_filename, format!("second.{}", dialog.audio_settings.format.extension()));
     }
 }

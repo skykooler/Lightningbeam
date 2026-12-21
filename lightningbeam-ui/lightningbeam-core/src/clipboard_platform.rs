@@ -11,6 +11,8 @@
 //!
 //! # Platform notes
 //! - **macOS**: NSPasteboard via objc2.
+//! - **iOS**: UIPasteboard via objc2. Well-known MIME types are stored under their UTIs so other
+//!   apps can read them.
 //! - **Windows**: `RegisterClipboardFormat` + `SetClipboardData`.
 //! - **Linux/Wayland**: `wl-clipboard-rs` — creates its own Wayland connection
 //!   and spawns a background thread to serve clipboard requests; no external
@@ -26,6 +28,14 @@
 /// On Linux/X11 only the first entry is used.
 pub fn set(entries: &[(&str, &[u8])]) {
     platform_impl::set(entries);
+}
+
+/// An image on the clipboard, as PNG, converted from whatever form it was copied in. When another app
+/// copied it, iOS asks the person to allow this and waits for the answer, so don't call it from the UI
+/// thread.
+#[cfg(target_os = "ios")]
+pub fn get_image_as_png() -> Option<Vec<u8>> {
+    platform_impl::get_image_as_png()
 }
 
 /// Return the first available `(mime_type, data)` pair from the platform clipboard.
@@ -321,9 +331,67 @@ mod platform_impl {
     }
 }
 
+// ──────────────────────────────────── iOS ───────────────────────────────────
+
+#[cfg(target_os = "ios")]
+mod platform_impl {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+    use objc2_ui_kit::UIPasteboard;
+
+    /// The pasteboard type for a MIME type: a UTI for the ones other apps know, the MIME type
+    /// itself for our own.
+    fn pasteboard_type(mime: &str) -> &str {
+        match mime {
+            "image/png" => "public.png",
+            "image/jpeg" => "public.jpeg",
+            "image/tiff" => "public.tiff",
+            "image/bmp" => "com.microsoft.bmp",
+            "image/svg+xml" => "public.svg-image",
+            "text/plain" => "public.utf8-plain-text",
+            other => other,
+        }
+    }
+
+    pub fn set(entries: &[(&str, &[u8])]) {
+        // One item carrying every representation, replacing what was there
+        let types: Vec<Retained<NSString>> = entries.iter().map(|(m, _)| NSString::from_str(pasteboard_type(m))).collect();
+        let datas: Vec<Retained<AnyObject>> = entries.iter().map(|(_, d)| Retained::into_super(Retained::into_super(NSData::with_bytes(d)))).collect();
+        let item = NSDictionary::from_retained_objects(&types.iter().map(|t| &**t).collect::<Vec<_>>(), &datas);
+        // SAFETY: the dictionary maps pasteboard types to NSData, which is what setItems takes
+        unsafe { UIPasteboard::generalPasteboard().setItems(&NSArray::from_retained_slice(&[item])) };
+    }
+
+    pub fn get(preferred: &[&str]) -> Option<(String, Vec<u8>)> {
+        let pasteboard = UIPasteboard::generalPasteboard();
+        for &mime in preferred {
+            let kind = NSString::from_str(pasteboard_type(mime));
+            // Checking types first means only content we'll use is read, so iOS doesn't ask the
+            // person to allow pasting from another app just because we looked
+            if pasteboard.containsPasteboardTypes(&NSArray::from_retained_slice(&[kind.clone()])) {
+                if let Some(data) = pasteboard.dataForPasteboardType(&kind) {
+                    return Some((mime.to_string(), data.to_vec()));
+                }
+            }
+        }
+        None
+    }
+
+    /// An image another app copied, as PNG, whatever form it was copied in (such as HEIC).
+    pub fn get_image_as_png() -> Option<Vec<u8>> {
+        // SAFETY: a plain property read on the general pasteboard
+        if !unsafe { UIPasteboard::generalPasteboard().hasImages() } {
+            return None;
+        }
+        // SAFETY: as above
+        Some(unsafe { UIPasteboard::generalPasteboard().image() }?.png_representation()?.to_vec())
+    }
+}
+
 // ──────────────────────────── Fallback (other OS) ───────────────────────────
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
 mod platform_impl {
     pub fn set(_entries: &[(&str, &[u8])]) {}
     pub fn get(_preferred: &[&str]) -> Option<(String, Vec<u8>)> {

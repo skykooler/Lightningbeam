@@ -41,6 +41,24 @@ pub fn render(ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState,
         }
     }
 
+    // --- Record: whichever track is selected, as the music pane's REC does ---
+    let rec_r = 14.0;
+    let rec_center = egui::pos2(btn_rect.right() + 12.0 + rec_r, cy);
+    let rec_rect = egui::Rect::from_center_size(rec_center, egui::vec2(rec_r * 2.0, rec_r * 2.0));
+    let rec_resp = ui.interact(rec_rect.expand(4.0), ui.id().with("mobile_transport_record"), egui::Sense::click());
+    let recording = *shared.is_recording;
+    let red = egui::Color32::from_rgb(0xe0, 0x3a, 0x3a);
+    if recording {
+        painter.circle_filled(rec_center, rec_r, red);
+        painter.rect_filled(egui::Rect::from_center_size(rec_center, egui::vec2(9.0, 9.0)), 1.5, egui::Color32::WHITE);
+    } else {
+        painter.circle_stroke(rec_center, rec_r - 1.0, egui::Stroke::new(1.5_f32, pal.line));
+        painter.circle_filled(rec_center, 6.0, red);
+    }
+    if rec_resp.clicked() {
+        *shared.pending_record_toggle = true;
+    }
+
     // --- Playhead readout: format follows the project's TimelineMode (set at creation by type). ---
     let t = *shared.playback_time;
     let tc = {
@@ -59,7 +77,7 @@ pub fn render(ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState,
             }
         }
     };
-    let tc_left = btn_rect.right() + 12.0;
+    let tc_left = rec_rect.right() + 12.0;
     painter.text(
         egui::pos2(tc_left, cy),
         egui::Align2::LEFT_CENTER,

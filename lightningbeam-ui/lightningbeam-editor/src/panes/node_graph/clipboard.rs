@@ -7,13 +7,13 @@ use lightningbeam_core::clipboard::ClipboardContent;
 
 /// Nodes that belong to the graph they are in: every voice allocator template has its own input
 /// and output, and a group track's inputs are generated.
-fn is_copyable(node: &SerializedNode) -> bool {
+pub(super) fn is_copyable(node: &SerializedNode) -> bool {
     !matches!(node.node_type.as_str(), "TemplateInput" | "TemplateOutput" | "SubtrackInputs")
 }
 
 /// Turn copied nodes into a graph to insert around `center`, or None if none of them can go there.
 /// `occupied` holds the positions of existing nodes, which the new ones shouldn't exactly cover.
-fn prepare_paste(
+pub(super) fn prepare_paste(
     mut nodes: Vec<SerializedNode>,
     connections: Vec<SerializedConnection>,
     into_voice_allocator: bool,
@@ -128,14 +128,7 @@ impl NodeGraphPane {
             return Ok(());
         };
 
-        // Inside a group, the nodes join it and the groups around it
-        let mut groups = Vec::new();
-        let mut scope = self.current_group_scope();
-        while let Some(id) = scope.filter(|id| !groups.contains(id)) {
-            groups.push(id);
-            scope = self.groups.iter().find(|g| g.id == id).and_then(|g| g.parent_group_id);
-        }
-
+        let groups = self.groups_around();
         let ids = controller.lock().unwrap().insert_graph_nodes(track, va, &preset, groups)?;
         let action = actions::NodeSetAction::pasted(layer_id, va, ids.clone());
         shared.action_executor.push_applied(Box::new(actions::NodeGraphAction::NodeSet(action)));
@@ -147,6 +140,17 @@ impl NodeGraphPane {
             .map(|(_, &fid)| fid)
             .collect();
         Ok(())
+    }
+
+    /// The group being shown and those around it, which new nodes join.
+    pub(super) fn groups_around(&self) -> Vec<GroupId> {
+        let mut groups = Vec::new();
+        let mut scope = self.current_group_scope();
+        while let Some(id) = scope.filter(|id| !groups.contains(id)) {
+            groups.push(id);
+            scope = self.groups.iter().find(|g| g.id == id).and_then(|g| g.parent_group_id);
+        }
+        groups
     }
 
     /// Tell other panes that this one changed the graph.
@@ -424,5 +428,89 @@ mod tests {
             pane.refresh_view();
             assert_eq!(shown(&pane), pasted);
         }
+    }
+
+    /// As dropping an amp onto a cable does on phones, both at track level and in a voice
+    #[test]
+    fn a_node_put_into_a_cable_can_be_undone_and_redone() {
+        use super::wiring::{self, Ports, Wire};
+        use lightningbeam_core::action::{Action, BackendContext};
+
+        let engine = RunningEngine::start();
+        let layer = Uuid::new_v4();
+        let track = engine.controller.lock().unwrap().create_midi_track_sync("T".into(), None).unwrap();
+        let query = |va: Option<u32>| {
+            let mut c = engine.controller.lock().unwrap();
+            let json = match va { Some(va) => c.query_template_state(track, va), None => c.query_graph_state(track) };
+            serde_json::from_str::<GraphPreset>(&json.unwrap()).unwrap()
+        };
+        let wires = |va| {
+            let mut wires: Vec<Wire> = query(va).connections.iter()
+                .map(|c| Wire { from: c.from_node, from_port: c.from_port, to: c.to_node, to_port: c.to_port })
+                .collect();
+            wires.sort_by_key(|w| (w.from, w.from_port, w.to, w.to_port));
+            wires
+        };
+        let insert = |va, kind: &str, model: Option<&str>| {
+            let mut new = node(0, kind, (0.0, 0.0));
+            new.nam_model_path = model.map(str::to_string);
+            let preset = prepare_paste(vec![new], vec![], va != None, pos2(0.0, 0.0), &[]).unwrap();
+            engine.controller.lock().unwrap().insert_graph_nodes(track, va, &preset, vec![]).unwrap()
+        };
+        let voices = insert(None, "VoiceAllocator", None)[0];
+
+        for va in [None, Some(voices)] {
+            // Two cables between the same two nodes, and the amp goes into the second
+            let (a, b) = (insert(va, "Splitter", None)[0], insert(va, "Mixer", None)[0]);
+            let first = Wire { from: a, from_port: 0, to: b, to_port: 0 };
+            let second = Wire { from: a, from_port: 1, to: b, to_port: 1 };
+            actions::RewireAction::swap_wires(&mut engine.controller.lock().unwrap(), track, va, &[], &[first, second]);
+            let before = wires(va);
+            assert!(before.contains(&first) && before.contains(&second));
+
+            let model = daw_backend::audio::node_graph::nodes::bundled_models::bundled_model_names()[0];
+            let amp = insert(va, "AmpSim", Some(&format!("bundled:{model}")));
+            let ports = Ports { inputs: vec![Some(DataType::Audio)], outputs: vec![DataType::Audio] };
+            let after = wiring::splice(&before, amp[0], &ports, second, DataType::Audio).unwrap();
+            let (cut, join) = wiring::difference(&before, &after);
+            actions::RewireAction::swap_wires(&mut engine.controller.lock().unwrap(), track, va, &cut, &join);
+            let nodes = actions::NodeSetAction::pasted(layer, va, amp.clone());
+            let mut action = actions::NodeGraphAction::Rewire(
+                actions::RewireAction::new(layer, va, "Add node", Some(nodes), cut, join));
+
+            let sorted = |mut w: Vec<Wire>| { w.sort_by_key(|w| (w.from, w.from_port, w.to, w.to_port)); w };
+            let after = sorted(after);
+            let tracks = HashMap::from([(layer, track)]);
+            let document = lightningbeam_core::document::Document::new("test");
+            for _ in 0..2 {
+                assert_eq!(wires(va), after);
+                let state = query(va);
+                let path = state.nodes.iter().find(|n| n.id == amp[0]).unwrap().nam_model_path.clone();
+                assert_eq!(path, Some(format!("bundled:{model}")));
+                for undo in [true, false] {
+                    let mut controller = engine.controller.lock().unwrap();
+                    let mut clips = HashMap::new();
+                    let mut context = BackendContext {
+                        audio_controller: Some(&mut controller),
+                        layer_to_track_map: &tracks,
+                        clip_instance_to_backend_map: &mut clips,
+                    };
+                    if undo { action.rollback_backend(&mut context, &document) } else { action.execute_backend(&mut context, &document) }.unwrap();
+                    drop(controller);
+                    if undo {
+                        assert_eq!(wires(va), before);
+                        assert!(!query(va).nodes.iter().any(|n| n.id == amp[0]));
+                    }
+                }
+            }
+
+            // Choosing another model keeps the amp where it is
+            let other = format!("bundled:{}", daw_backend::audio::node_graph::nodes::bundled_models::bundled_model_names()[1]);
+            set_amp_model(&mut engine.controller.lock().unwrap(), track, va, amp[0], other.clone());
+            assert_eq!(wires(va), after);
+            assert_eq!(query(va).nodes.iter().find(|n| n.id == amp[0]).unwrap().nam_model_path, Some(other));
+        }
+        assert_eq!(query(Some(voices)).nodes.iter().filter(|n| n.node_type.starts_with("Template")).count(), 2,
+            "a new voice allocator comes with its input and output");
     }
 }

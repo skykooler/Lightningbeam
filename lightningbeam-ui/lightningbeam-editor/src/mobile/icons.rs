@@ -115,6 +115,7 @@ pub const EYE: &str = "\u{e0ba}";
 pub const EYE_OFF: &str = "\u{e0bb}";
 pub const VIDEO: &str = "\u{e1a5}"; // camera enabled
 pub const VIDEO_OFF: &str = "\u{e1a6}"; // camera disabled
+pub const SWITCH_CAMERA: &str = "\u{e17c}";
 
 /// Lucide glyph for tools that have no bundled SVG icon. `None` means the tool has a real SVG
 /// icon in `src/assets/` and the caller should use that instead.

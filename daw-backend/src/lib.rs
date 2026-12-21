@@ -4,6 +4,9 @@
 // Supports multiple tracks, mixing, per-track volume/mute/solo, shared audio data, effect chains, and nested groups.
 // Uses lock-free command queues, cpal for audio I/O, and symphonia for audio file decoding.
 
+#[macro_use]
+mod print;
+
 pub mod audio;
 pub mod command;
 pub mod time;
@@ -71,6 +74,51 @@ impl OutputStream {
         stream.play().map_err(|e| e.to_string())?;
         Ok(Self::Cpal(stream))
     }
+
+    /// Start again after the system stopped it, as iOS does during phone calls. On iOS,
+    /// call `activate_audio_session` first, off the main thread.
+    pub fn restart(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => {
+                // cpal doesn't know that it stopped
+                stream.pause().map_err(|e| e.to_string())?;
+                stream.play().map_err(|e| e.to_string())
+            }
+            #[cfg(windows)]
+            Self::LowLatency(_) => Ok(()),
+        }
+    }
+}
+
+/// Whether iOS may record from Bluetooth headsets. Their microphones only work in the headset's call
+/// mode, which also makes what you hear mono and low quality, so it's off unless asked for.
+#[cfg(target_os = "ios")]
+pub static BLUETOOTH_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tell iOS that audio is what the app is for, so that it plays even in silent mode and can record.
+/// Like GarageBand, it plays through Bluetooth headphones and AirPlay when they're connected, and
+/// otherwise through the speaker rather than the earpiece. Quick enough for the main thread.
+#[cfg(target_os = "ios")]
+pub fn configure_audio_session() -> Result<(), String> {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryOptions as Options, AVAudioSessionCategoryPlayAndRecord};
+    let mut options = Options::DefaultToSpeaker | Options::AllowBluetoothA2DP | Options::AllowAirPlay;
+    if BLUETOOTH_INPUT.load(std::sync::atomic::Ordering::Relaxed) {
+        options |= Options::AllowBluetoothHFP;
+    }
+    // SAFETY: the session is a singleton that any thread can use, and the category is a constant.
+    unsafe {
+        let category = AVAudioSessionCategoryPlayAndRecord.ok_or("No play-and-record audio category")?;
+        AVAudioSession::sharedInstance().setCategory_withOptions_error(category, options).map_err(|e| e.to_string())
+    }
+}
+
+/// Configure the session and make it active. This can take a while, so iOS warns when it's called
+/// on the main thread.
+#[cfg(target_os = "ios")]
+pub fn activate_audio_session() -> Result<(), String> {
+    configure_audio_session()?;
+    // SAFETY: as above
+    unsafe { objc2_avf_audio::AVAudioSession::sharedInstance().setActive_error(true) }.map_err(|e| e.to_string())
 }
 
 /// Simple audio system that handles audio device initialization internally
@@ -108,6 +156,19 @@ impl AudioSystem {
         event_emitter: Option<std::sync::Arc<dyn EventEmitter>>,
         buffer_size: u32,
     ) -> Result<Self, String> {
+        // The category has to be right before the stream starts, but iOS makes the session active by
+        // itself when it does, so activating needn't hold anything up
+        #[cfg(target_os = "ios")]
+        if let Err(e) = configure_audio_session() {
+            eprintln!("[AUDIO] Couldn't configure the audio session: {e}");
+        }
+        #[cfg(target_os = "ios")]
+        std::thread::spawn(|| {
+            if let Err(e) = activate_audio_session() {
+                eprintln!("[AUDIO] Couldn't activate the audio session: {e}");
+            }
+        });
+
         let host = cpal::default_host();
 
         // Get output device

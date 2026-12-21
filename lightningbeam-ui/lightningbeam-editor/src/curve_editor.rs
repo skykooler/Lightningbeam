@@ -202,7 +202,7 @@ pub fn render_curve_lane(
     let response = ui.interact(rect, id, sense);
 
     // latest_pos() works whether the pointer button is up or down (unlike interact_pos).
-    let pointer_pos: Option<Pos2> = ui.input(|i| i.pointer.latest_pos());
+    let pointer_pos: Option<Pos2> = ui.input(|i| i.pointer.interact_pos());
 
     // Find which keyframe (if any) the pointer is near
     let hovered_kf: Option<usize> = pointer_pos.and_then(|pos| {

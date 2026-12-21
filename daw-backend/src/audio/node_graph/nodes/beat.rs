@@ -3,6 +3,7 @@ use crate::audio::midi::MidiEvent;
 use crate::time::Beats;
 
 const PARAM_RESOLUTION: u32 = 0;
+const PARAM_FREE_RUN: u32 = 1;
 
 const DEFAULT_BPM: f32 = 120.0;
 const DEFAULT_BEATS_PER_BAR: u32 = 4;
@@ -52,28 +53,25 @@ pub struct BeatClock {
     bpm: f32,
     /// Playback time in beats, set by the graph before process()
     playback_time: Beats,
-    /// Previous playback_time to detect paused state
-    prev_playback_time: Beats,
+    playing: bool,
     /// Free-running beat accumulator for when playback is stopped
     free_run_time: Beats,
 }
 
 impl BeatClock {
     pub fn new(bpm: f32) -> Self {
-        Self { bpm, playback_time: Beats::ZERO, prev_playback_time: Beats(-1.0), free_run_time: Beats::ZERO }
+        Self { bpm, playback_time: Beats::ZERO, playing: false, free_run_time: Beats::ZERO }
     }
 
-    pub fn sync(&mut self, time: Beats, bpm: f32) {
+    pub fn sync(&mut self, time: Beats, bpm: f32, playing: bool) {
         self.playback_time = time;
+        self.playing = playing;
         self.bpm = bpm;
     }
 
     /// Advance by a block, returning the position in beats at its start and the beats per sample.
     pub fn next_block(&mut self, frames: usize, sample_rate: u32) -> (f64, f64) {
-        // Detect paused: playback_time hasn't changed since last process()
-        let paused = self.playback_time == self.prev_playback_time;
-        self.prev_playback_time = self.playback_time;
-        let start = if paused { self.free_run_time } else { self.playback_time };
+        let start = if self.playing { self.playback_time } else { self.free_run_time };
 
         let beats_per_sample = self.bpm as f64 / 60.0 / sample_rate as f64;
         // Always ticks, so it's ready when playback stops
@@ -90,7 +88,8 @@ impl BeatClock {
 ///
 /// BPM and time signature are synced from the project document via SetTempo.
 /// When playing: synced to timeline position.
-/// When stopped: free-runs continuously at the project BPM.
+/// When stopped: free-runs continuously at the project BPM, or with Free Run off, holds still with
+/// the gate closed.
 ///
 /// Outputs:
 /// - BPM: constant CV proportional to tempo (bpm / 240)
@@ -102,6 +101,9 @@ pub struct BeatNode {
     clock: BeatClock,
     beats_per_bar: u32,
     resolution: BeatResolution,
+    free_run: bool,
+    /// Beat and bar phase last put out, held while stopped
+    phases: (f32, f32),
     inputs: Vec<NodePort>,
     outputs: Vec<NodePort>,
     parameters: Vec<Parameter>,
@@ -120,6 +122,7 @@ impl BeatNode {
 
         let parameters = vec![
             Parameter::new(PARAM_RESOLUTION, "Resolution", 0.0, 6.0, 2.0, ParameterUnit::Generic),
+            Parameter::new(PARAM_FREE_RUN, "Free Run", 0.0, 1.0, 1.0, ParameterUnit::Generic),
         ];
 
         Self {
@@ -127,14 +130,16 @@ impl BeatNode {
             clock: BeatClock::new(DEFAULT_BPM),
             beats_per_bar: DEFAULT_BEATS_PER_BAR,
             resolution: BeatResolution::Quarter,
+            free_run: true,
+            phases: (0.0, 0.0),
             inputs,
             outputs,
             parameters,
         }
     }
 
-    pub fn sync(&mut self, time: Beats, bpm: f32, beats_per_bar: u32) {
-        self.clock.sync(time, bpm);
+    pub fn sync(&mut self, time: Beats, bpm: f32, beats_per_bar: u32, playing: bool) {
+        self.clock.sync(time, bpm, playing);
         self.beats_per_bar = beats_per_bar;
     }
 }
@@ -159,6 +164,7 @@ impl AudioNode for BeatNode {
     fn set_parameter(&mut self, id: u32, value: f32) {
         match id {
             PARAM_RESOLUTION => self.resolution = BeatResolution::from_f32(value),
+            PARAM_FREE_RUN => self.free_run = value >= 0.5,
             _ => {}
         }
     }
@@ -166,6 +172,7 @@ impl AudioNode for BeatNode {
     fn get_parameter(&self, id: u32) -> f32 {
         match id {
             PARAM_RESOLUTION => self.resolution as i32 as f32,
+            PARAM_FREE_RUN => self.free_run as u8 as f32,
             _ => 0.0,
         }
     }
@@ -187,6 +194,14 @@ impl AudioNode for BeatNode {
         let subs_per_beat = self.resolution.subdivisions_per_beat();
         let (start, beats_per_sample) = self.clock.next_block(len, sample_rate);
 
+        if !self.clock.playing && !self.free_run {
+            outputs[0].fill(bpm_cv);
+            outputs[1].fill(self.phases.0);
+            outputs[2].fill(self.phases.1);
+            outputs[3].fill(0.0);
+            return;
+        }
+
         for i in 0..len {
             let beat_pos = start + i as f64 * beats_per_sample;
 
@@ -203,11 +218,13 @@ impl AudioNode for BeatNode {
             outputs[1][i] = sub_phase;
             outputs[2][i] = bar_phase;
             outputs[3][i] = gate;
+            self.phases = (sub_phase, bar_phase);
         }
     }
 
     fn reset(&mut self) {
         self.clock.reset();
+        self.phases = (0.0, 0.0);
     }
 
     fn node_type(&self) -> &str {
@@ -224,6 +241,8 @@ impl AudioNode for BeatNode {
             clock: BeatClock::new(self.clock.bpm),
             beats_per_bar: self.beats_per_bar,
             resolution: self.resolution,
+            free_run: self.free_run,
+            phases: (0.0, 0.0),
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             parameters: self.parameters.clone(),
@@ -236,5 +255,57 @@ impl AudioNode for BeatNode {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::node_graph::nodes::SequencerNode;
+
+    const FRAMES: usize = 480;
+
+    /// One block at 120 BPM: the last beat phase and gate, and the notes a sequencer on the beat
+    /// phase plays, as (note, is_on)
+    fn block(beat: &mut BeatNode, seq: &mut SequencerNode, time: f64, playing: bool) -> (f32, f32, Vec<(u8, bool)>) {
+        let mut out = vec![vec![0.0; FRAMES]; 4];
+        beat.sync(Beats(time), 120.0, 4, playing);
+        beat.process(&[], &mut out.iter_mut().map(|b| &mut b[..]).collect::<Vec<_>>(), &[], &mut [], 48000);
+        let mut midi = Vec::new();
+        seq.sync(playing);
+        seq.process(&[&out[1]], &mut [], &[], &mut [&mut midi], 48000);
+        (out[1][FRAMES - 1], out[3][FRAMES - 1], midi.iter().map(|e| (e.data1, e.is_note_on())).collect())
+    }
+
+    fn nodes(free_run: bool) -> (BeatNode, SequencerNode) {
+        let (mut beat, mut seq) = (BeatNode::new("Beat"), SequencerNode::new("Seq"));
+        beat.set_parameter(PARAM_FREE_RUN, free_run as u8 as f32);
+        seq.set_parameter(7, 1.0); // lowest row, first step
+        (beat, seq)
+    }
+
+    #[test]
+    fn free_run_ticks_while_stopped() {
+        let (mut beat, mut seq) = nodes(true);
+        let first = block(&mut beat, &mut seq, 0.0, false);
+        assert_eq!(first.2, vec![(48, true)]);
+        assert!(block(&mut beat, &mut seq, 0.0, false).0 > first.0);
+    }
+
+    #[test]
+    fn holding_starts_and_stops_with_the_transport() {
+        let (mut beat, mut seq) = nodes(false);
+        assert_eq!(block(&mut beat, &mut seq, 0.0, false), (0.0, 0.0, vec![]));
+
+        let (phase, gate, notes) = block(&mut beat, &mut seq, 0.0, true);
+        assert!(phase > 0.0 && gate == 1.0);
+        assert_eq!(notes, vec![(48, true)]);
+
+        // Stopping sends the playhead back to 0, but mustn't leave a note hanging or play another
+        assert_eq!(block(&mut beat, &mut seq, 0.0, false), (phase, 0.0, vec![(48, false)]));
+        assert_eq!(block(&mut beat, &mut seq, 0.0, false), (phase, 0.0, vec![]));
+
+        // Playing again picks the step back up
+        assert_eq!(block(&mut beat, &mut seq, 0.1, true).2, vec![(48, true)]);
     }
 }

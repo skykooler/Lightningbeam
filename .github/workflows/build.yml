@@ -430,6 +430,10 @@ jobs:
             <string>lightningbeam-editor</string>
             <key>LSMinimumSystemVersion</key>
             <string>11.0</string>
+            <key>NSCameraUsageDescription</key>
+            <string>Lightningbeam records from the camera onto video layers.</string>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>Lightningbeam records from the microphone onto audio tracks.</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>

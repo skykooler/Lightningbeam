@@ -1,6 +1,6 @@
 //! Mobile / phone UI shell.
 //!
-//! Developed on desktop behind the `LB_MOBILE_UI` env var (see [`is_mobile_env`]).
+//! Developed on desktop behind the `LB_MOBILE_UI` env var (see [`is_mobile`]).
 //!
 //! The shell is a single **vertical sliding-window stack** of the existing panes: a fixed
 //! top→bottom order, with a window of 2 or 3 consecutive panes visible at once. Dragging the
@@ -17,6 +17,8 @@ use lightningbeam_core::pane::PaneType;
 use crate::panes::NodePath;
 use crate::RenderContext;
 
+pub mod banner;
+pub mod text_menu;
 pub mod icons;
 mod inspector;
 pub mod intent;
@@ -27,7 +29,7 @@ mod surface;
 mod topbar;
 mod transport;
 
-use palette::Palette;
+pub use palette::Palette;
 
 /// Reserved sentinel namespace for mobile pane-instance paths. Desktop layout paths are built
 /// from small child indices, so prefixing with `usize::MAX` guarantees mobile slots never alias a
@@ -74,9 +76,12 @@ pub fn apply_touch_style(ctx: &egui::Context) {
     });
 }
 
-/// Returns true if the mobile UI is requested via the `LB_MOBILE_UI` env var.
-/// Any non-empty value other than "0" enables it.
-pub fn is_mobile_env() -> bool {
+/// Whether to start with the mobile UI: always on iPhone, elsewhere if the `LB_MOBILE_UI` env var is
+/// set to anything but "0".
+pub fn is_mobile() -> bool {
+    if cfg!(target_os = "ios") {
+        return true;
+    }
     std::env::var("LB_MOBILE_UI")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false)
@@ -254,6 +259,13 @@ impl Default for MobileState {
     }
 }
 
+/// Fill the whole screen, including behind the status bar, home indicator and keyboard, which
+/// panels leave out
+fn paint_background(ctx: &egui::Context, pal: &Palette) {
+    let screen = ctx.viewport_rect();
+    ctx.layer_painter(egui::LayerId::background()).with_clip_rect(screen).rect_filled(screen, 0.0, pal.bg);
+}
+
 /// Render the whole mobile shell into `available_rect`.
 pub fn render_mobile_shell(
     ui: &mut egui::Ui,
@@ -280,7 +292,7 @@ pub fn render_mobile_shell(
     }
 
     // Background (device color; bands paint over most of it).
-    ui.painter().rect_filled(available_rect, 0.0, pal.bg);
+    paint_background(ui.ctx(), &pal);
 
     // In landscape the top bar is folded into the top pane header (no separate band), reclaiming its
     // height for the stack.

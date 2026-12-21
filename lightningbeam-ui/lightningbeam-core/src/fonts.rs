@@ -11,8 +11,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, Layout, LayoutContext,
@@ -100,7 +99,8 @@ pub fn families() -> Vec<String> {
         let s = &mut *s.borrow_mut();
 
         let mut system: Vec<String> =
-            s.fcx.collection.family_names().map(|n| n.to_string()).collect();
+            // Apple's names starting with a dot are for the system's own use
+            s.fcx.collection.family_names().filter(|n| !n.starts_with('.')).map(|n| n.to_string()).collect();
         system.sort();
         system.dedup();
         let set: std::collections::HashSet<&str> = system.iter().map(|x| x.as_str()).collect();
@@ -171,61 +171,158 @@ pub fn family_font_bytes(family: &str) -> Option<Vec<u8>> {
     })
 }
 
-// ── Background font preloading ───────────────────────────────────────────────
-//
-// Loading a family's bytes (`family_font_bytes`) is the expensive part (font file IO +
-// shaping). Doing it for the whole picker on the UI thread causes hitches, so a
-// background thread (started at app launch) loads every picker family's bytes ahead of
-// time into a shared map. The UI then only has to *register* them with its renderer
-// (cheap), and synchronously loads the few stragglers only if needed before they're ready.
+/// Draw the outline of each of the text's glyphs. `place` is called before each with where it goes, and how much
+/// to slant it (x per y).
+pub(crate) fn draw_glyphs<P: skrifa::outline::OutlinePen>(
+    content: &TextContent,
+    max_width: f32,
+    pen: &mut P,
+    place: impl Fn(&mut P, f64, f64, f64),
+) {
+    use skrifa::MetadataProvider;
 
-struct PreloadState {
-    loaded: HashMap<String, Vec<u8>>,
-    started: bool,
-    done: bool,
-}
+    with_layout(content, max_width, |layout| {
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+                let run = glyph_run.run();
+                let font = run.font();
+                let skew = run.synthesis().skew().map(|angle| (angle as f64).to_radians().tan()).unwrap_or(0.0);
+                let Ok(font_ref) = skrifa::FontRef::from_index(font.data.data(), font.index) else { continue };
+                let outlines = font_ref.outline_glyphs();
 
-fn preload() -> &'static Mutex<PreloadState> {
-    static P: OnceLock<Mutex<PreloadState>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(PreloadState {
-        loaded: HashMap::new(),
-        started: false,
-        done: false,
-    }))
-}
+                // Variable-font axis position for this run (empty for static fonts).
+                let coords: Vec<skrifa::instance::NormalizedCoord> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|&c| skrifa::instance::NormalizedCoord::from_bits(c))
+                    .collect();
+                let location = skrifa::instance::LocationRef::new(&coords);
+                let size = skrifa::instance::Size::new(run.font_size());
 
-/// Start (once) a background thread that loads every picker font's bytes. Idempotent;
-/// safe to call every frame or from app startup.
-pub fn start_preload() {
-    {
-        let mut p = preload().lock().unwrap();
-        if p.started {
-            return;
-        }
-        p.started = true;
-    }
-    let _ = std::thread::Builder::new()
-        .name("font-preload".into())
-        .spawn(|| {
-            // This thread gets its own thread-local FontContext (enumerates system fonts
-            // off the UI thread). Bytes are plain `Vec<u8>` (Send) handed back via the map.
-            for fam in families() {
-                if let Some(bytes) = family_font_bytes(&fam) {
-                    preload().lock().unwrap().loaded.insert(fam, bytes);
+                for g in glyph_run.positioned_glyphs() {
+                    let Some(glyph) = outlines.get(skrifa::GlyphId::new(g.id as u32)) else { continue };
+                    place(pen, g.x as f64, g.y as f64, skew);
+                    let _ = glyph.draw(skrifa::outline::DrawSettings::unhinted(size, location), pen);
                 }
             }
-            preload().lock().unwrap().done = true;
-        });
+        }
+    });
 }
 
-/// Remove and return a preloaded font's bytes if the background thread has them ready.
-pub fn take_preloaded(family: &str) -> Option<Vec<u8>> {
-    preload().lock().unwrap().loaded.remove(family)
+// ── Font previews ────────────────────────────────────────────────────────────
+
+/// A family's name in its own font, for the font menu. Its color is up to whoever draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontPreview {
+    pub width: u32,
+    pub height: u32,
+    /// How much of each pixel is covered
+    pub coverage: Vec<u8>,
 }
 
-/// Whether the background preloader has finished loading every family.
-pub fn preload_done() -> bool {
-    preload().lock().unwrap().done
+/// Get a family's preview from `cache`, or render it and put it there. Opening every font takes a while, and
+/// together they can be more than a gigabyte. `None` if the font can't show it, as with emoji.
+pub fn family_preview(family: &str, font_size: f32, height: u32, cache: &std::path::Path) -> Option<FontPreview> {
+    use std::hash::{Hash, Hasher};
+
+    // Finding the file doesn't open it. If it changes, so does this.
+    let file = STORE.with(|s| {
+        let info = s.borrow_mut().fcx.collection.family_by_name(family)?;
+        match info.default_font()?.source().kind() {
+            parley::fontique::SourceKind::Path(path) => {
+                let metadata = std::fs::metadata(path).ok()?;
+                Some((path.to_path_buf(), metadata.len(), metadata.modified().ok()))
+            }
+            _ => None,
+        }
+    });
+    let mut hasher = std::hash::DefaultHasher::new();
+    (family, font_size.to_bits(), height, file).hash(&mut hasher);
+    let cached = cache.join(format!("{:016x}.png", hasher.finish()));
+
+    if let Ok(bytes) = std::fs::read(&cached) {
+        if bytes.is_empty() {
+            return None; // there's nothing to show
+        }
+        if let Ok(image) = image::load_from_memory(&bytes) {
+            let image = image.to_luma8();
+            return Some(FontPreview { width: image.width(), height: image.height(), coverage: image.into_raw() });
+        }
+    }
+
+    let preview = render_preview(family, font_size, height);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    if let Some(p) = &preview {
+        let image = image::GrayImage::from_raw(p.width, p.height, p.coverage.clone())?;
+        image.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+    }
+    // Put it there whole, as another window may be reading it
+    let temporary = cached.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(cache);
+    if std::fs::write(&temporary, bytes.into_inner()).is_ok() {
+        let _ = std::fs::rename(&temporary, &cached);
+    }
+    preview
+}
+
+fn render_preview(family: &str, font_size: f32, height: u32) -> Option<FontPreview> {
+    struct Pen {
+        path: tiny_skia::PathBuilder,
+        x: f32,
+        y: f32,
+        skew: f32,
+    }
+    impl Pen {
+        fn at(&self, x: f32, y: f32) -> (f32, f32) {
+            (self.x + x + self.skew * y, self.y - y)
+        }
+    }
+    impl skrifa::outline::OutlinePen for Pen {
+        fn move_to(&mut self, x: f32, y: f32) {
+            let (x, y) = self.at(x, y);
+            self.path.move_to(x, y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            let (x, y) = self.at(x, y);
+            self.path.line_to(x, y);
+        }
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+            let ((cx, cy), (x, y)) = (self.at(cx, cy), self.at(x, y));
+            self.path.quad_to(cx, cy, x, y);
+        }
+        fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+            let ((ax, ay), (bx, by), (x, y)) = (self.at(ax, ay), self.at(bx, by), self.at(x, y));
+            self.path.cubic_to(ax, ay, bx, by, x, y);
+        }
+        fn close(&mut self) {
+            self.path.close();
+        }
+    }
+
+    let content = TextContent {
+        text: family.to_string(),
+        font_family: family.to_string(),
+        font_size: font_size as f64,
+        ..TextContent::default()
+    };
+    let mut pen = Pen { path: tiny_skia::PathBuilder::new(), x: 0.0, y: 0.0, skew: 0.0 };
+    draw_glyphs(&content, 1e6, &mut pen, |pen, x, y, skew| {
+        (pen.x, pen.y, pen.skew) = (x as f32, y as f32, skew as f32);
+    });
+    let path = pen.path.finish()?;
+
+    // Centered by what's drawn, as fonts differ in how much room they leave above and below. Some are far
+    // bigger than their size says, so shrink those.
+    let bounds = path.bounds();
+    let scale = (height as f32 / bounds.height().max(1e-3)).min(1.0);
+    let width = (bounds.width() * scale).ceil() as u32 + 2;
+    let mut mask = tiny_skia::Mask::new(width.min(4096), height)?;
+    let transform = tiny_skia::Transform::from_translate(-bounds.left(), -(bounds.top() + bounds.bottom()) / 2.0)
+        .post_scale(scale, scale)
+        .post_translate(1.0, height as f32 / 2.0);
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, transform);
+    Some(FontPreview { width: mask.width(), height, coverage: mask.data().to_vec() })
 }
 
 /// Caret rectangle (x0, y0, x1, y1, in layout space relative to the box origin) for
@@ -293,4 +390,47 @@ pub fn with_layout<R>(
         layout.align(alignment_of(content.align), AlignmentOptions::default());
         f(&layout)
     })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_rendered_once() {
+        let cache = std::env::temp_dir().join(format!("font_previews_{}", uuid::Uuid::new_v4()));
+        let family = default_family();
+        let first = family_preview(&family, 28.0, 36, &cache).unwrap();
+        assert_eq!((first.height, first.coverage.len()), (36, (first.width * 36) as usize));
+        assert!(first.width > 60 && first.coverage.contains(&255) && first.coverage.contains(&0));
+
+        // Only the cached file can have this
+        let files: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(family_preview(&family, 28.0, 36, &cache).unwrap(), first);
+        image::GrayImage::from_pixel(3, 36, image::Luma([9])).save(&files[0]).unwrap();
+        assert_eq!(family_preview(&family, 28.0, 36, &cache).unwrap().width, 3);
+
+        // Another size is another preview, and damaged files are replaced
+        assert_ne!(family_preview(&family, 14.0, 18, &cache).unwrap().width, 3);
+        std::fs::write(&files[0], "damaged").unwrap();
+        assert_eq!(family_preview(&family, 28.0, 36, &cache).unwrap(), first);
+        std::fs::remove_dir_all(cache).unwrap();
+    }
+
+    /// Compare with `cargo test -- --ignored --nocapture time_font_previews`
+    #[test]
+    #[ignore]
+    fn time_font_previews() {
+        let cache = std::env::temp_dir().join(format!("font_previews_{}", uuid::Uuid::new_v4()));
+        let start = std::time::Instant::now();
+        let families = families();
+        eprintln!("{} families found in {:?}", families.len(), start.elapsed());
+        for from in ["the fonts", "the cache"] {
+            let start = std::time::Instant::now();
+            let shown = families.iter().filter(|f| family_preview(f, 45.0, 54, &cache).is_some()).count();
+            eprintln!("{shown} previews from {from} in {:?}", start.elapsed());
+        }
+        std::fs::remove_dir_all(cache).unwrap();
+    }
 }

@@ -118,6 +118,32 @@ fn dirty_tile_rects(dabs: &[GpuDab], canvas_w: u32, canvas_h: u32) -> Vec<(u32, 
 // Per-keyframe canvas texture pair (ping-pong)
 // ---------------------------------------------------------------------------
 
+/// Decode sRGB-premultiplied RGBA8 → linear premultiplied RGBA f16 for the GPU canvas.
+/// LUT-driven so there is no per-pixel powf / float conversion, and split between threads because
+/// a photo has tens of millions of values.
+fn srgb_to_linear_f16(pixels: &[u8]) -> Vec<u8> {
+    let rgb_lut = srgb_to_linear_f16_lut();
+    let a_lut = linear_f16_lut();
+    let mut linear = vec![0u8; pixels.len() / 4 * 8];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Small canvases aren't worth starting threads for
+    let texels = (pixels.len() / 4).div_ceil(threads).max(256 * 256);
+    std::thread::scope(|scope| {
+        for (src, dst) in pixels.chunks(texels * 4).zip(linear.chunks_mut(texels * 8)) {
+            let mut convert = move || {
+                for (p, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(8)) {
+                    out[0..2].copy_from_slice(&rgb_lut[p[0] as usize]);
+                    out[2..4].copy_from_slice(&rgb_lut[p[1] as usize]);
+                    out[4..6].copy_from_slice(&rgb_lut[p[2] as usize]);
+                    out[6..8].copy_from_slice(&a_lut[p[3] as usize]);
+                }
+            };
+            if src.len() == pixels.len() { convert() } else { scope.spawn(convert); }
+        }
+    });
+    linear
+}
+
 /// A pair of textures used for double-buffered canvas rendering.
 ///
 /// `current` indexes the texture that holds the up-to-date canvas state.
@@ -168,17 +194,7 @@ impl CanvasPair {
     /// The canvas is `Rgba16Float`, so linear values are stored at 16-bit float
     /// precision — storing linear light in 8 bits would band badly in shadows.
     pub fn upload(&self, queue: &wgpu::Queue, pixels: &[u8]) {
-        // Decode sRGB-premultiplied → linear premultiplied f16 for the GPU canvas.
-        // LUT-driven so there is no per-pixel powf / float conversion.
-        let rgb_lut = srgb_to_linear_f16_lut();
-        let a_lut = linear_f16_lut();
-        let linear: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| {
-            let r = rgb_lut[p[0] as usize];
-            let g = rgb_lut[p[1] as usize];
-            let b = rgb_lut[p[2] as usize];
-            let a = a_lut[p[3] as usize];
-            [r[0], r[1], g[0], g[1], b[0], b[1], a[0], a[1]]
-        }).collect();
+        let linear = srgb_to_linear_f16(pixels);
 
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
@@ -2774,6 +2790,22 @@ pub(crate) mod gpu_test_support {
         }))
         .ok()?;
         Some((device, queue))
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_is_the_same_however_it_is_split() {
+        let pixels: Vec<u8> = (0..300 * 300 * 4u32).map(|i| (i * 7 + i / 1200) as u8).collect();
+        let expected: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| {
+            let c = |i: usize| srgb_to_linear_f16_lut()[p[i] as usize];
+            [c(0), c(1), c(2), linear_f16_lut()[p[3] as usize]].concat()
+        }).collect();
+        assert!(srgb_to_linear_f16(&pixels) == expected);
+        assert!(srgb_to_linear_f16(&[]).is_empty());
     }
 }
 

@@ -351,6 +351,8 @@ pub struct ShaderEditorPane {
     asset_name: String,
     /// Error message from last compilation attempt
     compile_error: Option<String>,
+    /// Scripts being exported, waiting for the user to say where to
+    pending_exports: crate::file_dialog::FileRequests<String>,
 
     // ── Shader mode state ───────────────────────────────────
     /// ID of effect being edited (None = new effect)
@@ -380,6 +382,7 @@ impl ShaderEditorPane {
             code: DEFAULT_SHADER_TEMPLATE.to_string(),
             asset_name: "Custom Effect".to_string(),
             compile_error: None,
+            pending_exports: Default::default(),
             editing_effect_id: None,
             editing_script_id: None,
             original_code: None,
@@ -802,15 +805,16 @@ impl PaneRenderer for ShaderEditorPane {
         // Handle export (.bdsp)
         if export_clicked {
             let default_name = format!("{}.bdsp", self.asset_name.trim());
-            if let Some(path) = rfd::FileDialog::new()
+            let file = crate::file_dialog::FileDialog::new()
                 .set_title("Export BeamDSP Script")
-                .set_file_name(&default_name)
+                .set_file_name(default_name)
                 .add_filter("BeamDSP Script", &["bdsp"])
-                .save_file()
-            {
-                if let Err(e) = std::fs::write(&path, &self.code) {
-                    self.compile_error = Some(format!("Export failed: {}", e));
-                }
+                .save_file();
+            self.pending_exports.push(file, self.code.clone());
+        }
+        while let Some((path, code)) = self.pending_exports.next() {
+            if let Err(e) = std::fs::write(&path, &code) {
+                self.compile_error = Some(format!("Export failed: {}", e));
             }
         }
 

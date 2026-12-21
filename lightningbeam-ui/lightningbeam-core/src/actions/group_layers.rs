@@ -17,6 +17,8 @@ pub struct GroupLayersAction {
     parent_group_id: Option<Uuid>,
     /// Pre-generated UUID for the new GroupLayer
     group_id: Uuid,
+    name: String,
+    expanded: bool,
     /// Rollback: index where the group was inserted
     insert_index: Option<usize>,
     /// Rollback: (original_index, layer) pairs, sorted by index ascending
@@ -29,9 +31,18 @@ impl GroupLayersAction {
             layer_ids,
             parent_group_id,
             group_id,
+            name: "Group".to_string(),
+            expanded: false,
             insert_index: None,
             removed_layers: Vec::new(),
         }
+    }
+
+    /// Give the group a name, and show its layers
+    pub fn named_and_expanded(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self.expanded = true;
+        self
     }
 }
 
@@ -86,9 +97,9 @@ impl Action for GroupLayersAction {
         self.removed_layers.reverse();
 
         // Build the new GroupLayer with children in their original order
-        let mut group = GroupLayer::new("Group");
+        let mut group = GroupLayer::new(self.name.clone());
         group.layer.id = self.group_id;
-        group.expanded = false;
+        group.expanded = self.expanded;
         for (_, layer) in &self.removed_layers {
             group.add_child(layer.clone());
         }

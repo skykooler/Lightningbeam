@@ -1,4 +1,5 @@
 use crate::audio::midi::MidiEvent;
+use crate::time::Beats;
 use crate::audio::node_graph::{AudioNode, AudioGraph, NodeCategory, NodePort, Parameter, ParameterUnit, SignalType};
 
 const PARAM_VOICE_COUNT: u32 = 0;
@@ -52,6 +53,9 @@ pub struct VoiceAllocatorNode {
     /// Mix buffer for combining voice outputs
     mix_buffer: Vec<f32>,
 
+    /// Project time, tempo, time signature and whether it's playing, for the voices' own nodes
+    transport: (Beats, f32, u32, bool),
+
     inputs: Vec<NodePort>,
     outputs: Vec<NodePort>,
     parameters: Vec<Parameter>,
@@ -102,10 +106,15 @@ impl VoiceAllocatorNode {
             voices: std::array::from_fn(|_| VoiceState::new()),
             voice_count: DEFAULT_VOICES,
             mix_buffer: vec![0.0; buffer_size * 2], // Stereo
+            transport: (Beats::ZERO, 120.0, 4, false),
             inputs,
             outputs,
             parameters,
         }
+    }
+
+    pub fn sync(&mut self, time: Beats, bpm: f32, beats_per_bar: u32, playing: bool) {
+        self.transport = (time, bpm, beats_per_bar, playing);
     }
 
     /// Get mutable reference to template graph (for UI editing)
@@ -347,8 +356,10 @@ impl AudioNode for VoiceAllocatorNode {
                 mix_slice.fill(0.0);
 
                 // Process this voice's graph with its MIDI events
-                // Note: playback_time is 0.0 since voice allocator doesn't track time
-                self.voice_instances[voice_idx].process(mix_slice, &midi_events, crate::time::Beats::ZERO);
+                let (time, bpm, beats_per_bar, playing) = self.transport;
+                let voice = &mut self.voice_instances[voice_idx];
+                voice.set_tempo(bpm, beats_per_bar);
+                voice.process(mix_slice, &midi_events, time, playing);
 
                 // Auto-deactivate releasing voices that have gone silent
                 if voice_state.releasing {
@@ -398,6 +409,7 @@ impl AudioNode for VoiceAllocatorNode {
             voices: std::array::from_fn(|_| VoiceState::new()), // Reset voices
             voice_count: self.voice_count,
             mix_buffer: vec![0.0; self.mix_buffer.len()],
+            transport: self.transport,
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             parameters: self.parameters.clone(),

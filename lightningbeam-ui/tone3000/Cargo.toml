@@ -15,6 +15,10 @@ base64 = "0.22"
 rand = "0.8"
 directories = "5.0"
 
+[target.'cfg(target_os = "ios")'.dependencies]
+# Tokens are kept in the Keychain
+security-framework = "3"
+
 [build-dependencies]
 # build.rs fetches the TONE3000 logo pack (not stored in the repo); see build.rs.
 ureq = { version = "3", default-features = false, features = ["rustls"] }

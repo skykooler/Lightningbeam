@@ -132,8 +132,8 @@ impl ArpeggiatorNode {
         }
     }
 
-    pub fn sync(&mut self, time: Beats, bpm: f32) {
-        self.clock.sync(time, bpm);
+    pub fn sync(&mut self, time: Beats, bpm: f32, playing: bool) {
+        self.clock.sync(time, bpm, playing);
     }
 
     fn midi_note_to_voct(note: u8) -> f32 {

@@ -13,8 +13,12 @@ wgpu-types = "27"
 ash = "0.38"
 # Raw FFmpeg FFI for VAAPI hwcontext + hardware encode. Matches the editor's
 # ffmpeg-next 8.0 / static link so cargo unifies to one libav* across the build.
-ffmpeg-sys-next = { version = "8.0", features = ["static"] }
+ffmpeg-sys-next = "8.0"
 libc = "0.2"
+
+# "static" links macOS-only frameworks on iOS; see the editor's Cargo.toml
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+ffmpeg-sys-next = { version = "8.0", features = ["static"] }
 
 [dev-dependencies]
 pollster = "0.4"

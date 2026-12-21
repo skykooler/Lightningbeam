@@ -46,16 +46,11 @@ pub struct InfopanelPane {
     layer_volume_drag_start: Option<f64>,
     /// Resize mode for the active raster layer's "to document size" action (scale vs canvas).
     raster_resize_mode: lightningbeam_core::raster_layer::RasterResizeMode,
-    /// Font families already registered into egui for the family-picker previews
-    /// (rendered each entry in its own font), so we only load each once.
-    registered_preview_fonts: std::collections::HashSet<String>,
+    font_previews: FontPreviews,
 }
 
 impl InfopanelPane {
     pub fn new() -> Self {
-        // Kick off background loading of the font-picker fonts at startup so the dropdown
-        // is ready without a hitch by the time the user opens it.
-        lightningbeam_core::fonts::start_preload();
         Self {
             tool_section_open: true,
             shape_section_open: true,
@@ -68,25 +63,87 @@ impl InfopanelPane {
             layer_opacity_drag_start: None,
             layer_volume_drag_start: None,
             raster_resize_mode: lightningbeam_core::raster_layer::RasterResizeMode::Scale,
-            registered_preview_fonts: std::collections::HashSet::new(),
+            font_previews: FontPreviews::default(),
         }
     }
+}
 
-    /// Register pre-loaded `bytes` for `family` into egui under `FontFamily::Name(family)`
-    /// so a label can be rendered in that font. Cheap (no font IO); the add is idempotent
-    /// and batched into one atlas rebuild at frame end, so the preview appears next frame.
-    fn register_font_bytes(&mut self, ctx: &egui::Context, family: &str, bytes: Vec<u8>) {
-        if family.is_empty() || !self.registered_preview_fonts.insert(family.to_string()) {
-            return;
+/// The font menu's previews. They're loaded as they come into view, on a thread of their own.
+#[derive(Default)]
+struct FontPreviews {
+    /// By family and pixels per point. `None` until loaded, or if there's none.
+    textures: std::collections::HashMap<(String, u32), Option<egui::TextureHandle>>,
+    loader: Option<FontPreviewLoader>,
+    waiting: usize,
+    /// Whether it was in the last frame
+    menu_open: bool,
+}
+
+struct FontPreviewLoader {
+    requests: std::sync::mpsc::Sender<(String, u32, f32, u32)>,
+    loaded: std::sync::mpsc::Receiver<((String, u32), Option<lightningbeam_core::fonts::FontPreview>)>,
+}
+
+impl FontPreviews {
+    /// A menu entry for `family`, in its own font if that has been loaded
+    fn row(&mut self, ui: &mut Ui, family: &str, selected: bool) -> egui::Response {
+        self.menu_open = true;
+        let scale = ui.ctx().pixels_per_point();
+        let key = (family.to_string(), scale.to_bits());
+        let height = ui.text_style_height(&egui::TextStyle::Button);
+        if let Some(Some(texture)) = self.textures.get(&key) {
+            let image = egui::Image::new(texture)
+                .fit_to_exact_size(texture.size_vec2() / scale)
+                .tint(ui.visuals().text_color())
+                .alt_text(family);
+            return ui.add(egui::Button::selectable(selected, image));
         }
-        ctx.add_font(egui::epaint::text::FontInsert::new(
-            family,
-            egui::FontData::from_owned(bytes),
-            vec![egui::epaint::text::InsertFontFamily {
-                family: egui::FontFamily::Name(family.into()),
-                priority: egui::epaint::text::FontPriority::Highest,
-            }],
-        ));
+        let row = ui.selectable_label(selected, family);
+        if ui.is_rect_visible(row.rect) && !self.textures.contains_key(&key) {
+            let font_size = egui::TextStyle::Button.resolve(ui.style()).size * scale;
+            let request = (key.0.clone(), key.1, font_size, (height * scale).round() as u32);
+            if self.loader.get_or_insert_with(|| Self::start(ui.ctx().clone())).requests.send(request).is_ok() {
+                self.waiting += 1;
+            }
+            self.textures.insert(key, None);
+        }
+        row
+    }
+
+    fn start(ctx: egui::Context) -> FontPreviewLoader {
+        let (requests, to_load) = std::sync::mpsc::channel::<(String, u32, f32, u32)>();
+        let (done, loaded) = std::sync::mpsc::channel();
+        let cache = directories::ProjectDirs::from("", "", "lightningbeam")
+            .map_or_else(std::env::temp_dir, |dirs| dirs.cache_dir().to_path_buf())
+            .join("font-previews");
+        let _ = std::thread::Builder::new().name("font-previews".into()).spawn(move || {
+            // Ends when the panel is closed
+            for (family, scale, font_size, height) in to_load {
+                let preview = lightningbeam_core::fonts::family_preview(&family, font_size, height, &cache);
+                if done.send(((family, scale), preview)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        FontPreviewLoader { requests, loaded }
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some(loader) = &self.loader else { return };
+        while let Ok((key, preview)) = loader.loaded.try_recv() {
+            self.waiting -= 1;
+            let texture = preview.map(|p| {
+                let pixels = p.coverage.iter().map(|&c| egui::Color32::from_white_alpha(c)).collect();
+                let image = egui::ColorImage::new([p.width as usize, p.height as usize], pixels);
+                ctx.load_texture(format!("font preview {}", key.0), image, egui::TextureOptions::LINEAR)
+            });
+            self.textures.insert(key, texture);
+        }
+        // Finding the system's fonts takes the thread a while, so keep it until the menu is closed
+        if !std::mem::take(&mut self.menu_open) && self.waiting == 0 {
+            self.loader = None;
+        }
     }
 }
 
@@ -1199,6 +1256,27 @@ impl InfopanelPane {
                     return;
                 };
 
+                // Camera: the layer's row in the timeline has these too, but not on phones
+                let camera = match shared.action_executor.document().get_layer(&layer_id) {
+                    Some(AnyLayer::Video(video)) => Some(video.camera_enabled),
+                    _ => None,
+                };
+                if let Some(enabled) = camera {
+                    ui.horizontal(|ui| {
+                        let mut on = enabled;
+                        if ui.checkbox(&mut on, "Camera").changed() {
+                            shared.pending_actions.push(Box::new(SetLayerPropertiesAction::new(
+                                layer_id,
+                                LayerProperty::CameraEnabled(on),
+                            )));
+                        }
+                        let can_switch = lightningbeam_core::webcam::CAN_CHOOSE_CAMERA && shared.camera_count > 1;
+                        if enabled && can_switch && !*shared.is_recording && ui.button("Switch camera").clicked() {
+                            *shared.switch_camera = true;
+                        }
+                    });
+                }
+
                 // Name (editable; commits on Enter / focus loss).
                 if self.layer_name_edit.as_ref().map(|(id, _)| *id) != Some(layer_id) {
                     self.layer_name_edit = Some((layer_id, name.clone()));
@@ -1493,13 +1571,8 @@ impl InfopanelPane {
         };
         let Some((content0, origin, w0, h0)) = snapshot else { return };
 
-        // Families egui has actually bound (added fonts take effect next frame). Using an
-        // unbound `FontFamily::Name` panics, so only preview-render families in this set.
-        let bound_families: std::collections::HashSet<egui::FontFamily> =
-            ui.ctx().fonts(|f| f.families().into_iter().collect());
-        // Set when the font dropdown popup is open this frame (its closure only runs then),
-        // so we can synchronously finish loading any not-yet-preloaded fonts the user sees.
-        let mut dropdown_open = false;
+        self.font_previews.receive(ui.ctx());
+        let font_previews = &mut self.font_previews;
 
         egui::CollapsingHeader::new("Text")
             .id_salt(("text_layer", path))
@@ -1569,23 +1642,13 @@ impl InfopanelPane {
                     egui::ComboBox::from_id_salt(("text_font", path))
                         .selected_text(current_label)
                         .show_ui(ui, |ui| {
-                            dropdown_open = true;
                             if ui.selectable_label(content.font_family.is_empty(), "(Default)").clicked() {
                                 content.font_family.clear();
                                 content_changed = true;
                             }
-                            // The popup closure only runs while the dropdown is open, so each
-                            // entry is rendered in its own font and queued for registration.
                             for fam in lightningbeam_core::fonts::families() {
-                                let named = egui::FontFamily::Name(fam.as_str().into());
-                                // Render in its own font only once egui has bound it; otherwise
-                                // plain (and queue it for registration so it previews next frame).
-                                let label = if bound_families.contains(&named) {
-                                    egui::RichText::new(&fam).family(named)
-                                } else {
-                                    egui::RichText::new(&fam)
-                                };
-                                if ui.selectable_label(content.font_family == fam, label).clicked() {
+                                let row = font_previews.row(ui, &fam, content.font_family == fam);
+                                if row.clicked() {
                                     content.font_family = fam.clone();
                                     content_changed = true;
                                 }
@@ -1623,35 +1686,6 @@ impl InfopanelPane {
                     shared.pending_actions.push(Box::new(ResizeTextBoxAction::new(layer_id, origin, bw, bh)));
                 }
             });
-
-        // Register fonts the background preloader has finished (cheap: bytes already loaded),
-        // a few per frame so each atlas rebuild stays small. Only fall back to synchronous
-        // loading for families the user is actively viewing in the open dropdown that the
-        // background hasn't reached yet. Repaint while there's more to do or the preloader
-        // is still running, so registration keeps flowing without input.
-        let ctx = ui.ctx().clone();
-        const PER_FRAME: usize = 4;
-        let mut budget = PER_FRAME;
-        let mut more = false;
-        for fam in lightningbeam_core::fonts::families() {
-            if self.registered_preview_fonts.contains(&fam) {
-                continue;
-            }
-            let bytes = lightningbeam_core::fonts::take_preloaded(&fam).or_else(|| {
-                if dropdown_open { lightningbeam_core::fonts::family_font_bytes(&fam) } else { None }
-            });
-            if let Some(bytes) = bytes {
-                if budget == 0 {
-                    more = true;
-                    break;
-                }
-                self.register_font_bytes(&ctx, &fam, bytes);
-                budget -= 1;
-            }
-        }
-        if more || !lightningbeam_core::fonts::preload_done() {
-            ctx.request_repaint();
-        }
     }
 
     /// Render clip instance info section

@@ -432,6 +432,54 @@ fn draw_video_thumbnail_strip(
     }
 }
 
+/// Say on a clip that its video hasn't arrived yet, and how much has
+fn draw_placeholder(
+    painter: &egui::Painter,
+    video_mgr: &lightningbeam_core::video::VideoManager,
+    clip_id: &uuid::Uuid,
+    clip_rect: egui::Rect,
+) {
+    let Some(progress) = video_mgr.placeholder(clip_id) else { return };
+    let painter = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+    painter.rect_filled(clip_rect, 0.0, egui::Color32::from_black_alpha(150));
+    let text = match progress {
+        Some(done) if done > 0.0 => format!("Loading… {:.0}%", done * 100.0),
+        Some(_) => "Loading…".to_string(),
+        None => "Not loaded".to_string(),
+    };
+    if let Some(done) = progress {
+        let bar = egui::Rect::from_min_max(egui::pos2(clip_rect.min.x, clip_rect.max.y - 4.0), clip_rect.max);
+        let done = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * done.clamp(0.0, 1.0), bar.height()));
+        painter.rect_filled(bar, 0.0, egui::Color32::from_white_alpha(50));
+        painter.rect_filled(done, 0.0, egui::Color32::WHITE);
+    }
+    let at = clip_rect.left_center() + egui::vec2(8.0, 0.0);
+    painter.text(at, egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(12.0), egui::Color32::WHITE);
+}
+
+/// What the menu for the selected clips offers when their video hasn't arrived
+fn placeholder_actions(
+    layers: &[&AnyLayer],
+    selection: &lightningbeam_core::selection::Selection,
+    video_mgr: &lightningbeam_core::video::VideoManager,
+) -> Vec<(&'static str, crate::menu::MenuAction)> {
+    use crate::menu::MenuAction;
+    let mut actions = Vec::new();
+    let selected = (all_layer_clip_instances(layers).into_iter())
+        .flat_map(|(_, instances)| instances)
+        .filter(|ci| selection.contains_clip_instance(&ci.id))
+        .find_map(|ci| video_mgr.placeholder(&ci.clip_id));
+    match selected {
+        Some(Some(_)) => actions.push(("Cancel loading", MenuAction::CancelVideoLoad)),
+        Some(None) => {
+            actions.push(("Load video again", MenuAction::LoadVideoAgain));
+            actions.push(("Choose video file…", MenuAction::ChooseVideoFile));
+        }
+        None => {}
+    }
+    actions
+}
+
 /// Get the effective clip duration for a clip instance on a given layer.
 /// For groups on vector layers, the duration spans all consecutive keyframes
 /// where the group is present. For regular clips, returns the clip's internal duration.
@@ -606,6 +654,8 @@ pub struct TimelinePane {
     metronome_icon: Option<egui::TextureHandle>,
     /// Count-in pre-roll state: set when count-in is active, cleared when recording fires
     pending_recording_start: Option<PendingRecordingStart>,
+    /// Start recording next frame, once the audio engine has the track that was just made for it
+    record_next_frame: bool,
 
     /// Layer currently being renamed via inline text edit (layer_id, buffer)
     renaming_layer: Option<(uuid::Uuid, String)>,
@@ -965,6 +1015,13 @@ fn find_sampled_audio_track_for_clip(
     None
 }
 
+/// Where a camera's sound goes
+enum CameraAudio {
+    Existing(uuid::Uuid),
+    /// It's new, so the audio engine doesn't know it until the next frame
+    Made,
+}
+
 /// Get layer type display name and color for an AnyLayer
 fn layer_type_info(layer: &AnyLayer) -> (&'static str, egui::Color32) {
     match layer {
@@ -1021,6 +1078,7 @@ impl TimelinePane {
             automation_cache_bpm: 0.0,
             metronome_icon: None,
             pending_recording_start: None,
+            record_next_frame: false,
             renaming_layer: None,
             bpm_drag_start: None,
             slider_drag: None,
@@ -1209,6 +1267,34 @@ impl TimelinePane {
         }
     }
 
+    /// The audio layer to record a camera's sound to: the one that shares a group with just the video
+    /// layer, as an imported video's does. Makes one if there isn't one yet.
+    fn camera_audio_layer(shared: &mut SharedPaneState, video_id: uuid::Uuid) -> Result<CameraAudio, String> {
+        use lightningbeam_core::actions::{AddLayerAction, GroupLayersAction};
+
+        let document = shared.action_executor.document();
+        let Some(video) = document.root.get_child(&video_id) else {
+            return Err("it's inside a clip".to_string());
+        };
+        let name = video.name().to_string();
+        let parent = crate::find_parent_group_id(document, &video_id);
+        if let Some(AnyLayer::Group(group)) = parent.and_then(|id| document.root.get_child(&id)) {
+            let audio = group.children.iter().find(|layer| {
+                matches!(layer, AnyLayer::Audio(audio) if audio.audio_layer_type == AudioLayerType::Sampled)
+            });
+            if let (Some(audio), 2) = (audio, group.children.len()) {
+                return Ok(CameraAudio::Existing(audio.id()));
+            }
+        }
+
+        let group_id = uuid::Uuid::new_v4();
+        let group = GroupLayersAction::new(vec![video_id], parent, group_id).named_and_expanded(name);
+        shared.action_executor.execute(Box::new(group))?;
+        let audio = AnyLayer::Audio(lightningbeam_core::layer::AudioLayer::new_sampled("Audio"));
+        shared.action_executor.execute(Box::new(AddLayerAction::new(audio).with_target_group(group_id)))?;
+        Ok(CameraAudio::Made)
+    }
+
     /// Start recording on all selected recordable layers (or the active layer as fallback).
     /// Groups are recursed into. At most one layer per recording type is recorded to
     /// (topmost in visual order wins).
@@ -1299,6 +1385,15 @@ impl TimelinePane {
 
         if candidates.is_empty() {
             println!("⚠️  No recordable layers in selection");
+            let document = shared.action_executor.document();
+            if candidate_ids.iter().any(|id| matches!(document.get_layer(id), Some(AnyLayer::Video(_)))) {
+                let how = if shared.is_mobile {
+                    "To record video, tap the video layer's color in the timeline, then turn on Camera."
+                } else {
+                    "To record video, turn on the camera on the video layer first."
+                };
+                crate::notifications::show_in_app("The camera is off", how);
+            }
             return;
         }
 
@@ -1324,6 +1419,25 @@ impl TimelinePane {
             }
             true
         });
+
+        // Cameras don't record sound, so take it from the microphone, unless that's already being
+        // recorded or isn't allowed
+        let camera = candidates.iter().find(|c| c.1 == RecordCandidate::VideoCamera).copied();
+        if let (Some((video_id, _, row)), false) = (camera, seen_sampled) {
+            if crate::system::check_microphone() {
+                match Self::camera_audio_layer(shared, video_id) {
+                    Ok(CameraAudio::Existing(id)) => candidates.push((id, RecordCandidate::AudioSampled, row)),
+                    Ok(CameraAudio::Made) => {
+                        self.record_next_frame = true;
+                        crate::system::request_repaint();
+                        return;
+                    }
+                    Err(e) => eprintln!("⚠️  Recording without sound: {e}"),
+                }
+            } else if crate::system::microphone_access() == crate::system::MicrophoneAccess::NotAsked {
+                return; // it's asking now
+            }
+        }
 
         let mut start_time = *shared.playback_time;
 
@@ -1436,6 +1550,10 @@ impl TimelinePane {
                     println!("📹 Started webcam recording on layer {}", layer_id);
                 }
                 RecordCandidate::AudioSampled => {
+                    // Phones ask the user first, and this tells them what to do if it isn't allowed
+                    if !crate::system::check_microphone() {
+                        continue;
+                    }
                     if let Some(&track_id) = shared.layer_to_track_map.get(&layer_id) {
                         // Open the input stream now if it hasn't been opened yet.
                         if shared.audio_input_stream.is_none() {
@@ -1520,6 +1638,9 @@ impl TimelinePane {
     /// Stop all active recordings
     /// Called every frame; fires deferred recording commands once the count-in pre-roll ends.
     pub(crate) fn check_pending_recording_start(&mut self, shared: &mut SharedPaneState) {
+        if std::mem::take(&mut self.record_next_frame) && !*shared.is_recording {
+            self.start_recording(shared);
+        }
         let Some(ref pending) = self.pending_recording_start else { return };
         if !*shared.is_playing || *shared.playback_time < pending.trigger_time {
             return;
@@ -2739,6 +2860,7 @@ impl TimelinePane {
         playback_time: f64,
         header_width: f32,
         is_mobile: bool,
+        mut switch_camera: Option<&mut bool>,
     ) {
         // Background for header column
         let header_style = theme.style(".timeline-header", ui.ctx());
@@ -3112,6 +3234,9 @@ impl TimelinePane {
             let mute_button_rect =
                 (has_volume && !is_video_layer).then(&mut next_button_rect);
             let camera_button_rect = is_video_layer.then(&mut next_button_rect);
+            let camera_enabled =
+                matches!(layer_for_controls, lightningbeam_core::layer::AnyLayer::Video(v) if v.camera_enabled);
+            let switch_camera_rect = (camera_enabled && switch_camera.is_some()).then(&mut next_button_rect);
             let visibility_button_rect = has_opacity.then(&mut next_button_rect);
 
             // Get layer ID and current property values from the layer we already have
@@ -3150,8 +3275,6 @@ impl TimelinePane {
 
             // Camera toggle — video layers only.
             if let Some(rect) = camera_button_rect {
-                let camera_enabled =
-                    matches!(layer_for_controls, lightningbeam_core::layer::AnyLayer::Video(v) if v.camera_enabled);
                 let response = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     let button = icon_button(if camera_enabled { icons::VIDEO } else { icons::VIDEO_OFF })
                         .fill(if camera_enabled {
@@ -3175,6 +3298,18 @@ impl TimelinePane {
                             lightningbeam_core::actions::LayerProperty::CameraEnabled(!camera_enabled),
                         )
                     ));
+                }
+            }
+
+            if let Some(rect) = switch_camera_rect {
+                let button = icon_button(icons::SWITCH_CAMERA)
+                    .fill(theme.bg_color(&["#timeline", ".btn-toggle"], ui.ctx(), egui::Color32::from_gray(40)))
+                    .stroke(egui::Stroke::NONE);
+                if ui.put(rect, button).on_hover_text("Use another camera").clicked() {
+                    self.layer_control_clicked = true;
+                    if let Some(switch) = &mut switch_camera {
+                        **switch = true;
+                    }
                 }
             }
 
@@ -3992,6 +4127,7 @@ impl TimelinePane {
                                         thumb_display_height,
                                         self.pixels_per_second as f64,
                                 );
+                                    draw_placeholder(&painter, &video_mgr, &ci.clip_id, ci_rect);
                                 }
                             }
                         }
@@ -4883,6 +5019,7 @@ impl TimelinePane {
                                     thumb_display_height,
                                     self.pixels_per_second as f64,
                                 );
+                                draw_placeholder(&painter, &video_mgr, &clip_instance.clip_id, clip_rect);
                             }
                         }
 
@@ -5253,7 +5390,7 @@ impl TimelinePane {
         }
 
         // Layer header drag-to-reorder (manual pointer tracking, no allocate_rect)
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
         let primary_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
         let primary_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         let primary_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -5971,7 +6108,7 @@ impl TimelinePane {
         }
 
         // Get mouse position relative to content area
-        let mouse_pos = response.hover_pos().unwrap_or(content_rect.center());
+        let mouse_pos = super::pointer_pos(&response).unwrap_or(content_rect.center());
         let mouse_x = (mouse_pos.x - content_rect.min.x).max(0.0);
 
         // Calculate max vertical scroll based on number of layers
@@ -5992,7 +6129,8 @@ impl TimelinePane {
         // never also yanks the playhead.
         let cycle_armed = document.cycle_enabled;
         let cycle_lane = Self::cycle_lane_rect(ruler_rect);
-        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        // A tap counts when the finger lifts, when there's no longer a hover position
+        let hover_pos = ui.input(|i| i.pointer.interact_pos());
         let (primary_pressed, primary_down, interact_pos) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
@@ -6702,7 +6840,9 @@ impl PaneRenderer for TimelinePane {
 
         // Render layer header column with clipping
         ui.set_clip_rect(layer_headers_rect.intersect(original_clip_rect));
-        self.render_layer_headers(ui, layer_headers_rect, shared.theme, shared.active_layer_id, shared.focus, &mut shared.pending_actions, document, &context_layers, shared.layer_to_track_map, shared.track_levels, shared.input_level, *shared.playback_time, header_width, shared.is_mobile);
+        let can_switch = lightningbeam_core::webcam::CAN_CHOOSE_CAMERA && shared.camera_count > 1 && !*shared.is_recording;
+        let switch_camera = can_switch.then_some(&mut *shared.switch_camera);
+        self.render_layer_headers(ui, layer_headers_rect, shared.theme, shared.active_layer_id, shared.focus, &mut shared.pending_actions, document, &context_layers, shared.layer_to_track_map, shared.track_levels, shared.input_level, *shared.playback_time, header_width, shared.is_mobile, switch_camera);
 
         // The track area only exists when the pane is wide enough for it. The interaction code
         // further down is naturally inert in headers-only mode, since it all gates on
@@ -7076,6 +7216,10 @@ impl PaneRenderer for TimelinePane {
                             shared.selection.select_only_clip_instance(clip_id);
                         }
                         *shared.focus = lightningbeam_core::selection::FocusSelection::ClipInstances(shared.selection.clip_instances().to_vec());
+                        let layers = document.context_layers(shared.editing_clip_id.as_ref());
+                        for (label, action) in placeholder_actions(&layers, shared.selection, &shared.video_manager.lock().unwrap()) {
+                            items.push((label.into(), action));
+                        }
                         items.push(("Split clip".into(), MenuAction::SplitClip));
                         items.push(("Duplicate clip".into(), MenuAction::DuplicateClip));
                         items.push(("Cut".into(), MenuAction::Cut));
@@ -7226,6 +7370,13 @@ impl PaneRenderer for TimelinePane {
                 None
             });
 
+            let placeholder_items = if has_clip {
+                let layers = document.context_layers(shared.editing_clip_id.as_ref());
+                placeholder_actions(&layers, shared.selection, &shared.video_manager.lock().unwrap())
+            } else {
+                Vec::new()
+            };
+
             let area_id = ui.id().with("clip_context_menu");
             let mut item_clicked = false;
             let area_response = egui::Area::new(area_id)
@@ -7264,6 +7415,16 @@ impl PaneRenderer for TimelinePane {
                             }
                             enabled && response.clicked()
                         };
+
+                        for (label, action) in &placeholder_items {
+                            if menu_item(ui, label, true) {
+                                shared.pending_menu_actions.push(*action);
+                                item_clicked = true;
+                            }
+                        }
+                        if !placeholder_items.is_empty() {
+                            ui.separator();
+                        }
 
                         if menu_item(ui, "Split Clip", split_enabled) {
                             shared.pending_menu_actions.push(crate::menu::MenuAction::SplitClip);

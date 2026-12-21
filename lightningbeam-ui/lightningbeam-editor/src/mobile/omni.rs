@@ -1,8 +1,8 @@
 //! Omnibutton — a floating action button whose radial holds the active layer's drawing tools plus
 //! a "+New" petal (create layers / import / clip ops) and, when there are extra tools, a "⋯ more"
 //! petal that opens a full-tools grid. Tools drive `shared.selected_tool`; create actions dispatch
-//! `MenuAction`s. The radial fans up and to the left, away from the thumb. Pane-internal adds
-//! (nodes/notes/instruments) are handled inside their panes (P6), not here.
+//! `MenuAction`s. The radial fans up and to the left, away from the thumb. While the node
+//! editor is showing, "+" asks it to offer nodes instead (`SharedPaneState::mobile_add`).
 
 use eframe::egui;
 use lightningbeam_core::layer::{AnyLayer, LayerType};
@@ -11,6 +11,7 @@ use lightningbeam_core::tool::Tool;
 
 use super::{icons, MobileState, Palette};
 use crate::menu::MenuAction;
+use crate::panes::MobileAdd;
 use crate::RenderContext;
 
 const FAB_R: f32 = 26.0;
@@ -119,6 +120,16 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
         state.omni_open = false; // no tool radial off-Stage
     }
 
+    // With the node editor showing a track's graph, "+" adds nodes to it. The editor has its own list
+    let nodes_slot = super::STACK.iter().position(|p| *p == super::StackPane::NodeInstrument).unwrap_or(5);
+    let adds_nodes = !state.show_instruments
+        && (state.window_top..state.window_top + state.window_count).contains(&nodes_slot)
+        && rc.shared.active_layer_id.is_some_and(|id| rc.shared.layer_to_track_map.contains_key(&id));
+    if *rc.shared.mobile_add == Some(MobileAdd::Other) {
+        *rc.shared.mobile_add = None;
+        state.omni_create_open = true;
+    }
+
     let fab_center = egui::pos2(region.right() - 18.0 - FAB_R, region.bottom() - 18.0 - FAB_R);
 
     if state.omni_grid_open {
@@ -142,7 +153,7 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
     } else if state.omni_create_open {
         // Create grid.
         let items = create_items(rc);
-        let cells: Vec<Cell> = items
+        let mut cells: Vec<Cell> = items
             .iter()
             .map(|it| Cell {
                 icon: it.1,
@@ -151,16 +162,23 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
                 enabled: it.3,
             })
             .collect();
+        if adds_nodes {
+            cells.push(Cell { icon: icons::VECTOR_SQUARE, label: "Node", selected: false, enabled: true });
+        }
         let (close, clicked) = draw_grid(ui, region, "New", &cells, pal);
         if let Some(i) = clicked {
-            rc.shared.pending_menu_actions.push(items[i].2);
+            match items.get(i) {
+                Some(item) => rc.shared.pending_menu_actions.push(item.2),
+                None => *rc.shared.mobile_add = Some(MobileAdd::Node),
+            }
             close_all(state);
         } else if close {
             close_all(state);
         }
     } else if state.omni_open {
         // Radial: scrim, then tool petals + special petals (more / new).
-        let scrim = ui.interact(region, ui.id().with("mobile_omni_scrim"), egui::Sense::click());
+        // (it senses drags too, or egui would give them to the stage behind it)
+        let scrim = ui.interact(region, ui.id().with("mobile_omni_scrim"), egui::Sense::click_and_drag());
         ui.painter().rect_filled(region, 0.0, pal.scrim);
         if scrim.clicked() {
             state.omni_open = false;
@@ -216,7 +234,7 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
 
     // The FAB itself (on top). Closed → current tool icon; open → ✕.
     let fab_rect = egui::Rect::from_center_size(fab_center, egui::vec2(FAB_R * 2.0, FAB_R * 2.0));
-    let fresp = ui.interact(fab_rect, ui.id().with("mobile_omni_fab"), egui::Sense::click());
+    let fresp = ui.interact(fab_rect, ui.id().with("mobile_omni_fab"), egui::Sense::click_and_drag());
     ui.painter().circle_filled(fab_center, FAB_R, pal.accent);
     let open = state.omni_open || state.omni_grid_open || state.omni_create_open;
     let glyph = if open {
@@ -233,6 +251,8 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
             close_all(state);
         } else if stage_visible {
             state.omni_open = true;
+        } else if adds_nodes {
+            *rc.shared.mobile_add = Some(MobileAdd::Node);
         } else {
             state.omni_create_open = true;
         }
@@ -262,7 +282,7 @@ struct Cell {
 
 /// A modal grid sheet of icon+label cells. Returns (backdrop-tapped, Some(clicked-enabled-index)).
 fn draw_grid(ui: &mut egui::Ui, region: egui::Rect, title: &str, cells: &[Cell], pal: &Palette) -> (bool, Option<usize>) {
-    let scrim = ui.interact(region, ui.id().with(("mobile_omni_gridscrim", title)), egui::Sense::click());
+    let scrim = ui.interact(region, ui.id().with(("mobile_omni_gridscrim", title)), egui::Sense::click_and_drag());
     ui.painter().rect_filled(region, 0.0, pal.scrim);
 
     let panel = region.shrink2(egui::vec2(16.0, 40.0));

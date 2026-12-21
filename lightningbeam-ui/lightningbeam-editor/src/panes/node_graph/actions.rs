@@ -3,6 +3,7 @@
 //! Implements the Action trait for node graph operations, ensuring undo/redo support
 
 use super::backend::BackendNodeId;
+use super::wiring::Wire;
 use lightningbeam_core::action::{Action, BackendContext};
 use lightningbeam_core::document::Document;
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 pub enum NodeGraphAction {
     AddNode(AddNodeAction),
     NodeSet(NodeSetAction),
+    Rewire(RewireAction),
     #[allow(dead_code)]
     MoveNode(MoveNodeAction),
     Connect(ConnectAction),
@@ -40,6 +42,7 @@ impl Action for NodeGraphAction {
         match self {
             NodeGraphAction::AddNode(a) => a.description(),
             NodeGraphAction::NodeSet(a) => a.description(),
+            NodeGraphAction::Rewire(a) => a.description(),
             NodeGraphAction::MoveNode(a) => a.description(),
             NodeGraphAction::Connect(a) => a.description(),
             NodeGraphAction::Disconnect(a) => a.description(),
@@ -55,6 +58,7 @@ impl Action for NodeGraphAction {
         match self {
             NodeGraphAction::AddNode(a) => a.execute_backend(backend, document),
             NodeGraphAction::NodeSet(a) => a.execute_backend(backend, document),
+            NodeGraphAction::Rewire(a) => a.execute_backend(backend, document),
             NodeGraphAction::MoveNode(a) => a.execute_backend(backend, document),
             NodeGraphAction::Connect(a) => a.execute_backend(backend, document),
             NodeGraphAction::Disconnect(a) => a.execute_backend(backend, document),
@@ -70,6 +74,7 @@ impl Action for NodeGraphAction {
         match self {
             NodeGraphAction::AddNode(a) => a.rollback_backend(backend, document),
             NodeGraphAction::NodeSet(a) => a.rollback_backend(backend, document),
+            NodeGraphAction::Rewire(a) => a.rollback_backend(backend, document),
             NodeGraphAction::MoveNode(a) => a.rollback_backend(backend, document),
             NodeGraphAction::Connect(a) => a.rollback_backend(backend, document),
             NodeGraphAction::Disconnect(a) => a.rollback_backend(backend, document),
@@ -245,6 +250,79 @@ impl NodeSetAction {
             _ => return Ok(()),
         };
         Ok(())
+    }
+}
+
+// ============================================================================
+// RewireAction
+// ============================================================================
+
+/// A change of cables, along with the node it makes room for or closes the gap after, if any.
+/// Undone in one step.
+pub struct RewireAction {
+    layer_id: Uuid,
+    voice_allocator_id: Option<u32>,
+    description: &'static str,
+    nodes: Option<NodeSetAction>,
+    /// Cables to remove, and to add
+    cut: Vec<Wire>,
+    join: Vec<Wire>,
+}
+
+impl RewireAction {
+    pub fn new(
+        layer_id: Uuid,
+        voice_allocator_id: Option<u32>,
+        description: &'static str,
+        nodes: Option<NodeSetAction>,
+        cut: Vec<Wire>,
+        join: Vec<Wire>,
+    ) -> Self {
+        Self { layer_id, voice_allocator_id, description, nodes, cut, join }
+    }
+
+    fn description(&self) -> String {
+        self.description.to_string()
+    }
+
+    /// Swap some cables for others. Connecting to an input replaces its cable, so those aren't
+    /// removed first: that would shrink a mixer, which may need the port.
+    pub fn swap_wires(controller: &mut daw_backend::EngineController, track: u32, va: Option<u32>, cut: &[Wire], join: &[Wire]) {
+        for w in cut.iter().filter(|c| !join.iter().any(|j| (j.to, j.to_port) == (c.to, c.to_port))) {
+            match va {
+                Some(va) => controller.graph_disconnect_in_template(track, va, w.from, w.from_port, w.to, w.to_port),
+                None => controller.graph_disconnect(track, w.from, w.from_port, w.to, w.to_port),
+            }
+        }
+        for w in join {
+            match va {
+                Some(va) => controller.graph_connect_in_template(track, va, w.from, w.from_port, w.to, w.to_port),
+                None => controller.graph_connect(track, w.from, w.from_port, w.to, w.to_port),
+            }
+        }
+    }
+
+    fn swap(&self, undo: bool, backend: &mut BackendContext) -> Result<(), String> {
+        let controller = backend.audio_controller.as_mut().ok_or("Audio controller not available")?;
+        let track = *backend.layer_to_track_map.get(&self.layer_id).ok_or("Track not found")?;
+        let (cut, join) = if undo { (&self.join, &self.cut) } else { (&self.cut, &self.join) };
+        Self::swap_wires(controller, track, self.voice_allocator_id, cut, join);
+        Ok(())
+    }
+
+    fn execute_backend(&mut self, backend: &mut BackendContext, document: &Document) -> Result<(), String> {
+        if let Some(nodes) = &mut self.nodes {
+            nodes.execute_backend(backend, document)?;
+        }
+        self.swap(false, backend)
+    }
+
+    fn rollback_backend(&mut self, backend: &mut BackendContext, document: &Document) -> Result<(), String> {
+        self.swap(true, backend)?;
+        match &mut self.nodes {
+            Some(nodes) => nodes.rollback_backend(backend, document),
+            None => Ok(()),
+        }
     }
 }
 

@@ -78,6 +78,21 @@ pub struct WaveformParams {
     pub _pad: [f32; 2],
 }
 
+impl WaveformParams {
+    /// The shader compares these with fragment positions, which are in physical pixels, while egui
+    /// lays out in points. They're the same only at one pixel per point, so convert, as egui's own
+    /// shaders do.
+    fn in_pixels(mut self, pixels_per_point: f32) -> Self {
+        for v in &mut self.clip_rect {
+            *v *= pixels_per_point;
+        }
+        self.clip_start_time *= pixels_per_point; // a screen x, despite the name
+        self.pixels_per_second *= pixels_per_point;
+        self.screen_size = self.screen_size.map(|v| v * pixels_per_point);
+        self
+    }
+}
+
 /// Parameters for the mipgen compute shader
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -685,7 +700,7 @@ impl egui_wgpu::CallbackTrait for WaveformCallback {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        screen_descriptor: &egui_wgpu::ScreenDescriptor,
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
@@ -745,7 +760,8 @@ impl egui_wgpu::CallbackTrait for WaveformCallback {
                     });
                     (buf, bg)
                 });
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(&[self.params]));
+                let params = self.params.in_pixels(screen_descriptor.pixels_per_point);
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&[params]));
             }
         }
 

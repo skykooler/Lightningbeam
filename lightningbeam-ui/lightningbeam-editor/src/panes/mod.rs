@@ -106,14 +106,16 @@ pub fn scroll_pan_delta(ui: &egui::Ui) -> egui::Vec2 {
 
 /// Zoom factor for this frame from pinching or Ctrl/Cmd+scroll (1.0 = no change).
 pub fn scroll_zoom_factor(ui: &egui::Ui) -> f32 {
-    ui.input(|i| {
+    let factor = ui.input(|i| {
         if i.modifiers.ctrl && !i.modifiers.command {
             // macOS: egui only zooms on Cmd, but accept Ctrl as on other platforms
             i.zoom_delta() * (i.smooth_scroll_delta.y / 200.0).exp()
         } else {
             i.zoom_delta()
         }
-    })
+    });
+    // Fingers at the same point have no distance to compare
+    if factor.is_finite() && factor > 0.0 { factor } else { 1.0 }
 }
 
 /// Whether a drag right now should pan the view: Alt+drag, or a middle-button drag.
@@ -340,6 +342,10 @@ pub struct SharedPaneState<'a> {
     pub effect_thumbnails_to_invalidate: &'a mut Vec<Uuid>,
     /// Latest webcam capture frame (None if no camera is active)
     pub webcam_frame: Option<lightningbeam_core::webcam::CaptureFrame>,
+    /// How many cameras there are to choose from, once one has been opened
+    pub camera_count: usize,
+    /// Set to change to the next camera
+    pub switch_camera: &'a mut bool,
     /// Pending webcam recording commands (processed by main.rs after render)
     pub webcam_record_command: &'a mut Option<WebcamRecordCommand>,
     /// Surface texture format for GPU rendering (Rgba8Unorm or Bgra8Unorm depending on platform)
@@ -420,6 +426,16 @@ pub struct SharedPaneState<'a> {
     /// (which fires on long-press) with the items relevant to what was pressed; the mobile shell
     /// renders one persistent popup and dispatches the chosen `MenuAction`. `None` = no menu.
     pub mobile_context_menu: &'a mut Option<MobileContextMenu>,
+    /// What the omnibutton was asked to add, until the pane or menu that offers it picks it up
+    pub mobile_add: &'a mut Option<MobileAdd>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileAdd {
+    /// A node, in the node editor
+    Node,
+    /// Anything else (layers, clips, imports)
+    Other,
 }
 
 /// A mobile long-press context menu: a screen position and a list of `(label, action)` items.
@@ -568,4 +584,10 @@ impl PaneRenderer for PaneInstance {
             PaneInstance::ScriptEditor(p) => p.name(),
         }
     }
+}
+
+/// Where the pointer is on a widget. Unlike `hover_pos`, this also works in the frame when a finger
+/// lifts off a touch screen, which is when drags and strokes end.
+pub fn pointer_pos(response: &egui::Response) -> Option<egui::Pos2> {
+    response.hover_pos().or_else(|| response.ctx.input(|i| i.pointer.interact_pos()))
 }

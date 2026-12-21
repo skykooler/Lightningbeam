@@ -18,6 +18,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// rendering path regardless of GPU capability.
 pub static FORCE_CPU_RENDERER: AtomicBool = AtomicBool::new(false);
 
+/// The stage's antialiasing, as set by `LB_STAGE_AA` (`msaa16`, `msaa8`, `area` or `cpu`, which also
+/// renders on the CPU), for trying them where there's no command line.
+pub fn stage_antialiasing_override() -> Option<&'static str> {
+    static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SETTING.get_or_init(|| std::env::var("LB_STAGE_AA").ok().map(|s| s.to_lowercase())).as_deref()
+}
+
+fn stage_antialiasing(is_cpu_renderer: bool) -> vello::AaConfig {
+    match stage_antialiasing_override() {
+        Some("msaa16") => return vello::AaConfig::Msaa16,
+        Some("msaa8") => return vello::AaConfig::Msaa8,
+        Some("area") => return vello::AaConfig::Area,
+        _ => {}
+    }
+    // On the CPU renderer Msaa16 runs the rasterizer 16× per frame. iPhone GPUs fault and stop
+    // responding when Vello draws vector shapes with MSAA.
+    if is_cpu_renderer || cfg!(target_os = "ios") {
+        vello::AaConfig::Area
+    } else {
+        vello::AaConfig::Msaa16
+    }
+}
+
 /// Upload a tiny-skia `Pixmap` directly to a wgpu texture (no Vello involved).
 /// Used by the CPU render path to bypass `render_to_texture` overhead.
 fn upload_pixmap_to_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, pixmap: &tiny_skia::Pixmap) {
@@ -165,6 +188,109 @@ struct SharedVelloResources {
     gpu_timer: Mutex<Option<crate::gpu_timer::FrameGpuTimer>>,
     /// Per-frame video texture cache (skips re-converting/uploading a static frame).
     video_frame_cache: Mutex<VideoFrameTexCache>,
+    /// Mask of the floating raster selection, kept between frames
+    float_mask: Mutex<FloatMaskCache>,
+}
+
+/// The part of the floating selection that shows, as an R8 texture the size of the float.
+///
+/// Building it visits every pixel of the float, which for a pasted photo is millions, so it's kept
+/// until the selection's shape changes. Moving the selection and float together doesn't change it.
+#[derive(Default)]
+struct FloatMaskCache {
+    built: Option<BuiltFloatMask>,
+}
+
+struct BuiltFloatMask {
+    canvas_id: uuid::Uuid,
+    size: (u32, u32),
+    /// The selection it was built from, and where the float was then
+    selection: lightningbeam_core::selection::RasterSelection,
+    float_pos: (i32, i32),
+    view: wgpu::TextureView,
+}
+
+impl FloatMaskCache {
+    /// `None` when nothing is hidden, so no mask is needed.
+    fn view_for(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        float: Option<&lightningbeam_core::selection::RasterFloatingSelection>,
+        selection: Option<&lightningbeam_core::selection::RasterSelection>,
+    ) -> Option<wgpu::TextureView> {
+        let (Some(float), Some(selection)) = (float, selection) else {
+            self.built = None;
+            return None;
+        };
+        let size = (float.width, float.height);
+        let float_pos = (float.x, float.y);
+        if selection_covers(selection, float_pos, size) {
+            self.built = None;
+            return None;
+        }
+        let reusable = self.built.as_ref().is_some_and(|b| {
+            b.canvas_id == float.canvas_id
+                && b.size == size
+                && selection.is_moved(&b.selection, float_pos.0 - b.float_pos.0, float_pos.1 - b.float_pos.1)
+        });
+        if !reusable {
+            let extent = wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("float_mask_tex"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                &float_mask_pixels(selection, float_pos, size),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0), rows_per_image: Some(size.1) },
+                extent,
+            );
+            self.built = Some(BuiltFloatMask {
+                canvas_id: float.canvas_id,
+                size,
+                selection: selection.clone(),
+                float_pos,
+                view: texture.create_view(&Default::default()),
+            });
+        }
+        self.built.as_ref().map(|b| b.view.clone())
+    }
+}
+
+/// Whether a selection is a rectangle that contains the whole float
+fn selection_covers(
+    selection: &lightningbeam_core::selection::RasterSelection,
+    (x, y): (i32, i32),
+    (w, h): (u32, u32),
+) -> bool {
+    matches!(*selection, lightningbeam_core::selection::RasterSelection::Rect(x0, y0, x1, y1)
+        if x0 <= x && y0 <= y && x1 >= x + w as i32 && y1 >= y + h as i32)
+}
+
+/// 255 for each pixel of the float inside the selection, 0 for the rest
+fn float_mask_pixels(
+    selection: &lightningbeam_core::selection::RasterSelection,
+    (x, y): (i32, i32),
+    (w, h): (u32, u32),
+) -> Vec<u8> {
+    let mut pixels = vec![0u8; w as usize * h as usize];
+    let (x0, y0, x1, y1) = selection.bounding_rect();
+    let columns = (x0 - x).clamp(0, w as i32)..(x1 - x).clamp(0, w as i32);
+    for py in (y0 - y).clamp(0, h as i32)..(y1 - y).clamp(0, h as i32) {
+        for px in columns.clone() {
+            if selection.contains_pixel(x + px, y + py) {
+                pixels[py as usize * w as usize + px as usize] = 255;
+            }
+        }
+    }
+    pixels
 }
 
 /// Per-instance Vello resources (created for each Stage pane)
@@ -435,6 +561,7 @@ impl SharedVelloResources {
             is_cpu_renderer: use_cpu || is_cpu_renderer,
             gpu_timer: Mutex::new(None),
             video_frame_cache: Mutex::new(VideoFrameTexCache::new()),
+            float_mask: Mutex::default(),
         })
     }
 }
@@ -750,8 +877,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         // Prints to stderr when any section exceeds 2 ms, or total > 8 ms.
         let _t_prepare_start = std::time::Instant::now();
 
-        // On the CPU renderer Msaa16 runs the rasterizer 16× per frame; use Area instead.
-        let aa_method = if shared.is_cpu_renderer { vello::AaConfig::Area } else { vello::AaConfig::Msaa16 };
+        let aa_method = stage_antialiasing(shared.is_cpu_renderer);
 
         // Choose rendering path based on HDR compositing flag
         let mut scene = if USE_HDR_COMPOSITING {
@@ -843,12 +969,11 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     if !gpu_brush.canvases.contains_key(&float_sel.canvas_id) {
                         gpu_brush.ensure_canvas(device, float_sel.canvas_id, float_sel.width, float_sel.height);
                         if let Some(canvas) = gpu_brush.canvases.get(&float_sel.canvas_id) {
-                            let pixels = if float_sel.pixels.is_empty() {
-                                vec![0u8; (float_sel.width * float_sel.height * 4) as usize]
+                            if float_sel.pixels.is_empty() {
+                                canvas.upload(queue, &vec![0u8; (float_sel.width * float_sel.height * 4) as usize]);
                             } else {
-                                (*float_sel.pixels).clone()
-                            };
-                            canvas.upload(queue, &pixels);
+                                canvas.upload(queue, &float_sel.pixels);
+                            }
                         }
                     }
                 }
@@ -1115,6 +1240,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             // frames — but only the GPU renderer; the CPU fallback needs software frames.
             if let Ok(mut vm) = shared.video_manager.lock() {
                 vm.set_render_hardware_ok(!shared.is_cpu_renderer);
+                vm.set_preview(true);
             }
 
             let composite_result = if shared.is_cpu_renderer {
@@ -1315,63 +1441,12 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             buffer_pool.release(bg_srgb_handle);
             buffer_pool.release(bg_hdr_handle);
 
-            // Build a float-local R8 selection mask for the float canvas blit.
-            // Computed every frame from raster_selection so it is always correct
-            // (during strokes and during idle move/drag).
-            let float_mask_texture: Option<wgpu::Texture> =
-                if let Some(ref float_sel) = self.ctx.selection.raster_floating {
-                    if let Some(ref sel) = self.ctx.selection.raster_selection {
-                        let fw = float_sel.width;
-                        let fh = float_sel.height;
-                        let fx = float_sel.x;
-                        let fy = float_sel.y;
-                        let mut pixels = vec![0u8; (fw * fh) as usize];
-                        let (x0, y0, x1, y1) = sel.bounding_rect();
-                        let bx0 = (x0 - fx).max(0) as u32;
-                        let by0 = (y0 - fy).max(0) as u32;
-                        let bx1 = ((x1 - fx) as u32).min(fw);
-                        let by1 = ((y1 - fy) as u32).min(fh);
-                        for py in by0..by1 {
-                            for px in bx0..bx1 {
-                                if sel.contains_pixel(fx + px as i32, fy + py as i32) {
-                                    pixels[(py * fw + px) as usize] = 255;
-                                }
-                            }
-                        }
-                        let tex = device.create_texture(&wgpu::TextureDescriptor {
-                            label: Some("float_mask_tex"),
-                            size: wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::R8Unorm,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                            view_formats: &[],
-                        });
-                        queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &pixels,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(fw),
-                                rows_per_image: Some(fh),
-                            },
-                            wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 },
-                        );
-                        Some(tex)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            let float_mask_view: Option<wgpu::TextureView> =
-                float_mask_texture.as_ref().map(|t| t.create_view(&Default::default()));
+            // Selection mask for the float canvas blit, if the selection hides any of the float.
+            let float_mask_view = shared.float_mask.lock().unwrap().view_for(
+                device, queue,
+                self.ctx.selection.raster_floating.as_ref(),
+                self.ctx.selection.raster_selection.as_ref(),
+            );
 
             // Lock effect processor
             let mut effect_processor = shared.effect_processor.lock().unwrap();
@@ -3324,6 +3399,8 @@ pub struct StagePane {
     /// True once an armed double-tap has actually begun dragging (so we suppress the active tool for
     /// the duration of the marquee but NOT for a plain double-tap, which still zooms-to-fit).
     marquee_gesture_active: bool,
+    /// The current press opened a menu, so the selected tool must ignore the rest of it
+    menu_took_press: bool,
     // Unique ID for this stage instance (for Vello resources)
     instance_id: u64,
     // Eyedropper state
@@ -4111,6 +4188,7 @@ impl StagePane {
             last_tap: None,
             marquee_gesture_armed: false,
             marquee_gesture_active: false,
+            menu_took_press: false,
             instance_id,
             pending_eyedropper_sample: None,
             last_viewport_rect: None,
@@ -5627,11 +5705,32 @@ impl StagePane {
         None
     }
 
+    /// Where the caret of the text being edited is, for the system's input method
+    fn text_caret_on_screen(&self, rect: egui::Rect, layer_id: uuid::Uuid, shared: &SharedPaneState) -> Option<egui::Rect> {
+        use lightningbeam_core::layer::AnyLayer;
+        let doc = shared.action_executor.document();
+        let Some(AnyLayer::Text(tl)) = doc.get_layer(&layer_id) else { return None };
+        let (_, caret) = self.text_edit_cursor?;
+        let content = tl.content_at(*shared.playback_time);
+        let (x0, y0, x1, y1) = lightningbeam_core::fonts::caret_geometry(content, tl.box_width as f32, caret.min(content.text.len()))?;
+        let clip = match (shared.editing_parent_layer_id, shared.editing_instance_id) {
+            (Some(parent), Some(instance)) => match doc.get_layer(&parent) {
+                Some(AnyLayer::Vector(vl)) => vl.clip_instances.iter().find(|ci| ci.id == instance).map(|ci| ci.transform.to_affine()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let origin = tl.box_origin.to_vec2();
+        let caret = clip.unwrap_or_default().transform_rect_bbox(vello::kurbo::Rect::new(x0, y0, x1, y1) + origin);
+        let on_screen = |x: f64, y: f64| rect.min + self.pan_offset + egui::vec2(x as f32, y as f32) * self.zoom;
+        Some(egui::Rect::from_min_max(on_screen(caret.x0, caret.y0), on_screen(caret.x1, caret.y1)))
+    }
+
     /// Drive the hybrid in-place text editor: a hidden, focused egui `TextEdit` captures
     /// keystrokes/IME and the caret position; the text + caret are rendered in Vello.
     /// The field is parked far offscreen (`constrain(false)` so egui doesn't clamp it back
     /// on-screen) — invisible and not intercepting pointer events over the text box.
-    fn update_text_editing(&mut self, ui: &mut egui::Ui, shared: &mut SharedPaneState) {
+    fn update_text_editing(&mut self, ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState) {
         use lightningbeam_core::layer::AnyLayer;
         let Some(layer_id) = self.text_edit_layer else { return };
 
@@ -5693,6 +5792,13 @@ impl StagePane {
             let anchor = char_to_byte(&self.text_edit_buffer, cr.secondary.index);
             let focus = char_to_byte(&self.text_edit_buffer, cr.primary.index);
             self.text_edit_cursor = Some((anchor, focus));
+        }
+
+        // The field is off screen, so egui doesn't ask for a keyboard or input method for it
+        if output.response.has_focus() {
+            let caret = self.text_caret_on_screen(rect, layer_id, shared).map_or(rect, |r| r.intersect(rect));
+            let caret = if caret.is_positive() { caret } else { rect };
+            ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: caret, cursor_rect: caret }));
         }
 
         // Live preview: push the buffer into the document text (no undo entry).
@@ -12232,7 +12338,7 @@ impl StagePane {
 
     /// The current pointer position in document/world space, or `None` if the pointer is unknown.
     fn pointer_world(&self, ui: &egui::Ui, rect: egui::Rect) -> Option<vello::kurbo::Point> {
-        let p = ui.input(|i| i.pointer.latest_pos())?;
+        let p = ui.input(|i| i.pointer.interact_pos())?;
         let c = p - rect.min - self.pan_offset;
         Some(vello::kurbo::Point::new(
             (c.x / self.zoom) as f64,
@@ -12435,7 +12541,7 @@ impl StagePane {
         // If processing panics, the panic hook appends this to the saved test case.
         #[cfg(debug_assertions)]
         if !is_replaying {
-            if let Some(mouse_pos) = ui.input(|i| i.pointer.latest_pos()) {
+            if let Some(mouse_pos) = ui.input(|i| i.pointer.interact_pos()) {
                 use lightningbeam_core::test_mode::{SerPoint, TestEventKind};
                 let mouse_canvas_pos = mouse_pos - rect.min;
                 let world_pos_doc = (mouse_canvas_pos - self.pan_offset) / self.zoom;
@@ -12458,7 +12564,7 @@ impl StagePane {
             match shared.tool_state.clone() {
                 ToolState::DraggingSelection { start_mouse, original_positions, .. } => {
                     // Get last known mouse position (will be at edge if offscreen)
-                    if let Some(mouse_pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    if let Some(mouse_pos) = ui.input(|i| i.pointer.interact_pos()) {
                         let mouse_canvas_pos = mouse_pos - rect.min;
                         let world_pos_doc = (mouse_canvas_pos - self.pan_offset) / self.zoom;
                         let world_pos = self.doc_to_clip_local(world_pos_doc, shared);
@@ -12608,7 +12714,7 @@ impl StagePane {
             let alt_held = ui.input(|i| i.modifiers.alt);
             let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift_held = ui.input(|i| i.modifiers.shift);
-            let mouse_pos = response.hover_pos().unwrap_or(rect.center());
+            let mouse_pos = super::pointer_pos(&response).unwrap_or(rect.center());
             let mouse_canvas_pos = mouse_pos - rect.min;
             let world_pos_doc = (mouse_canvas_pos - self.pan_offset) / self.zoom;
             let wp = self.doc_to_clip_local(world_pos_doc, shared);
@@ -12620,7 +12726,7 @@ impl StagePane {
             let alt_held = ui.input(|i| i.modifiers.alt);
             let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let shift_held = ui.input(|i| i.modifiers.shift);
-            let mouse_pos = response.hover_pos().unwrap_or(rect.center());
+            let mouse_pos = super::pointer_pos(&response).unwrap_or(rect.center());
             let mouse_canvas_pos = mouse_pos - rect.min;
             let world_pos_doc = (mouse_canvas_pos - self.pan_offset) / self.zoom;
             let wp = self.doc_to_clip_local(world_pos_doc, shared);
@@ -12655,7 +12761,7 @@ impl StagePane {
         }
 
         // Get mouse position for zoom-to-cursor (needed for pan/zoom handling below)
-        let mouse_pos = response.hover_pos().unwrap_or(rect.center());
+        let mouse_pos = super::pointer_pos(&response).unwrap_or(rect.center());
         let mouse_canvas_pos = mouse_pos - rect.min;
 
         // Set replay override so wrapper methods return synthetic drag state
@@ -12751,6 +12857,12 @@ impl StagePane {
             }
         }
 
+        // A new press is the tool's again. Cleared here rather than on release, because this isn't
+        // reached once a finger has lifted and nothing is hovered.
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.menu_took_press = false;
+        }
+
         // P5 gesture (mobile only): long-press on an object opens its actions menu. In the egui fork
         // `secondary_clicked()` fires on long-press (and right-click) and `context_menu()` opens on
         // the same — so the menu must be attached UNCONDITIONALLY for egui to register it. Desktop
@@ -12808,7 +12920,20 @@ impl StagePane {
             if response.secondary_clicked() {
                 use crate::menu::MenuAction;
                 let mut items: Vec<(String, MenuAction)> = Vec::new();
-                if !shared.selection.clip_instances().is_empty() {
+                let on_raster = shared.active_layer_id
+                    .and_then(|id| shared.action_executor.document().get_layer(&id))
+                    .is_some_and(|l| matches!(l, AnyLayer::Raster(_)));
+                if on_raster && (shared.selection.raster_selection.is_some() || shared.selection.raster_floating.is_some()) {
+                    items.push(("Cut".into(), MenuAction::Cut));
+                    items.push(("Copy".into(), MenuAction::Copy));
+                    items.push(("Paste".into(), MenuAction::Paste));
+                    items.push(("Delete".into(), MenuAction::Delete));
+                    // egui also treats a long press as the start of a drag, which these tools would
+                    // take as a new selection, dropping the one the menu is for.
+                    use lightningbeam_core::tool::Tool;
+                    self.menu_took_press =
+                        matches!(*shared.selected_tool, Tool::Select | Tool::SelectLasso | Tool::MagicWand);
+                } else if !shared.selection.clip_instances().is_empty() {
                     // A clip instance is already a clip — no "convert" here.
                     items.push(("Cut".into(), MenuAction::Cut));
                     items.push(("Copy".into(), MenuAction::Copy));
@@ -12844,7 +12969,7 @@ impl StagePane {
         // tip is still down while panning, so without this the brush would paint as you pan.
         let pen_panning = crate::tablet::active_button_action()
             == Some(crate::config::TabletButtonAction::Pan);
-        if !alt_held && !pen_panning && !self.marquee_gesture_active {
+        if !alt_held && !pen_panning && !self.marquee_gesture_active && !self.menu_took_press {
             use lightningbeam_core::tool::Tool;
 
             // On a shape-tween in-between frame the active vector layer's geometry is an
@@ -13056,7 +13181,7 @@ impl StagePane {
         };
 
         // Get mouse position in world coordinates (clip-local when inside a clip)
-        let mouse_screen_pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
+        let mouse_screen_pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
         let mouse_canvas_pos = mouse_screen_pos - rect.min;
         let mouse_doc_pos = egui::vec2(
             (mouse_canvas_pos.x - self.pan_offset.x) / self.zoom,
@@ -13417,6 +13542,68 @@ impl StagePane {
 }
 
 
+
+impl StagePane {
+    /// Say over videos that haven't arrived yet that they're still loading, so that they don't look frozen
+    fn show_placeholders(&self, ui: &egui::Ui, rect: egui::Rect, shared: &SharedPaneState) {
+        use lightningbeam_core::layer::{AnyLayer, LayerTrait};
+
+        fn find(
+            layers: &[&AnyLayer],
+            document: &lightningbeam_core::document::Document,
+            videos: &lightningbeam_core::video::VideoManager,
+            time: f64,
+            found: &mut Vec<(kurbo::Point, Option<f32>)>,
+        ) {
+            for layer in layers.iter().filter(|layer| layer.visible()) {
+                let AnyLayer::Video(video) = layer else {
+                    find(&layer.children().iter().collect::<Vec<_>>(), document, videos, time, found);
+                    continue;
+                };
+                for instance in &video.clip_instances {
+                    let Some(progress) = videos.placeholder(&instance.clip_id) else { continue };
+                    let Some(clip) = document.video_clips.get(&instance.clip_id) else { continue };
+                    let length = ClipDuration::Seconds(Seconds(clip.duration));
+                    if instance.remap_time(Seconds(time), length, document.tempo_map()).is_some() {
+                        let center = kurbo::Point::new(clip.width / 2.0, clip.height / 2.0);
+                        found.push((instance.transform.to_affine_about_center(center.x, center.y) * center, progress));
+                    }
+                }
+            }
+        }
+
+        let document = shared.action_executor.document();
+        let mut found = Vec::new();
+        let layers = document.context_layers(shared.editing_clip_id.as_ref());
+        find(&layers, document, &shared.video_manager.lock().unwrap(), *shared.playback_time, &mut found);
+
+        let painter = ui.painter_at(rect);
+        for (center, progress) in found {
+            let at = rect.min + self.pan_offset + egui::vec2(center.x as f32, center.y as f32) * self.zoom;
+            let at = rect.shrink2(egui::vec2(80.0, 50.0).min(rect.size() / 2.0)).clamp(at);
+            let text = match progress {
+                Some(done) => {
+                    // A few steps a second look alive without redrawing the stage constantly
+                    const DOTS: usize = 8;
+                    let step = (ui.input(|i| i.time) * 8.0) as usize % DOTS;
+                    for dot in 0..DOTS {
+                        let angle = dot as f32 / DOTS as f32 * std::f32::consts::TAU;
+                        let brightness = 255 - (step + DOTS - dot) % DOTS * 28;
+                        let position = at - egui::vec2(0.0, 14.0) + egui::Vec2::angled(angle) * 13.0;
+                        painter.circle_filled(position, 2.8, egui::Color32::from_white_alpha(brightness as u8));
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(125));
+                    if done > 0.0 { format!("Loading video… {:.0}%", done * 100.0) } else { "Loading video…".to_string() }
+                }
+                None if shared.is_mobile => "Video not loaded\nHold its clip for options".to_string(),
+                None => "Video not loaded\nRight-click its clip for options".to_string(),
+            };
+            let mut text = egui::text::LayoutJob::simple(text, egui::FontId::proportional(15.0), egui::Color32::WHITE, rect.width());
+            text.halign = egui::Align::Center;
+            painter.galley(at + egui::vec2(0.0, 10.0), painter.layout_job(text), egui::Color32::WHITE);
+        }
+    }
+}
 
 impl PaneRenderer for StagePane {
     fn render_header(&mut self, ui: &mut egui::Ui, shared: &mut SharedPaneState) -> bool {
@@ -13799,7 +13986,7 @@ impl PaneRenderer for StagePane {
         self.handle_input(ui, rect, shared);
 
         // Drive the in-place text editor (hidden egui field → Vello caret).
-        self.update_text_editing(ui, shared);
+        self.update_text_editing(ui, rect, shared);
 
         // Handle asset drag-and-drop from Asset Library
         if let Some(dragging) = shared.dragging_asset.clone() {
@@ -14258,6 +14445,8 @@ impl PaneRenderer for StagePane {
 
         ui.painter().add(cb);
 
+        self.show_placeholders(ui, rect, shared);
+
         // Gradient direction arrow overlay for vector gradient drags.
         if matches!(*shared.selected_tool, lightningbeam_core::tool::Tool::Gradient) {
             if let Some(ref gs) = self.vector_gradient_state {
@@ -14652,5 +14841,50 @@ mod skin_integration_tests {
         assert!(empty(px(&out, 100, 27)), "no ghost: {:?}", px(&out, 100, 27));
         // The wrong pivot, (64,32) taken as cel pixels, would put the bar here instead.
         assert!(empty(px(&out, 64, 56)) || !green(px(&out, 64, 56)), "bar must not be at the unshifted pivot");
+    }
+}
+
+#[cfg(test)]
+mod float_mask_tests {
+    use super::*;
+    use lightningbeam_core::selection::{RasterFloatingSelection, RasterSelection};
+
+    #[test]
+    fn a_pasted_image_needs_no_mask() {
+        let size = (40, 30);
+        assert!(selection_covers(&RasterSelection::Rect(5, 6, 45, 36), (5, 6), size));
+        assert!(!selection_covers(&RasterSelection::Rect(5, 6, 44, 36), (5, 6), size));
+        assert!(!selection_covers(&RasterSelection::Lasso(vec![(0, 0), (99, 0), (99, 99)]), (5, 6), size));
+    }
+
+    #[test]
+    fn mask_shows_only_the_selected_part_of_the_float() {
+        // Overlaps the float's right column and hangs off its edge
+        assert_eq!(float_mask_pixels(&RasterSelection::Rect(12, 0, 20, 11), (10, 10), (3, 2)), [0, 0, 255, 0, 0, 0]);
+        // Entirely to the left of it
+        assert_eq!(float_mask_pixels(&RasterSelection::Rect(0, 0, 5, 50), (10, 10), (3, 2)), [0; 6]);
+    }
+
+    #[test]
+    fn mask_is_rebuilt_only_when_the_shape_changes() {
+        let Some((device, queue)) = crate::gpu_brush::gpu_test_support::headless_gpu() else { return };
+        let mut float = RasterFloatingSelection {
+            pixels: Arc::new(vec![]), width: 8, height: 8, x: 0, y: 0,
+            layer_id: uuid::Uuid::new_v4(), time: 0.0,
+            canvas_before: Arc::new(vec![]), canvas_id: uuid::Uuid::new_v4(),
+        };
+        let lasso = |d: i32| RasterSelection::Lasso(vec![(d, d), (d + 8, d), (d, d + 8)]);
+        let mut cache = FloatMaskCache::default();
+        let first = cache.view_for(&device, &queue, Some(&float), Some(&lasso(0)));
+        assert!(first.is_some());
+        // Dragged together
+        (float.x, float.y) = (3, 3);
+        assert_eq!(cache.view_for(&device, &queue, Some(&float), Some(&lasso(3))), first);
+        // The selection alone moved
+        let moved = cache.view_for(&device, &queue, Some(&float), Some(&lasso(4)));
+        assert_ne!(moved, first);
+        // Another float
+        float.canvas_id = uuid::Uuid::new_v4();
+        assert_ne!(cache.view_for(&device, &queue, Some(&float), Some(&lasso(4))), moved);
     }
 }

@@ -369,6 +369,11 @@ pub struct VideoClip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_id: Option<Uuid>,
 
+    /// The video hasn't arrived yet, and this says where it's coming from (on iOS, its identifier in the
+    /// photo library). Until then there's no file, and the size and length are what the source said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+
     /// Folder this clip belongs to (None = root of category)
     #[serde(default)]
     pub folder_id: Option<Uuid>,
@@ -394,8 +399,21 @@ impl VideoClip {
             frame_rate,
             linked_audio_clip_id: None,
             media_id: None,
+            waiting_for: None,
             folder_id: None,
         }
+    }
+
+    /// The video turned out to be at `file_path`, with this size and length. Returns how to scale clips
+    /// placed so far so that they stay the size they are.
+    pub fn arrived(&mut self, file_path: String, width: f64, height: f64, duration: f64, frame_rate: f64) -> (f64, f64) {
+        let scale = if width > 0.0 && height > 0.0 { (self.width / width, self.height / height) } else { (1.0, 1.0) };
+        self.file_path = file_path;
+        (self.width, self.height) = (width, height);
+        self.duration = duration;
+        self.frame_rate = frame_rate;
+        self.waiting_for = None;
+        scale
     }
 }
 

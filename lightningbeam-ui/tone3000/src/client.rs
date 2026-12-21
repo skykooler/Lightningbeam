@@ -99,7 +99,7 @@ impl Client {
         cancel: &AtomicBool,
     ) -> Result<SignIn> {
         // Bind first so a busy port is reported before the user is sent to the browser.
-        let server = LoopbackServer::bind(&self.cfg)?;
+        let mut server = LoopbackServer::bind(&self.cfg)?;
         let pkce = new_pkce();
         let state = random_state();
         open_url(&authorize_url(&self.cfg, &prompt, &state, &pkce.challenge));

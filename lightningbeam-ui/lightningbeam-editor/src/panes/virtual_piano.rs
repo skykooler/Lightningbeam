@@ -7,6 +7,50 @@ use super::{NodePath, PaneRenderer, SharedPaneState};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 
+/// Where the keys are, for finding the one under a finger
+struct KeyGeometry {
+    rect: egui::Rect,
+    visible_start: u8,
+    visible_end: u8,
+    white_key_width: f32,
+    offset_x: f32,
+    black_key_width: f32,
+    black_key_height: f32,
+}
+
+impl KeyGeometry {
+    /// The key at `pos` and its rectangle. Black keys are on top.
+    fn key_at(&self, pos: egui::Pos2) -> Option<(u8, egui::Rect)> {
+        if !self.rect.contains(pos) {
+            return None;
+        }
+        let mut white_keys_before = 0.0;
+        let mut white = None;
+        for note in self.visible_start..=self.visible_end {
+            let left = self.rect.min.x + self.offset_x + white_keys_before * self.white_key_width;
+            if VirtualPianoPane::is_black_key(note) {
+                let key = egui::Rect::from_min_size(
+                    egui::pos2(left - self.black_key_width / 2.0, self.rect.min.y),
+                    egui::vec2(self.black_key_width, self.black_key_height),
+                );
+                if key.contains(pos) {
+                    return Some((note, key));
+                }
+            } else {
+                let key = egui::Rect::from_min_size(
+                    egui::pos2(left, self.rect.min.y),
+                    egui::vec2(self.white_key_width, self.rect.height()),
+                );
+                if white.is_none() && key.contains(pos) {
+                    white = Some((note, key));
+                }
+                white_keys_before += 1.0;
+            }
+        }
+        white
+    }
+}
+
 /// Virtual piano pane state
 pub struct VirtualPianoPane {
     /// White key aspect ratio (height:width) - matches JS version
@@ -19,6 +63,13 @@ pub struct VirtualPianoPane {
     pressed_notes: HashSet<u8>,
     /// Note being held by mouse drag (to prevent retriggering)
     dragging_note: Option<u8>,
+    /// Notes from a press and release in the same frame, and when to stop them, so that they're heard
+    tapped_notes: Vec<(u8, f64)>,
+    /// The note each finger on the keys is playing, by touch ID
+    touch_notes: HashMap<u64, u8>,
+    /// Fingers on the screen, anywhere, by touch ID. While there are any, the keys follow each finger rather than
+    /// the one pointer egui makes from them; a mouse or trackpad works as usual the rest of the time.
+    fingers_down: HashSet<u64>,
     /// Octave offset for keyboard mapping (default: 0 = C4)
     octave_offset: i8,
     /// Tracks which computer keys are held and which MIDI notes they're playing
@@ -78,6 +129,9 @@ impl VirtualPianoPane {
             black_key_height_ratio: 0.62,
             pressed_notes: HashSet::new(),
             dragging_note: None,
+            tapped_notes: Vec::new(),
+            touch_notes: HashMap::new(),
+            fingers_down: HashSet::new(),
             octave_offset: 0, // Center on C4 (MIDI note 60)
             active_key_presses: HashMap::new(),
             keyboard_velocity: 100, // Default MIDI velocity
@@ -176,7 +230,7 @@ impl VirtualPianoPane {
                 egui::pos2(x, rect.min.y),
                 egui::vec2(white_key_width - 1.0, white_key_height),
             );
-            let color = if self.pressed_notes.contains(&note) {
+            let color = if self.pressed_notes.contains(&note) || self.playback_notes.contains(&note) {
                 shared.theme.bg_color(&[".piano-white-key", ".pressed"], ui.ctx(), egui::Color32::from_rgb(100, 150, 255))
             } else {
                 shared.theme.bg_color(&[".piano-white-key"], ui.ctx(), egui::Color32::WHITE)
@@ -208,7 +262,7 @@ impl VirtualPianoPane {
                 egui::pos2(x, rect.min.y),
                 egui::vec2(black_key_width, black_key_height),
             );
-            let color = if self.pressed_notes.contains(&note) {
+            let color = if self.pressed_notes.contains(&note) || self.playback_notes.contains(&note) {
                 shared.theme.bg_color(&[".piano-black-key", ".pressed"], ui.ctx(), egui::Color32::from_rgb(50, 100, 200))
             } else {
                 shared.theme.bg_color(&[".piano-black-key"], ui.ctx(), egui::Color32::BLACK)
@@ -235,6 +289,13 @@ impl VirtualPianoPane {
         let black_key_width = white_key_width * self.black_key_width_ratio;
         let black_key_height = white_key_height * self.black_key_height_ratio;
 
+        let now = ui.input(|i| i.time);
+        let (ended, pending): (Vec<_>, Vec<_>) = self.tapped_notes.drain(..).partition(|&(_, until)| now >= until);
+        self.tapped_notes = pending;
+        for (note, _) in ended {
+            self.release_note(note, shared);
+        }
+
         // If a modal dialog is open, don't process mouse input — just render keys visually.
         // We read raw input (ui.input) which bypasses egui's modal blocking, so we must check manually.
         let modal_active = ui.ctx().memory(|m| m.top_modal_layer().is_some());
@@ -249,6 +310,41 @@ impl VirtualPianoPane {
                     self.send_note_off(note, shared);
                 }
             }
+            for (_, note) in std::mem::take(&mut self.touch_notes) {
+                self.release_note(note, shared);
+            }
+            self.render_keyboard_visual_only(ui, rect, shared, visible_start, visible_end, white_key_width, offset_x, white_key_height, black_key_width, black_key_height);
+            return;
+        }
+
+        // Tell egui the whole keyboard takes touches, even in frames that only draw the keys, so it
+        // can tell whether something else is on top of the keys where a finger lands
+        let keyboard_id = ui.id().with("keyboard");
+        ui.interact(rect, keyboard_id, egui::Sense::click_and_drag());
+
+        let geometry = KeyGeometry {
+            rect, visible_start, visible_end, white_key_width, offset_x, black_key_width, black_key_height,
+        };
+        let touches: Vec<(egui::TouchId, egui::TouchPhase, egui::Pos2)> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match *event {
+                    egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for &(id, phase, _) in &touches {
+            match phase {
+                egui::TouchPhase::Start | egui::TouchPhase::Move => self.fingers_down.insert(id.0),
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => self.fingers_down.remove(&id.0),
+            };
+        }
+        if touches.is_empty() && !ui.input(|i| i.pointer.any_down()) {
+            self.fingers_down.clear(); // in case a touch's end never arrived
+        }
+        if !touches.is_empty() || !self.fingers_down.is_empty() {
+            self.handle_touches(ui, keyboard_id, &touches, &geometry, shared);
             self.render_keyboard_visual_only(ui, rect, shared, visible_start, visible_end, white_key_width, offset_x, white_key_height, black_key_width, black_key_height);
             return;
         }
@@ -256,7 +352,8 @@ impl VirtualPianoPane {
         // Only play notes when the press STARTED on the keyboard, so dragging in from the roll above
         // (mobile) doesn't trigger notes. On desktop the whole pane is the keyboard, so a click here
         // always qualifies.
-        let started_here = ui.input(|i| i.pointer.press_origin().map_or(false, |p| rect.contains(p)));
+        let started_here = ui.input(|i| i.pointer.press_origin())
+            .is_some_and(|p| rect.contains(p) && Self::keys_on_top(ui, keyboard_id, &geometry, p));
 
         // Count white keys before each note for positioning
         let mut white_key_positions: std::collections::HashMap<u8, f32> = std::collections::HashMap::new();
@@ -271,7 +368,7 @@ impl VirtualPianoPane {
         // Check black keys for interaction first (since they render on top and overlap white keys)
         // This prevents white keys underneath from also receiving the click
         let mut black_key_interacted = false;
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
 
         if let Some(pos) = pointer_pos {
             for note in visible_start..=visible_end {
@@ -319,7 +416,7 @@ impl VirtualPianoPane {
 
             // Visual feedback for pressed keys (check both pressed_notes and current pointer state)
             let pointer_over_key = ui.input(|i| {
-                i.pointer.hover_pos().map_or(false, |pos| key_rect.contains(pos))
+                i.pointer.interact_pos().map_or(false, |pos| key_rect.contains(pos))
             });
             let pointer_down = ui.input(|i| i.pointer.primary_down());
             let is_pressed = self.pressed_notes.contains(&note) ||
@@ -345,7 +442,7 @@ impl VirtualPianoPane {
                 // `started_here` so a drag that began on the roll above doesn't start notes.
                 if started_here && pointer_over_key && ui.input(|i| i.pointer.primary_pressed()) {
                     // Calculate velocity based on mouse Y position
-                    let mouse_y = ui.input(|i| i.pointer.hover_pos()).unwrap().y;
+                    let mouse_y = ui.input(|i| i.pointer.interact_pos()).unwrap().y;
                     let velocity = self.calculate_velocity_from_mouse_y(mouse_y, key_rect);
 
                     self.send_note_on(note, velocity, shared);
@@ -356,8 +453,7 @@ impl VirtualPianoPane {
                 // must always release.
                 if ui.input(|i| i.pointer.primary_released()) {
                     if self.dragging_note == Some(note) {
-                        self.send_note_off(note, shared);
-                        self.dragging_note = None;
+                        self.release_dragged_note(note, ui, shared);
                     }
                 }
 
@@ -369,7 +465,7 @@ impl VirtualPianoPane {
                             self.send_note_off(prev_note, shared);
                         }
                         // Start new note with velocity from mouse position
-                        let mouse_y = ui.input(|i| i.pointer.hover_pos()).unwrap().y;
+                        let mouse_y = ui.input(|i| i.pointer.interact_pos()).unwrap().y;
                         let velocity = self.calculate_velocity_from_mouse_y(mouse_y, key_rect);
 
                         self.send_note_on(note, velocity, shared);
@@ -406,7 +502,7 @@ impl VirtualPianoPane {
 
             // Visual feedback for pressed keys (check both pressed_notes and current pointer state)
             let pointer_over_key = ui.input(|i| {
-                i.pointer.hover_pos().map_or(false, |pos| key_rect.contains(pos))
+                i.pointer.interact_pos().map_or(false, |pos| key_rect.contains(pos))
             });
             let pointer_down = ui.input(|i| i.pointer.primary_down());
             let is_pressed = self.pressed_notes.contains(&note) ||
@@ -423,7 +519,7 @@ impl VirtualPianoPane {
             // Mouse down starts note
             if started_here && pointer_over_key && ui.input(|i| i.pointer.primary_pressed()) {
                 // Calculate velocity based on mouse Y position
-                let mouse_y = ui.input(|i| i.pointer.hover_pos()).unwrap().y;
+                let mouse_y = ui.input(|i| i.pointer.interact_pos()).unwrap().y;
                 let velocity = self.calculate_velocity_from_mouse_y(mouse_y, key_rect);
 
                 self.send_note_on(note, velocity, shared);
@@ -433,8 +529,7 @@ impl VirtualPianoPane {
             // Mouse up stops note
             if ui.input(|i| i.pointer.primary_released()) {
                 if self.dragging_note == Some(note) {
-                    self.send_note_off(note, shared);
-                    self.dragging_note = None;
+                    self.release_dragged_note(note, ui, shared);
                 }
             }
 
@@ -445,7 +540,7 @@ impl VirtualPianoPane {
                         self.send_note_off(prev_note, shared);
                     }
                     // Start new note with velocity from mouse position
-                    let mouse_y = ui.input(|i| i.pointer.hover_pos()).unwrap().y;
+                    let mouse_y = ui.input(|i| i.pointer.interact_pos()).unwrap().y;
                     let velocity = self.calculate_velocity_from_mouse_y(mouse_y, key_rect);
 
                     self.send_note_on(note, velocity, shared);
@@ -455,8 +550,96 @@ impl VirtualPianoPane {
         }
     }
 
+    /// Play a note for each finger on the keys. A finger that slides onto another key plays that one
+    /// instead.
+    /// Whether a press at `pos` is for the keys: whether nothing is on top of them there, such as a
+    /// popup or menu, or a button in this layer like the omnibutton. This pane reads raw input, which
+    /// egui doesn't stop at whatever's on top, so it asks egui's own hit test, as egui does for the
+    /// pointer. That way nothing drawn over the keys has to remember to block them.
+    fn keys_on_top(ui: &egui::Ui, keyboard_id: egui::Id, geometry: &KeyGeometry, pos: egui::Pos2) -> bool {
+        let ours = |id: egui::Id| {
+            id == keyboard_id
+                || (geometry.visible_start..=geometry.visible_end)
+                    .any(|note| id == ui.id().with(("white_key", note)) || id == ui.id().with(("black_key", note)))
+        };
+        let hits = ui.ctx().hits_at(pos);
+        ui.ctx().layer_id_at(pos).is_none_or(|layer| layer == ui.layer_id())
+            && [hits.click, hits.drag].iter().flatten().all(|widget| ours(widget.id))
+    }
+
+    fn handle_touches(
+        &mut self,
+        ui: &egui::Ui,
+        keyboard_id: egui::Id,
+        touches: &[(egui::TouchId, egui::TouchPhase, egui::Pos2)],
+        geometry: &KeyGeometry,
+        shared: &mut SharedPaneState,
+    ) {
+        for &(id, phase, pos) in touches {
+            match phase {
+                egui::TouchPhase::Start => {
+                    let on_top = Self::keys_on_top(ui, keyboard_id, geometry, pos);
+                    if let Some((note, key_rect)) = geometry.key_at(pos).filter(|_| on_top) {
+                        let velocity = self.calculate_velocity_from_mouse_y(pos.y, key_rect);
+                        self.send_note_on(note, velocity, shared);
+                        self.touch_notes.insert(id.0, note);
+                    }
+                }
+                egui::TouchPhase::Move => {
+                    let Some(&old) = self.touch_notes.get(&id.0) else { continue };
+                    let Some((note, key_rect)) = geometry.key_at(pos) else { continue };
+                    if note != old {
+                        self.touch_notes.insert(id.0, note);
+                        self.release_note(old, shared);
+                        let velocity = self.calculate_velocity_from_mouse_y(pos.y, key_rect);
+                        self.send_note_on(note, velocity, shared);
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    let Some(note) = self.touch_notes.remove(&id.0) else { continue };
+                    let started_now = touches.iter().any(|&(other, phase, _)| other == id && phase == egui::TouchPhase::Start);
+                    if started_now {
+                        self.stop_later(note, ui);
+                    } else {
+                        self.release_note(note, shared);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop `note`, unless a finger or the pointer is still playing it
+    fn release_note(&mut self, note: u8, shared: &mut SharedPaneState) {
+        let still_held = self.dragging_note == Some(note)
+            || self.touch_notes.values().any(|&held| held == note)
+            || self.tapped_notes.iter().any(|&(tapped, _)| tapped == note);
+        if !still_held {
+            self.send_note_off(note, shared);
+        }
+    }
+
+    /// A note pressed and released in the same frame, as when iOS delivers a touch late: keep it on
+    /// long enough to hear
+    fn stop_later(&mut self, note: u8, ui: &egui::Ui) {
+        const TAP_SECS: f64 = 0.15;
+        self.tapped_notes.push((note, ui.input(|i| i.time) + TAP_SECS));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TAP_SECS));
+    }
+
+    /// The pointer that was playing `note` has let go
+    fn release_dragged_note(&mut self, note: u8, ui: &egui::Ui, shared: &mut SharedPaneState) {
+        self.dragging_note = None;
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.stop_later(note, ui);
+        } else {
+            self.release_note(note, shared);
+        }
+    }
+
     /// Send note-on event to daw-backend
     fn send_note_on(&mut self, note: u8, velocity: u8, shared: &mut SharedPaneState) {
+        // Played again, so it mustn't be stopped early
+        self.tapped_notes.retain(|&(tapped, _)| tapped != note);
         self.pressed_notes.insert(note);
 
         // Get active MIDI layer from shared state
@@ -924,5 +1107,30 @@ impl PaneRenderer for VirtualPianoPane {
 
     fn name(&self) -> &str {
         "Virtual Piano"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_keys_are_found_before_the_white_keys_under_them() {
+        // C4 to E4: three white keys 30 wide, with black keys 18 wide and 60 tall between them
+        let geometry = KeyGeometry {
+            rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(90.0, 100.0)),
+            visible_start: 60,
+            visible_end: 64,
+            white_key_width: 30.0,
+            offset_x: 0.0,
+            black_key_width: 18.0,
+            black_key_height: 60.0,
+        };
+        let note = |x, y| geometry.key_at(egui::pos2(x, y)).map(|(note, _)| note);
+        assert_eq!(note(5.0, 90.0), Some(60)); // C, at the left edge
+        assert_eq!(note(30.0, 20.0), Some(61)); // C#, over the C/D boundary
+        assert_eq!(note(31.0, 80.0), Some(62)); // below C#, so D
+        assert_eq!(note(88.0, 50.0), Some(64)); // E, at the right edge
+        assert_eq!(note(95.0, 50.0), None); // off the keyboard
     }
 }

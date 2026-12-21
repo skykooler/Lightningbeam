@@ -12,6 +12,10 @@ use std::sync::Arc;
 use clap::Parser;
 use uuid::Uuid;
 
+#[macro_use]
+#[path = "../../../daw-backend/src/print.rs"]
+mod print;
+
 mod mobile;
 mod panes;
 use panes::{PaneInstance, PaneRenderer};
@@ -48,6 +52,10 @@ mod export;
 mod preferences;
 
 mod notifications;
+
+mod file_dialog;
+mod placeholders;
+mod system;
 
 mod effect_thumbnails;
 use effect_thumbnails::EffectThumbnailGenerator;
@@ -142,15 +150,23 @@ fn main() -> eframe::Result {
         waveform_threads, num_cpus - waveform_threads);
 
     // Parse command line arguments
-    let args = Args::parse();
+    // Phones don't have a command line, but Xcode passes arguments of its own
+    let args = if cfg!(target_os = "ios") { Args::parse_from([""]) } else { Args::parse() };
 
     if args.cpu_renderer {
         panes::stage::FORCE_CPU_RENDERER.store(true, std::sync::atomic::Ordering::Relaxed);
         println!("⚠️  CPU renderer forced via --cpu-renderer");
     }
+    if let Some(aa) = panes::stage::stage_antialiasing_override() {
+        if aa == "cpu" {
+            panes::stage::FORCE_CPU_RENDERER.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        println!("⚠️  Stage antialiasing set by LB_STAGE_AA: {aa}");
+    }
 
     // Load config to get theme preference
     let config = AppConfig::load();
+    system::apply_audio_settings(config.bluetooth_microphones, config.audio_input.clone());
 
     // Determine theme mode: command-line args override config
     let theme_mode = if args.light {
@@ -201,7 +217,7 @@ fn main() -> eframe::Result {
     // render time on the flag, not on window aspect.
     let initial_size = if mobile::is_mobile_landscape_env() {
         [874.0, 402.0] // iPhone-ish landscape (LB_MOBILE_UI=2)
-    } else if mobile::is_mobile_env() {
+    } else if mobile::is_mobile() {
         [402.0, 874.0] // iPhone-ish portrait
     } else {
         [1920.0, 1080.0]
@@ -300,16 +316,20 @@ fn main() -> eframe::Result {
             } else {
                 format!("{}", info)
             };
+            // First, as collecting the rest can take a while on phones, or fail
+            eprintln!("\n💥 CRASH: {info}\n");
             let backtrace = format!("{}", std::backtrace::Backtrace::force_capture());
             test_mode::TestModeState::record_panic(&panic_snapshot, &pending_event, &is_replaying, &pending_geometry, msg, backtrace, &test_dir);
             default_hook(info);
         }));
     }
 
+    system::before_launch();
     eframe::run_native(
         "Lightningbeam Editor",
         options,
         Box::new(move |cc| {
+            system::init(cc);
             #[cfg(debug_assertions)]
             #[allow(unused_mut)]
             let mut app = EditorApp::new(cc, layouts, theme, test_mode_panic_snapshot_for_app, test_mode_pending_event_for_app, test_mode_is_replaying_for_app, test_mode_pending_geometry_for_app);
@@ -769,6 +789,8 @@ enum FileCommand {
         /// only exists there (paged-out raster frames, …) is copied across. `None` = don't copy.
         copy_media_from: Option<std::path::PathBuf>,
         progress_tx: std::sync::mpsc::Sender<FileProgress>,
+        /// Dropped once the file is written
+        unfinished: system::UnfinishedWork,
     },
     Load {
         path: std::path::PathBuf,
@@ -829,10 +851,15 @@ struct AutosaveState {
     /// Recovery files left over from previous sessions that didn't exit cleanly (newest first),
     /// discovered at startup. Presented to the user as a "recover unsaved work?" prompt.
     leftover_recoveries: Vec<std::path::PathBuf>,
+    /// How much space those take with what they imported, in bytes
+    leftover_size: u64,
     /// Seconds between autosaves while dirty. Defaults to `AUTOSAVE_INTERVAL_SECS`; override with
     /// `LB_AUTOSAVE_SECS` (e.g. `LB_AUTOSAVE_SECS=5`) to make manual testing practical.
     interval_secs: f64,
 }
+
+/// On phones, recovery files refer to media files at least this big rather than containing them
+const RECOVERY_REFERENCE_SIZE: u64 = 8 * 1024 * 1024;
 
 impl AutosaveState {
     fn new() -> Self {
@@ -844,6 +871,9 @@ impl AutosaveState {
             eprintln!("💾 [AUTOSAVE] found {} leftover recovery file(s) from a previous session",
                 leftover_recoveries.len());
         }
+        if let Some(session) = recovery_path.as_deref().and_then(Self::session_id) {
+            file_dialog::start_session(&session, &Self::sessions_with_files());
+        }
         Self {
             recovery_path,
             baseline_epoch: 0,
@@ -851,6 +881,7 @@ impl AutosaveState {
             in_flight: false,
             last_time: None,
             progress_rx: None,
+            leftover_size: Self::size_of(&leftover_recoveries),
             leftover_recoveries,
             interval_secs: std::env::var("LB_AUTOSAVE_SECS")
                 .ok()
@@ -889,6 +920,8 @@ impl AutosaveState {
     /// Delete `recovered-*` files (already-recovered work the user relocated via Save As) older than
     /// a week, so the recovery dir doesn't grow without bound. Best-effort.
     fn gc_old_recovered() {
+        // Unsaved work that began with a recovered file may still need what that one imported
+        let keep_old = file_dialog::SANDBOXED && !Self::find_leftovers(None).is_empty();
         let Some(dir) = Self::recovery_dir() else { return };
         let Some(cutoff) =
             std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(7 * 24 * 3600))
@@ -904,12 +937,56 @@ impl AutosaveState {
             if !is_recovered {
                 continue;
             }
+            if keep_old {
+                continue;
+            }
+            let marker = Self::saved_marker(&p);
+            if marker.exists() {
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(&marker);
+                continue;
+            }
             if let Ok(mtime) = std::fs::metadata(&p).and_then(|m| m.modified()) {
                 if mtime < cutoff {
                     let _ = std::fs::remove_file(&p);
                 }
             }
         }
+    }
+
+    /// The session that a `session-*` or `recovered-*` file is from
+    fn session_id(path: &std::path::Path) -> Option<String> {
+        if path.extension()? != "beam" {
+            return None;
+        }
+        let name = path.file_stem()?.to_str()?;
+        name.strip_prefix("session-").or_else(|| name.strip_prefix("recovered-")).map(str::to_owned)
+    }
+
+    /// The sessions with work in the recovery directory, which may need what they imported
+    fn sessions_with_files() -> Vec<String> {
+        let files = Self::recovery_dir().and_then(|dir| std::fs::read_dir(dir).ok());
+        files.into_iter().flatten().flatten().filter_map(|file| Self::session_id(&file.path())).collect()
+    }
+
+    /// How much space recovery files take with what they imported, in bytes
+    fn size_of(paths: &[std::path::PathBuf]) -> u64 {
+        let imports = |path: &std::path::PathBuf| Self::session_id(path).map_or(0, |id| file_dialog::imports_size(&id));
+        paths.iter().map(|path| std::fs::metadata(path).map_or(0, |m| m.len()) + imports(path)).sum()
+    }
+
+    /// Delete a recovery file and what only it needs
+    fn discard(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        if let Some(session) = Self::session_id(path) {
+            file_dialog::delete_imports(&session);
+        }
+    }
+
+    /// A `recovered-*` file with one of these next to it has been saved elsewhere. It's deleted at the next
+    /// start, as media may still be read from it until then.
+    fn saved_marker(path: &std::path::Path) -> std::path::PathBuf {
+        path.with_extension("saved")
     }
 
     /// The recovery directory (`<data_dir>/recovery`), created if needed.
@@ -989,7 +1066,7 @@ impl FileOperationsWorker {
     fn run(self) {
         while let Ok(command) = self.command_rx.recv() {
             match command {
-                FileCommand::Save { path, document, layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, share_copy, copy_media_from, progress_tx } => {
+                FileCommand::Save { path, document, layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, share_copy, copy_media_from, progress_tx, unfinished: _unfinished } => {
                     self.handle_save(path, document, &layer_to_track_map, large_media_mode, waveform_blobs, thumbnail_snapshot, complete_thumbnail_clips, share_copy, copy_media_from, progress_tx);
                 }
                 FileCommand::Load { path, progress_tx } => {
@@ -1086,9 +1163,17 @@ impl FileOperationsWorker {
         let _ = progress_tx.send(FileProgress::WritingZip);
         let step3_start = std::time::Instant::now();
 
+        // On phones, only recovery files refer to media, and there it's worth it for smaller files too
+        let large_media_threshold = if file_dialog::SANDBOXED {
+            RECOVERY_REFERENCE_SIZE
+        } else {
+            lightningbeam_core::beam_archive::LARGE_MEDIA_THRESHOLD
+        };
         let settings = SaveSettings {
             large_media_mode,
+            large_media_threshold,
             copy_media_from,
+            borrow_media: AutosaveState::is_recovery_path(&path),
         };
         match save_beam(&path, &document, &mut audio_project, audio_pool_entries, layer_to_track_map, &thumbnail_blobs, &settings) {
             Ok(()) => {
@@ -1265,6 +1350,56 @@ struct PendingTakeAppend {
     takes: Vec<lightningbeam_core::clip::AudioTake>,
 }
 
+/// An image from the clipboard: sRGB-encoded premultiplied RGBA
+struct PastedImage {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+impl PastedImage {
+    /// Scaled down to fit in `canvas`, keeping its proportions.
+    fn scaled_to_fit(self, canvas: (u32, u32)) -> Option<Self> {
+        let scale = (canvas.0 as f64 / self.width as f64).min(canvas.1 as f64 / self.height as f64);
+        let fit = |side: u32, limit: u32| ((side as f64 * scale).round() as u32).clamp(1, limit.max(1));
+        let (width, height) = (fit(self.width, canvas.0), fit(self.height, canvas.1));
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(self.width, self.height, self.pixels)?);
+        // Triangle averages everything under each new pixel, and can't overshoot, which would leave
+        // color brighter than its alpha
+        let scaled = image.resize_exact(width, height, image::imageops::FilterType::Triangle);
+        Some(Self { pixels: scaled.into_rgba8().into_raw(), width, height })
+    }
+}
+
+#[cfg(test)]
+mod pasted_image_tests {
+    use super::PastedImage;
+
+    fn scaled(size: (u32, u32), canvas: (u32, u32)) -> PastedImage {
+        let pixels = [90, 60, 30, 120].repeat((size.0 * size.1) as usize);
+        PastedImage { pixels, width: size.0, height: size.1 }.scaled_to_fit(canvas).unwrap()
+    }
+
+    #[test]
+    fn scales_to_the_tighter_side_and_keeps_proportions() {
+        for (size, canvas, expected) in [
+            ((400, 300), (192, 108), (144, 108)), // landscape photo
+            ((300, 400), (192, 108), (81, 108)),  // portrait photo
+            ((400, 50), (200, 100), (200, 25)),   // only too wide
+            ((4000, 1), (100, 100), (100, 1)),    // never vanishes
+        ] {
+            let image = scaled(size, canvas);
+            assert_eq!((image.width, image.height), expected);
+            assert_eq!(image.pixels.len(), (expected.0 * expected.1 * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn flat_color_stays_the_same() {
+        assert!(scaled((64, 48), (20, 20)).pixels.chunks(4).all(|p| p == [90, 60, 30, 120]));
+    }
+}
+
 struct EditorApp {
     layouts: Vec<LayoutDefinition>,
     current_layout_index: usize,
@@ -1282,6 +1417,7 @@ struct EditorApp {
     mobile_state: mobile::MobileState,
     /// Active mobile long-press context menu (set by a pane, rendered by the shell).
     mobile_context_menu: Option<panes::MobileContextMenu>,
+    mobile_add: Option<panes::MobileAdd>,
     /// Shared keyboard octave offset (C4-relative) for the mobile Virtual Piano + Piano Roll.
     keyboard_octave: i8,
     /// Shared horizontal keyboard pan (px) for the mobile keyboard + roll.
@@ -1297,6 +1433,13 @@ struct EditorApp {
     fill_color: egui::Color32, // Fill color for drawing
     stroke_color: egui::Color32, // Stroke color for drawing
     pane_instances: HashMap<NodePath, PaneInstance>, // Pane instances per path
+    /// What to do with files the user is still choosing
+    file_requests: file_dialog::FileRequests<Box<dyn FnOnce(&mut EditorApp, std::path::PathBuf)>>,
+    /// Media files being chosen or on their way
+    imports: Vec<placeholders::Import>,
+    /// Videos that had a placeholder first, whose sound hasn't been placed yet
+    arrived_late: Vec<uuid::Uuid>,
+    keyboard_inset: system::KeyboardInset,
     menu_system: Option<MenuSystem>, // Native menu system for event checking
     pending_view_action: Option<MenuAction>, // Pending view action (zoom, recenter) to be handled by hovered pane
     theme: Theme, // Theme system for colors and dimensions
@@ -1332,6 +1475,11 @@ struct EditorApp {
     pending_graph_loads: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Set by raster select tools when a new interaction requires committing the floating selection
     commit_raster_floating_if_any: bool,
+    /// A pasted image larger than the canvas, while asking whether to scale it
+    oversized_paste: Option<PastedImage>,
+    /// An image being read from the clipboard, and the layer to paste it on
+    #[cfg(target_os = "ios")]
+    incoming_image: Option<(Uuid, std::sync::mpsc::Receiver<Option<PastedImage>>)>,
     /// Set by MenuAction::Group when focus is Nodes — consumed by node graph pane next frame
     pending_node_group: bool,
     /// Set by MenuAction::Ungroup when focus is Nodes — consumed by node graph pane next frame
@@ -1352,6 +1500,12 @@ struct EditorApp {
     webcam: Option<lightningbeam_core::webcam::WebcamCapture>,
     /// Latest polled webcam frame (updated each frame for preview)
     webcam_frame: Option<lightningbeam_core::webcam::CaptureFrame>,
+    /// Cameras to choose from, listed when one is opened
+    cameras: Vec<lightningbeam_core::webcam::CameraDevice>,
+    /// The camera couldn't be used, so don't try again until it's turned off and on
+    camera_failed: bool,
+    /// Change to the next camera (set by timeline)
+    switch_camera: bool,
     /// Pending webcam recording command (set by timeline, processed in update)
     webcam_record_command: Option<panes::WebcamRecordCommand>,
     // Track ID mapping (Document layer UUIDs <-> daw-backend TrackIds)
@@ -1575,6 +1729,7 @@ impl EditorApp {
 
         // Register the bundled Lucide icon font (used by the mobile UI; harmless on desktop).
         mobile::icons::install(&cc.egui_ctx);
+        cc.egui_ctx.on_end_pass("hide unwanted keyboard", std::sync::Arc::new(system::hide_unwanted_keyboard));
 
         // Disable egui's "Unaligned" debug overlay (on by default in debug builds)
         #[cfg(debug_assertions)]
@@ -1706,10 +1861,11 @@ impl EditorApp {
             hovered_divider: None,
             selected_pane: None,
             split_preview_mode: SplitPreviewMode::default(),
-            mobile_ui: mobile::is_mobile_env(),
+            mobile_ui: mobile::is_mobile(),
             mobile_ui_override: None,
             mobile_state: mobile::MobileState::default(),
             mobile_context_menu: None,
+            mobile_add: None,
             keyboard_octave: 0,
             keyboard_pan_x: 0.0,
             open_instrument_browser: false,
@@ -1721,6 +1877,10 @@ impl EditorApp {
             fill_color: egui::Color32::from_rgb(100, 100, 255), // Default blue fill
             stroke_color: egui::Color32::from_rgb(0, 0, 0), // Default black stroke
             pane_instances: HashMap::new(), // Initialize empty, panes created on-demand
+            file_requests: Default::default(),
+            imports: Vec::new(),
+            arrived_late: Vec::new(),
+            keyboard_inset: Default::default(),
             menu_system,
             close_requested: false,
             pending_view_action: None,
@@ -1745,6 +1905,9 @@ impl EditorApp {
             audio_buffer_size: config.audio_buffer_size,
             pending_graph_loads: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             commit_raster_floating_if_any: false,
+            oversized_paste: None,
+            #[cfg(target_os = "ios")]
+            incoming_image: None,
             pending_node_group: false,
             pending_node_ungroup: false,
             pending_node_clipboard: None,
@@ -1757,6 +1920,9 @@ impl EditorApp {
             shared_device: None,
             webcam: None,
             webcam_frame: None,
+            cameras: Vec::new(),
+            camera_failed: false,
+            switch_camera: false,
             webcam_record_command: None,
             layer_to_track_map: HashMap::new(),
             track_to_layer_map: HashMap::new(),
@@ -2139,6 +2305,12 @@ impl EditorApp {
 
     /// Create a new project with the specified focus/layout
     fn create_new_project_with_focus(&mut self, layout_index: usize) {
+        self.create_new_project(layout_index, false);
+    }
+
+    /// A new project for the given focus. For the music focus, `for_recording` starts it with an
+    /// audio track to record onto, rather than a MIDI track to play an instrument on.
+    fn create_new_project(&mut self, layout_index: usize, for_recording: bool) {
         use lightningbeam_core::layer::{AnyLayer, AudioLayer, VectorLayer, VideoLayer};
 
         // Drop the previous project's backend tracks/instruments before building the new one, so a
@@ -2169,8 +2341,8 @@ impl EditorApp {
                 document.root.add_child(AnyLayer::Video(layer))
             }
             2 => {
-                // Music focus -> MIDI AudioLayer
-                let layer = AudioLayer::new_midi("MIDI 1");
+                // Music focus -> an audio track to record onto, or a MIDI track for an instrument
+                let layer = if for_recording { AudioLayer::new_sampled("Audio 1") } else { AudioLayer::new_midi("MIDI 1") };
                 document.root.add_child(AnyLayer::Audio(layer))
             }
             5 => {
@@ -2214,7 +2386,7 @@ impl EditorApp {
         self.focus = lightningbeam_core::selection::FocusSelection::None;
         self.active_layer_id = Some(layer_id);
 
-        // For Music focus, sync the MIDI layer with daw-backend
+        // For Music focus, sync the audio or MIDI layer with daw-backend
         if layout_index == 2 {
             self.sync_audio_layers_to_backend();
         }
@@ -3302,7 +3474,13 @@ impl EditorApp {
             .and_then(|id| self.action_executor.document().get_layer(&id))
             .map_or(false, |l| matches!(l, AnyLayer::Raster(_)));
 
-        let content = self.clipboard_manager.paste().or_else(|| {
+        let content = self.clipboard_manager.paste();
+        #[cfg(target_os = "ios")]
+        if content.is_none() && active_is_raster {
+            self.start_reading_image();
+        }
+        #[cfg(not(target_os = "ios"))]
+        let content = content.or_else(|| {
             if active_is_raster {
                 self.clipboard_manager.try_get_raster_image()
                     .map(|(pixels, width, height)| ClipboardContent::RasterPixels { pixels, width, height })
@@ -3422,53 +3600,153 @@ impl EditorApp {
                 self.pending_note_clipboard = Some(panes::ClipboardOp::Paste);
             }
             ClipboardContent::RasterPixels { pixels, width, height } => {
-                let Some(layer_id) = self.active_layer_id else { return };
-
-                // Commit any pre-existing floating selection FIRST so that
-                // canvas_before captures the fully-composited state (not the
-                // pre-commit state, which would corrupt the undo snapshot).
-                self.commit_raster_floating();
-
-                // Re-borrow the document after commit to get post-commit state.
-                let document = self.action_executor.document();
-                let layer = document.get_layer(&layer_id);
-                let Some(AnyLayer::Raster(rl)) = layer else { return };
-                let Some(kf) = rl.keyframe_at(self.playback_time) else { return };
-
-                // Paste position: top-left of the current raster selection if any,
-                // otherwise the canvas origin.
-                let (paste_x, paste_y) = self.selection.raster_selection
-                    .as_ref()
-                    .map(|s| { let (x0, y0, _, _) = s.bounding_rect(); (x0, y0) })
-                    .unwrap_or((0, 0));
-
-                // Snapshot canvas AFTER commit for correct undo on commit / restore on cancel.
-                let canvas_before = kf.raw_pixels.clone();
-                let canvas_w = kf.width;
-                let canvas_h = kf.height;
-                let _ = kf; // release immutable borrow before taking mutable
-
-                use lightningbeam_core::selection::{RasterFloatingSelection, RasterSelection};
-                self.selection.raster_floating = Some(RasterFloatingSelection {
-                    pixels: std::sync::Arc::new(pixels),
-                    width,
-                    height,
-                    x: paste_x,
-                    y: paste_y,
-                    layer_id,
-                    time: self.playback_time,
-                    canvas_before: std::sync::Arc::new(canvas_before),
-                    canvas_id: uuid::Uuid::new_v4(),
-                });
-                // Update the marquee to show the floating selection bounds.
-                self.selection.raster_selection = Some(RasterSelection::Rect(
-                    paste_x,
-                    paste_y,
-                    paste_x + width as i32,
-                    paste_y + height as i32,
-                ));
-                let _ = (canvas_w, canvas_h); // used only to satisfy borrow checker above
+                self.paste_image(PastedImage { pixels, width, height });
             }
+        }
+    }
+
+    /// Put a pasted image on the active raster layer, first asking what to do if it's too large.
+    fn paste_image(&mut self, image: PastedImage) {
+        let Some((canvas_w, canvas_h)) = self.active_raster_canvas_size() else { return };
+        if image.width > canvas_w || image.height > canvas_h {
+            self.oversized_paste = Some(image);
+        } else {
+            self.float_pasted_image(image, None);
+        }
+    }
+
+    /// Read an image that another app copied, to paste once it arrives. iOS first asks the person to
+    /// allow it, and the app has to keep drawing meanwhile.
+    #[cfg(target_os = "ios")]
+    fn start_reading_image(&mut self) {
+        let Some(layer_id) = self.active_layer_id else { return };
+        if self.incoming_image.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.incoming_image = Some((layer_id, rx));
+        std::thread::spawn(move || {
+            let image = lightningbeam_core::clipboard::read_raster_image();
+            let _ = tx.send(image.map(|(pixels, width, height)| PastedImage { pixels, width, height }));
+            system::request_repaint();
+        });
+    }
+
+    /// Paste the image from `start_reading_image` once it's here, unless its layer isn't active any more.
+    #[cfg(target_os = "ios")]
+    fn finish_reading_image(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((layer_id, rx)) = &self.incoming_image else { return };
+        let (layer_id, received) = (*layer_id, rx.try_recv());
+        if matches!(received, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.incoming_image = None;
+        if let (Ok(Some(image)), true) = (received, self.active_layer_id == Some(layer_id)) {
+            self.paste_image(image);
+        }
+    }
+
+    /// Size of the active raster layer's canvas, if a raster layer is active and has one now
+    fn active_raster_canvas_size(&self) -> Option<(u32, u32)> {
+        use lightningbeam_core::layer::AnyLayer;
+        match self.action_executor.document().get_layer(&self.active_layer_id?)? {
+            AnyLayer::Raster(rl) => rl.keyframe_at(self.playback_time).map(|kf| (kf.width, kf.height)),
+            _ => None,
+        }
+    }
+
+    /// Put a pasted image on the active raster layer as a floating selection. `position` is its top
+    /// left; without one it goes where the current selection is, or in the canvas's corner. Whatever
+    /// is off the canvas is cropped when it's deselected.
+    fn float_pasted_image(&mut self, image: PastedImage, position: Option<(i32, i32)>) {
+        use lightningbeam_core::layer::AnyLayer;
+        use lightningbeam_core::selection::{RasterFloatingSelection, RasterSelection};
+
+        let Some(layer_id) = self.active_layer_id else { return };
+        if self.active_raster_canvas_size().is_none() { return }
+
+        // Commit any pre-existing floating selection FIRST so that canvas_before captures the
+        // fully-composited state (not the pre-commit state, which would corrupt the undo snapshot).
+        self.commit_raster_floating();
+
+        let Some(AnyLayer::Raster(rl)) = self.action_executor.document().get_layer(&layer_id) else { return };
+        let Some(kf) = rl.keyframe_at(self.playback_time) else { return };
+        let canvas_before = kf.raw_pixels.clone();
+
+        let (x, y) = position.unwrap_or_else(|| {
+            self.selection.raster_selection.as_ref().map_or((0, 0), |s| {
+                let (x0, y0, _, _) = s.bounding_rect();
+                (x0, y0)
+            })
+        });
+        let PastedImage { pixels, width, height } = image;
+        self.selection.raster_floating = Some(RasterFloatingSelection {
+            pixels: std::sync::Arc::new(pixels),
+            width,
+            height,
+            x,
+            y,
+            layer_id,
+            time: self.playback_time,
+            canvas_before: std::sync::Arc::new(canvas_before),
+            canvas_id: uuid::Uuid::new_v4(),
+        });
+        // Update the marquee to show the floating selection bounds.
+        self.selection.raster_selection =
+            Some(RasterSelection::Rect(x, y, x + width as i32, y + height as i32));
+    }
+
+    /// Ask what to do with a pasted image that's larger than the canvas.
+    fn render_oversized_paste_prompt(&mut self, ctx: &egui::Context) {
+        let Some(image) = &self.oversized_paste else { return };
+        let Some(canvas) = self.active_raster_canvas_size() else {
+            self.oversized_paste = None;
+            return;
+        };
+
+        enum Choice { Scale, Place, Cancel }
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("oversized_paste_modal")).show(ctx, |ui| {
+            ui.set_width(crate::mobile::dialog_width(ctx, 460.0));
+            ui.heading("Image is larger than the canvas");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "The image is {} × {} and the canvas is {} × {}. At full size, whatever is outside the \
+                 canvas is cropped when you deselect it.",
+                image.width, image.height, canvas.0, canvas.1,
+            ));
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Scale to fit").clicked() {
+                    choice = Some(Choice::Scale);
+                }
+                if ui.button("Place at full size").clicked() {
+                    choice = Some(Choice::Place);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(Choice::Cancel);
+        }
+
+        let Some(choice) = choice else { return };
+        let Some(image) = self.oversized_paste.take() else { return };
+        match choice {
+            Choice::Scale => {
+                if let Some(image) = image.scaled_to_fit(canvas) {
+                    let centered = (
+                        (canvas.0 - image.width) as i32 / 2,
+                        (canvas.1 - image.height) as i32 / 2,
+                    );
+                    self.float_pasted_image(image, Some(centered));
+                }
+            }
+            Choice::Place => self.float_pasted_image(image, None),
+            Choice::Cancel => {}
         }
     }
 
@@ -3701,6 +3979,72 @@ impl EditorApp {
         self.pending_region_cut_base = None;
     }
 
+    /// Do something with a file once the user has chosen it, which on desktops is right away
+    fn when_chosen(
+        &mut self,
+        file: file_dialog::PendingFile,
+        then: impl FnOnce(&mut Self, std::path::PathBuf) + 'static,
+    ) {
+        self.file_requests.push(file, Box::new(then));
+        self.run_file_requests();
+    }
+
+    fn run_file_requests(&mut self) {
+        while let Some((path, then)) = self.file_requests.next() {
+            then(self, path);
+        }
+    }
+
+    /// Import a media file, and add it to the project if `auto_place` is set
+    fn import_file(&mut self, path: std::path::PathBuf, auto_place: bool) {
+        use lightningbeam_core::file_types::*;
+
+        let _import_timer = std::time::Instant::now();
+        // Get extension and detect file type
+        let extension = path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+
+        // SVG imports as a new vector layer (not a placeable asset).
+        let imported_asset = if extension.eq_ignore_ascii_case("svg") {
+            self.import_svg_file(&path);
+            None
+        } else { match get_file_type(extension) {
+            Some(FileType::Image) => {
+                self.last_import_filter = ImportFilter::Images;
+                self.import_image(&path)
+            }
+            Some(FileType::Audio) => {
+                self.last_import_filter = ImportFilter::Audio;
+                self.import_audio(&path)
+            }
+            Some(FileType::Video) => {
+                self.last_import_filter = ImportFilter::Video;
+                self.import_video(&path)
+            }
+            Some(FileType::Midi) => {
+                self.last_import_filter = ImportFilter::Midi;
+                self.import_midi(&path)
+            }
+            Some(FileType::Vector) => None, // handled by the svg intercept above
+            None => {
+                println!("Unsupported file type: {}", extension);
+                None
+            }
+        } };
+
+        eprintln!("[TIMING] import took {:.1}ms", _import_timer.elapsed().as_secs_f64() * 1000.0);
+        // Auto-place if this is "Import" (not "Import to Library")
+        if auto_place {
+            if let Some(asset_info) = imported_asset {
+                let _place_timer = std::time::Instant::now();
+                self.auto_place_asset(asset_info);
+                eprintln!("[TIMING] auto_place took {:.1}ms", _place_timer.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        eprintln!("[TIMING] total import+place took {:.1}ms", _import_timer.elapsed().as_secs_f64() * 1000.0);
+    }
+
     fn handle_menu_action(&mut self, action: MenuAction) {
         match action {
             // File menu
@@ -3713,7 +4057,7 @@ impl EditorApp {
                 // TODO: Implement new window (requires multi-window support)
             }
             MenuAction::Save => {
-                use rfd::FileDialog;
+                use file_dialog::FileDialog;
 
                 // A recovered file has no real home yet — Save behaves as Save As so the work lands
                 // where the user wants, not back in the app data dir.
@@ -3726,17 +4070,15 @@ impl EditorApp {
                     self.save_to_file(path);
                 } else {
                     // No real path (untitled or recovered): fall through to Save As
-                    if let Some(path) = FileDialog::new()
+                    let file = FileDialog::new()
                         .add_filter("Lightningbeam Project", &["beam"])
                         .set_file_name("Untitled.beam")
-                        .save_file()
-                    {
-                        self.save_to_file(path);
-                    }
+                        .save_file();
+                    self.when_chosen(file, |app, path| app.save_to_file(path));
                 }
             }
             MenuAction::SaveAs => {
-                use rfd::FileDialog;
+                use file_dialog::FileDialog;
 
                 let dialog = FileDialog::new()
                     .add_filter("Lightningbeam Project", &["beam"])
@@ -3754,23 +4096,17 @@ impl EditorApp {
                     None => dialog,
                 };
 
-                if let Some(path) = dialog.save_file() {
-                    self.save_to_file(path);
-                }
+                self.when_chosen(dialog.save_file(), |app, path| app.save_to_file(path));
             }
             MenuAction::SaveCopyWithoutTone3000 => {
                 self.save_copy_without_tone3000();
             }
             MenuAction::OpenFile => {
-                use rfd::FileDialog;
-
                 // Pick the file first, then (if there are unsaved changes) prompt to save.
-                if let Some(path) = FileDialog::new()
+                let file = file_dialog::FileDialog::new()
                     .add_filter("Lightningbeam Project", &["beam"])
-                    .pick_file()
-                {
-                    self.request_switch(PendingAction::Open(path));
-                }
+                    .pick_project();
+                self.when_chosen(file, |app, path| app.request_switch(PendingAction::Open(path)));
             }
             MenuAction::OpenRecent(index) => {
                 let recent_files = self.config.get_recent_files();
@@ -3793,7 +4129,7 @@ impl EditorApp {
                 // TODO: Implement auto-placement when auto_place is true
 
                 use lightningbeam_core::file_types::*;
-                use rfd::FileDialog;
+                use file_dialog::FileDialog;
 
                 // Build file filter from extension constants
                 let all_extensions: Vec<&str> = all_supported_extensions();
@@ -3846,57 +4182,13 @@ impl EditorApp {
                     }
                 }
 
-                let file = dialog.pick_file();
-
-                if let Some(path) = file {
-                    let _import_timer = std::time::Instant::now();
-                    // Get extension and detect file type
-                    let extension = path.extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
-
-                    // SVG imports as a new vector layer (not a placeable asset).
-                    let imported_asset = if extension.eq_ignore_ascii_case("svg") {
-                        self.import_svg_file(&path);
-                        None
-                    } else { match get_file_type(extension) {
-                        Some(FileType::Image) => {
-                            self.last_import_filter = ImportFilter::Images;
-                            self.import_image(&path)
-                        }
-                        Some(FileType::Audio) => {
-                            self.last_import_filter = ImportFilter::Audio;
-                            self.import_audio(&path)
-                        }
-                        Some(FileType::Video) => {
-                            self.last_import_filter = ImportFilter::Video;
-                            self.import_video(&path)
-                        }
-                        Some(FileType::Midi) => {
-                            self.last_import_filter = ImportFilter::Midi;
-                            self.import_midi(&path)
-                        }
-                        Some(FileType::Vector) => None, // handled by the svg intercept above
-                        None => {
-                            println!("Unsupported file type: {}", extension);
-                            None
-                        }
-                    } };
-
-                    eprintln!("[TIMING] import took {:.1}ms", _import_timer.elapsed().as_secs_f64() * 1000.0);
-                    // Auto-place if this is "Import" (not "Import to Library")
-                    if auto_place {
-                        if let Some(asset_info) = imported_asset {
-                            let _place_timer = std::time::Instant::now();
-                            self.auto_place_asset(asset_info);
-                            eprintln!("[TIMING] auto_place took {:.1}ms", _place_timer.elapsed().as_secs_f64() * 1000.0);
-                        }
-                    }
-                    eprintln!("[TIMING] total import+place took {:.1}ms", _import_timer.elapsed().as_secs_f64() * 1000.0);
-                }
+                self.import_when_chosen(dialog.pick_file(), auto_place);
             }
             MenuAction::Export => {
                 println!("Menu: Export");
+                if self.export_must_wait() {
+                    return;
+                }
                 let timeline_endpoint = self.action_executor.document().calculate_timeline_endpoint();
                 let project_name = self.current_file_path.as_ref()
                     .and_then(|p| p.file_stem())
@@ -4168,6 +4460,9 @@ impl EditorApp {
             MenuAction::BringToFront => {
                 self.reorder_selected_clips(true);
             }
+            MenuAction::CancelVideoLoad => self.cancel_selected_loads(),
+            MenuAction::LoadVideoAgain => self.load_selected_again(),
+            MenuAction::ChooseVideoFile => self.choose_file_for_selected(),
             MenuAction::SplitClip => {
                 self.split_clips_at_playhead();
             }
@@ -4590,17 +4885,28 @@ impl EditorApp {
             let vm = self.video_manager.lock().unwrap();
             (vm.snapshot_all_thumbnails(), vm.complete_thumbnail_clips())
         };
+        let for_recovery = file_dialog::SANDBOXED && self.autosave.recovery_path.as_ref() == Some(&path);
         FileCommand::Save {
             path,
             document,
             layer_to_track_map: self.layer_to_track_map.clone(),
-            large_media_mode: self.config.large_media_default,
+            large_media_mode: if for_recovery {
+                // Copying a long video would take minutes and as much space again. The imports are kept for
+                // as long as there are recovery files.
+                lightningbeam_core::file_io::LargeMediaMode::Reference
+            } else if file_dialog::SANDBOXED {
+                // Imported files are temporary copies, so there's nothing lasting to refer to
+                lightningbeam_core::file_io::LargeMediaMode::Pack
+            } else {
+                self.config.large_media_default
+            },
             waveform_blobs,
             thumbnail_snapshot,
             complete_thumbnail_clips,
             share_copy: false,
             copy_media_from: None,
             progress_tx,
+            unfinished: system::UnfinishedWork::start(),
         }
     }
 
@@ -4610,7 +4916,7 @@ impl EditorApp {
     /// current file path, the unsaved-changes state or the raster dirty flags — the open project
     /// carries on exactly as it was.
     fn save_copy_without_tone3000(&mut self) {
-        use rfd::FileDialog;
+        use file_dialog::FileDialog;
 
         if self.audio_controller.is_none() || self.share_copy.is_some() {
             return;
@@ -4635,7 +4941,10 @@ impl EditorApp {
             Some(parent) => dialog.set_directory(parent),
             None => dialog,
         };
-        let Some(path) = dialog.save_file() else { return };
+        self.when_chosen(dialog.save_file(), |app, path| app.write_copy_without_tone3000(path));
+    }
+
+    fn write_copy_without_tone3000(&mut self, path: std::path::PathBuf) {
 
         // Never write the stripped copy over the project being edited: that would delete the
         // user's own models from their working file.
@@ -4697,7 +5006,12 @@ impl EditorApp {
 
         // Create progress channel
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-        let command = self.build_save_command(path.clone(), progress_tx);
+        let mut command = self.build_save_command(path.clone(), progress_tx);
+        // Under a new name, bring along media that's only in the current file, such as videos. For a save in
+        // place this does nothing.
+        if let FileCommand::Save { copy_media_from, .. } = &mut command {
+            *copy_media_from = self.current_file_path.clone();
+        }
 
         if let Err(e) = self.file_command_tx.send(command) {
             eprintln!("❌ Failed to send save command: {}", e);
@@ -4718,6 +5032,12 @@ impl EditorApp {
         self.autosave.baseline_epoch = self.action_executor.epoch();
         self.autosave.pending_event = false;
         self.autosave.last_time = None;
+        // Phones end apps without `on_exit`, so don't leave an outdated recovery file behind
+        if file_dialog::SANDBOXED {
+            if let Some(path) = &self.autosave.recovery_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         // A fresh/loaded document also starts unmodified vs. its on-disk form.
         self.saved_epoch = self.action_executor.epoch();
         self.media_modified = false;
@@ -4824,7 +5144,10 @@ impl EditorApp {
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let command = self.build_save_command(recovery_path, tx);
+        let mut command = self.build_save_command(recovery_path, tx);
+        if let FileCommand::Save { copy_media_from, .. } = &mut command {
+            *copy_media_from = self.current_file_path.clone();
+        }
         if self.file_command_tx.send(command).is_err() {
             return;
         }
@@ -4834,6 +5157,96 @@ impl EditorApp {
         self.autosave.pending_event = false;
         self.autosave.last_time = Some(std::time::Instant::now());
         eprintln!("💾 [AUTOSAVE] recovery snapshot dispatched");
+    }
+
+    /// React to a phone suspending the app, or interrupting its audio
+    fn handle_system_events(&mut self) {
+        if system::take_suspending() {
+            self.autosave.last_time = None; // save now rather than when the interval is up
+        }
+        if system::take_suspended() && self.is_playing {
+            self.is_playing = false;
+            if let Some(controller) = &self.audio_controller {
+                controller.lock().unwrap().pause();
+            }
+        }
+        if system::take_audio_interrupted() {
+            if let Some(Err(e)) = self.audio_stream.as_ref().map(|stream| stream.restart()) {
+                eprintln!("❌ Couldn't restart audio: {e}");
+            }
+        }
+    }
+
+    /// Have a camera open while a video layer wants one, and fetch its latest picture
+    fn update_camera(&mut self, ctx: &egui::Context) {
+        use lightningbeam_core::webcam::{self, CameraAccess};
+
+        let wanted = self.action_executor.document().all_layers().iter().any(|layer| {
+            matches!(layer, lightningbeam_core::layer::AnyLayer::Video(v) if v.camera_enabled)
+        });
+        let switch = std::mem::take(&mut self.switch_camera);
+        if !wanted {
+            self.webcam = None;
+            self.webcam_frame = None;
+            self.camera_failed = false;
+            return;
+        }
+        let chosen = |cameras: &[webcam::CameraDevice], id: &Option<String>| {
+            cameras.iter().position(|camera| Some(&camera.path) == id.as_ref()).unwrap_or(0)
+        };
+        if switch && !self.cameras.is_empty() {
+            let next = (chosen(&self.cameras, &self.config.camera) + 1) % self.cameras.len();
+            self.config.camera = Some(self.cameras[next].path.clone());
+            self.config.save();
+            self.webcam = None;
+            self.webcam_frame = None;
+            self.camera_failed = false;
+        }
+
+        if self.webcam.is_none() && !self.camera_failed {
+            match webcam::camera_access() {
+                CameraAccess::NotAsked => webcam::ask_for_camera(system::request_repaint),
+                CameraAccess::Denied => {
+                    self.camera_failed = true;
+                    let settings = if cfg!(target_os = "macos") { "System Settings" } else { "Settings" };
+                    notifications::show_in_app(
+                        "Camera access is off",
+                        &format!("To use it, allow Lightningbeam in {settings} › Privacy & Security › Camera."),
+                    );
+                }
+                CameraAccess::Allowed => {
+                    self.cameras = webcam::list_cameras();
+                    let opened = match self.cameras.get(chosen(&self.cameras, &self.config.camera)) {
+                        Some(device) => webcam::WebcamCapture::open(device),
+                        None => Err("No camera found".to_string()),
+                    };
+                    match opened {
+                        Ok(camera) => self.webcam = Some(camera),
+                        Err(e) => {
+                            eprintln!("[WEBCAM] {e}");
+                            self.camera_failed = true;
+                            notifications::show_in_app("Couldn't open the camera", &e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(webcam) = &mut self.webcam {
+            if let Some(e) = webcam.take_error() {
+                eprintln!("[WEBCAM] {e}");
+                notifications::show_in_app("Couldn't open the camera", &e);
+                self.webcam = None;
+                self.webcam_frame = None;
+                self.camera_failed = true;
+                return;
+            }
+            system::match_camera_to_screen();
+            if let Some(frame) = webcam.poll_frame() {
+                self.webcam_frame = Some(frame.clone());
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(15)); // there'll be another soon
+        }
     }
 
     /// Show the crash-recovery prompt when a previous session left a recovery file behind. Recover
@@ -4846,7 +5259,7 @@ impl EditorApp {
         let path = self.autosave.leftover_recoveries[0].clone();
 
         #[derive(PartialEq)]
-        enum Choice { Recover, Discard, Later }
+        enum Choice { Recover, Discard, DiscardAll, Later }
         let mut choice: Option<Choice> = None;
 
         egui::Modal::new(egui::Id::new("crash_recovery_modal")).show(ctx, |ui| {
@@ -4864,6 +5277,15 @@ impl EditorApp {
                     self.autosave.leftover_recoveries.len()
                 ));
             }
+            // Phones don't have much space, and nowhere else shows what's using it
+            if file_dialog::SANDBOXED {
+                let megabytes = self.autosave.leftover_size as f64 / 1e6;
+                if megabytes >= 100.0 {
+                    ui.add_space(4.0);
+                    let size = if megabytes >= 1000.0 { format!("{:.1} GB", megabytes / 1000.0) } else { format!("{megabytes:.0} MB") };
+                    ui.weak(format!("Keeping this for later uses {size} of storage."));
+                }
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.button("Recover").clicked() {
@@ -4871,6 +5293,9 @@ impl EditorApp {
                 }
                 if ui.button("Discard").clicked() {
                     choice = Some(Choice::Discard);
+                }
+                if self.autosave.leftover_recoveries.len() > 1 && ui.button("Discard All").clicked() {
+                    choice = Some(Choice::DiscardAll);
                 }
                 if ui.button("Later").clicked() {
                     choice = Some(Choice::Later);
@@ -4881,6 +5306,7 @@ impl EditorApp {
         match choice {
             Some(Choice::Recover) => {
                 self.autosave.leftover_recoveries.remove(0);
+                self.autosave.leftover_size = AutosaveState::size_of(&self.autosave.leftover_recoveries);
                 // Rename out of the `session-*` namespace before opening it, so it isn't offered
                 // again next launch — but keep the file, since recovered raster keyframes page in
                 // from it on demand (deleting it would lose paged pixels). It opens as the current
@@ -4897,8 +5323,14 @@ impl EditorApp {
                 self.load_from_file(open_path);
             }
             Some(Choice::Discard) => {
-                let _ = std::fs::remove_file(&path);
+                AutosaveState::discard(&path);
                 self.autosave.leftover_recoveries.remove(0);
+                self.autosave.leftover_size = AutosaveState::size_of(&self.autosave.leftover_recoveries);
+            }
+            Some(Choice::DiscardAll) => {
+                for path in std::mem::take(&mut self.autosave.leftover_recoveries) {
+                    AutosaveState::discard(&path);
+                }
             }
             Some(Choice::Later) => {
                 // Keep the files on disk but stop prompting this session.
@@ -4978,21 +5410,20 @@ impl EditorApp {
                     .current_file_path
                     .clone()
                     .filter(|p| !AutosaveState::is_recovery_path(p));
-                let target = match real_path {
-                    Some(p) => Some(p),
-                    None => rfd::FileDialog::new()
-                        .add_filter("Lightningbeam Project", &["beam"])
-                        .set_file_name("Untitled.beam")
-                        .save_file(),
+                // Run the action once the save completes.
+                let save = |app: &mut Self, path| {
+                    app.after_save = action;
+                    app.save_to_file(path);
                 };
-                match target {
-                    Some(path) => {
-                        // Run the action once the save completes.
-                        self.after_save = action;
-                        self.save_to_file(path);
-                    }
+                match real_path {
+                    Some(path) => save(self, path),
                     None => {
-                        // Save As cancelled → abort, keep the document (still unsaved).
+                        // If this is cancelled, the document stays open and unsaved.
+                        let file = file_dialog::FileDialog::new()
+                            .add_filter("Lightningbeam Project", &["beam"])
+                            .set_file_name("Untitled.beam")
+                            .save_file();
+                        self.when_chosen(file, save);
                     }
                 }
             }
@@ -5455,10 +5886,14 @@ impl EditorApp {
             .document()
             .video_clips
             .values()
-            .map(|c| (c.id, c.media_id, c.file_path.clone()))
+            .map(|c| (c.id, c.media_id, c.file_path.clone(), (c.width as u32, c.height as u32), c.waiting_for.is_some()))
             .collect();
 
-        for (clip_id, media_id, file_path) in videos {
+        for (clip_id, media_id, file_path, (width, height), waiting) in videos {
+            if waiting {
+                self.resume_placeholder(clip_id);
+                continue;
+            }
             // Packed video streams from the container blob; referenced video opens
             // its external file (skip if it's gone).
             let source = match (media_id, &db_path) {
@@ -5480,6 +5915,7 @@ impl EditorApp {
                     eprintln!("⚠️ [APPLY] Failed to load video {}: {}", clip_id, e);
                     continue;
                 }
+                video_mgr.match_saved_size(&clip_id, width, height);
             }
 
             self.spawn_keyframe_index(clip_id);
@@ -5574,7 +6010,7 @@ impl EditorApp {
     /// preference; this only establishes that preference.
     fn note_possible_large_media(&mut self, path: &std::path::Path) {
         use lightningbeam_core::file_io::LargeMediaMode;
-        if self.config.large_media_default != LargeMediaMode::Ask || self.large_media_prompt.is_some() {
+        if file_dialog::SANDBOXED || self.config.large_media_default != LargeMediaMode::Ask || self.large_media_prompt.is_some() {
             return;
         }
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -5696,12 +6132,12 @@ impl EditorApp {
             .to_string();
 
         // Load image to get dimensions
-        match image::open(path) {
-            Ok(img) => {
+        match open_image(path) {
+            Ok((img, turned)) => {
                 let (width, height) = (img.width(), img.height());
 
-                // Read raw file data for embedding
-                let data = match std::fs::read(path) {
+                // Read raw file data for embedding, unless it had to be changed
+                let data = match turned.map_or_else(|| std::fs::read(path), Ok) {
                     Ok(data) => Some(data),
                     Err(e) => {
                         eprintln!("Warning: Could not embed image data: {}", e);
@@ -5900,7 +6336,45 @@ impl EditorApp {
         );
 
         let clip_id = clip.id;
+        if !self.load_imported_video(clip_id, path_str, &metadata, name.clone()) {
+            return None;
+        }
 
+        // Add clip to document
+        let clip_id = self.action_executor.document_mut().add_video_clip(clip);
+
+        println!("Imported video '{}' ({}x{}, {:.2}s @ {:.0}fps) - ID: {}",
+            name,
+            metadata.width,
+            metadata.height,
+            metadata.duration,
+            metadata.fps,
+            clip_id
+        );
+
+        if metadata.has_audio {
+            println!("  Extracting audio track in background...");
+        }
+
+        Some(ImportedAssetInfo {
+            clip_id,
+            clip_type: panes::DragClipType::Video,
+            name,
+            dimensions: Some((metadata.width as f64, metadata.height as f64)),
+            duration: metadata.duration,
+            linked_audio_clip_id: None, // Audio extraction happens async in background thread
+        })
+    }
+
+    /// Get a newly imported video ready to show, and its thumbnails, sound and waveform started in the
+    /// background. Returns whether it could be opened.
+    fn load_imported_video(
+        &mut self,
+        clip_id: uuid::Uuid,
+        path_str: String,
+        metadata: &lightningbeam_core::video::VideoMetadata,
+        name: String,
+    ) -> bool {
         // Load video into VideoManager (without building keyframe index)
         let doc_width = self.action_executor.document().width as u32;
         let doc_height = self.action_executor.document().height as u32;
@@ -5913,7 +6387,7 @@ impl EditorApp {
             doc_height,
         ) {
             eprintln!("Failed to load video '{}': {}", name, e);
-            return None;
+            return false;
         }
         drop(video_mgr);
 
@@ -6019,31 +6493,7 @@ impl EditorApp {
         // displayable as soon as the decoder is registered (above); thumbnails
         // fill in without holding the VideoManager lock during decode.
         self.spawn_thumbnail_generation(clip_id);
-
-        // Add clip to document
-        let clip_id = self.action_executor.document_mut().add_video_clip(clip);
-
-        println!("Imported video '{}' ({}x{}, {:.2}s @ {:.0}fps) - ID: {}",
-            name,
-            metadata.width,
-            metadata.height,
-            metadata.duration,
-            metadata.fps,
-            clip_id
-        );
-
-        if metadata.has_audio {
-            println!("  Extracting audio track in background...");
-        }
-
-        Some(ImportedAssetInfo {
-            clip_id,
-            clip_type: panes::DragClipType::Video,
-            name,
-            dimensions: Some((metadata.width as f64, metadata.height as f64)),
-            duration: metadata.duration,
-            linked_audio_clip_id: None, // Audio extraction happens async in background thread
-        })
+        true
     }
 
     /// Auto-place an imported asset at playhead time
@@ -6245,112 +6695,78 @@ impl EditorApp {
     /// Auto-place extracted audio for a video that was already placed
     fn auto_place_extracted_audio(&mut self, video_clip_id: uuid::Uuid, audio_clip_id: uuid::Uuid) {
         use lightningbeam_core::clip::ClipInstance;
-        use lightningbeam_core::layer::*;
 
-        // Find the video clip instance in the document
-        let document = self.action_executor.document();
-        let mut video_instance_info: Option<(uuid::Uuid, Beats, bool)> = None; // (layer_id, timeline_start [beats], already_in_group)
+        // Usually there's one. But clips can be edited before their video arrives, so by now it may be
+        // split, or on several layers.
+        let instances = placeholders::video_instances(self.action_executor.document(), &video_clip_id);
+        let mut video_layers: Vec<uuid::Uuid> = instances.iter().map(|(layer, _)| *layer).collect();
+        video_layers.dedup();
 
-        // Search root layers for a video clip instance with matching clip_id
-        for layer in &document.root.children {
-            match layer {
-                AnyLayer::Video(video_layer) => {
-                    for instance in &video_layer.clip_instances {
-                        if instance.clip_id == video_clip_id {
-                            video_instance_info = Some((video_layer.layer.id, instance.timeline_start, false));
-                            break;
-                        }
-                    }
-                }
-                AnyLayer::Group(group) => {
-                    for child in &group.children {
-                        if let AnyLayer::Video(video_layer) = child {
-                            for instance in &video_layer.clip_instances {
-                                if instance.clip_id == video_clip_id {
-                                    video_instance_info = Some((video_layer.layer.id, instance.timeline_start, true));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if video_instance_info.is_some() {
-                break;
-            }
-        }
-
-        // If we found a video instance, wrap it in a GroupLayer with a new AudioLayer
-        if let Some((video_layer_id, timeline_start, already_in_group)) = video_instance_info {
-            if already_in_group {
-                // Video is already in a group (shouldn't happen normally, but handle it)
-                println!("   ℹ️ Video already in a group layer, skipping auto-group");
-                return;
-            }
-
-            // Get video name for the group
-            let video_name = self.action_executor.document().video_clips
-                .get(&video_clip_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Video".to_string());
-
-            // Remove the VideoLayer from root
-            let video_layer_opt = {
-                let doc = self.action_executor.document_mut();
-                let idx = doc.root.children.iter().position(|l| l.id() == video_layer_id);
-                idx.map(|i| doc.root.children.remove(i))
-            };
-
-            let Some(video_layer) = video_layer_opt else {
-                eprintln!("❌ Could not find video layer {} in root to move into group", video_layer_id);
-                return;
-            };
-
-            // Create AudioLayer for the extracted audio
-            let audio_layer = AudioLayer::new_sampled("Audio");
-            let audio_layer_id = audio_layer.layer.id;
-
-            // Build GroupLayer containing both
-            let mut group = GroupLayer::new(video_name);
-            group.expanded = false; // start collapsed
-            group.add_child(video_layer);
-            group.add_child(AnyLayer::Audio(audio_layer));
-            let group_id = group.layer.id;
-
-            // Add GroupLayer to root
-            self.action_executor.document_mut().root.add_child(AnyLayer::Group(group));
-
+        for video_layer_id in video_layers {
+            let Some(audio_layer_id) = self.audio_layer_for_video(video_layer_id, video_clip_id) else { continue };
             // Sync backend (creates metatrack for group + audio track as child)
             self.sync_audio_layers_to_backend();
 
-            // Create audio clip instance at same timeline position as video
-            let audio_instance = ClipInstance::new(audio_clip_id)
-                .with_timeline_start(timeline_start);
+            for (_, video) in instances.iter().filter(|(layer, _)| *layer == video_layer_id) {
+                // The same part of the sound as of the video, at the same time
+                let mut audio = ClipInstance::new(audio_clip_id).with_timeline_start(video.timeline_start);
+                audio.timeline_duration = video.timeline_duration;
+                audio.trim_start = video.trim_start;
+                audio.trim_end = video.trim_end;
+                audio.playback_speed = video.playback_speed;
+                audio.loop_before = video.loop_before;
 
-            // Execute audio clip placement with backend sync
-            let audio_action = lightningbeam_core::actions::AddClipInstanceAction::new(
-                audio_layer_id,
-                audio_instance,
-            );
-
-            if let Some(ref controller_arc) = self.audio_controller {
-                let mut controller = controller_arc.lock().unwrap();
-                let mut backend_context = lightningbeam_core::action::BackendContext {
-                    audio_controller: Some(&mut *controller),
-                    layer_to_track_map: &self.layer_to_track_map,
-                    clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
+                let action = lightningbeam_core::actions::AddClipInstanceAction::new(audio_layer_id, audio);
+                let result = if let Some(ref controller_arc) = self.audio_controller {
+                    let mut controller = controller_arc.lock().unwrap();
+                    let mut backend_context = lightningbeam_core::action::BackendContext {
+                        audio_controller: Some(&mut *controller),
+                        layer_to_track_map: &self.layer_to_track_map,
+                        clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
+                    };
+                    self.action_executor.execute_with_backend(Box::new(action), &mut backend_context)
+                } else {
+                    self.action_executor.execute(Box::new(action))
                 };
-
-                if let Err(e) = self.action_executor.execute_with_backend(Box::new(audio_action), &mut backend_context) {
+                if let Err(e) = result {
                     eprintln!("❌ Failed to place extracted audio clip: {}", e);
                 }
-            } else {
-                let _ = self.action_executor.execute(Box::new(audio_action));
             }
-
-            println!("   🔗 Created group layer '{}' with video + audio", group_id);
         }
+        self.arrived_late.retain(|id| *id != video_clip_id);
+    }
+
+    /// The audio layer that goes with a video layer. If there isn't one yet, put the two in a group.
+    fn audio_layer_for_video(&mut self, video_layer_id: uuid::Uuid, video_clip_id: uuid::Uuid) -> Option<uuid::Uuid> {
+        use lightningbeam_core::layer::*;
+
+        let audio_layer = AudioLayer::new_sampled("Audio");
+        let audio_layer_id = audio_layer.layer.id;
+        let parent = find_parent_group_id(self.action_executor.document(), &video_layer_id);
+        let document = self.action_executor.document_mut();
+
+        if let Some(AnyLayer::Group(group)) = parent.and_then(|id| document.get_layer_mut(&id)) {
+            let existing = group.children.iter().find(|layer| {
+                matches!(layer, AnyLayer::Audio(audio) if audio.audio_layer_type == AudioLayerType::Sampled)
+            });
+            if let (Some(audio), 2) = (existing, group.children.len()) {
+                return Some(audio.id());
+            }
+            group.add_child(AnyLayer::Audio(audio_layer));
+            return Some(audio_layer_id);
+        }
+
+        // Not on the timeline itself, but inside a clip
+        let index = document.root.children.iter().position(|l| l.id() == video_layer_id)?;
+        let video_name = document.video_clips.get(&video_clip_id).map_or_else(|| "Video".to_string(), |c| c.name.clone());
+        let video_layer = document.root.children.remove(index);
+        let mut group = GroupLayer::new(video_name);
+        // Start collapsed, unless that would hide clips that have been there to edit for a while
+        group.expanded = self.arrived_late.contains(&video_clip_id);
+        group.add_child(video_layer);
+        group.add_child(AnyLayer::Audio(audio_layer));
+        document.root.children.insert(index, AnyLayer::Group(group));
+        Some(audio_layer_id)
     }
 
     /// Handle audio extraction results from background thread
@@ -6415,13 +6831,14 @@ impl EditorApp {
 impl eframe::App for EditorApp {
     /// Clean shutdown → not a crash → delete this session's recovery file so it isn't offered for
     /// restore on the next launch. (If we crash instead, `on_exit` never runs and the file remains.)
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         if let Some(path) = self.autosave.recovery_path.take() {
             let _ = std::fs::remove_file(&path);
         }
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.keyboard_inset.apply(raw_input);
         self.tablet.poll(ctx, raw_input, self.selected_tool);
 
         // Pressure and tilt are now in the global AtomicU32 cells (tablet::current_pressure /
@@ -6440,6 +6857,10 @@ impl eframe::App for EditorApp {
             mobile::apply_touch_style(ctx);
         }
 
+        self.run_file_requests();
+        self.run_imports();
+        self.handle_system_events();
+
         // Background crash-recovery autosave (cheap early-out unless dirty + interval elapsed).
         self.maybe_autosave(ctx);
         self.poll_share_copy();
@@ -6454,6 +6875,9 @@ impl eframe::App for EditorApp {
         }
         // Offer to restore a previous session's unsaved work (if a recovery file was left behind).
         self.render_recovery_prompt(ctx);
+        #[cfg(target_os = "ios")]
+        self.finish_reading_image();
+        self.render_oversized_paste_prompt(ctx);
         // Prompt to save unsaved changes before switching files (New / Open / Open Recent).
         self.render_unsaved_prompt(ctx);
 
@@ -6590,39 +7014,7 @@ impl eframe::App for EditorApp {
             self.audio_pools_with_new_waveforms.insert(pool_index);
         }
 
-        // Webcam management: open/close based on camera_enabled layers, poll frames
-        {
-            let any_camera_enabled = self.action_executor.document().all_layers().iter().any(|layer| {
-                matches!(layer, lightningbeam_core::layer::AnyLayer::Video(v) if v.camera_enabled)
-            });
-
-            if any_camera_enabled && self.webcam.is_none() {
-                // Try to open the default camera
-                if let Some(device) = lightningbeam_core::webcam::default_camera() {
-                    match lightningbeam_core::webcam::WebcamCapture::open(&device) {
-                        Ok(cam) => {
-                            eprintln!("[WEBCAM] Opened camera: {}", device.name);
-                            self.webcam = Some(cam);
-                        }
-                        Err(e) => {
-                            eprintln!("[WEBCAM] Failed to open camera: {}", e);
-                        }
-                    }
-                }
-            } else if !any_camera_enabled && self.webcam.is_some() {
-                eprintln!("[WEBCAM] Closing camera (no layers with camera enabled)");
-                self.webcam = None;
-                self.webcam_frame = None;
-            }
-
-            // Poll latest frame from webcam
-            if let Some(webcam) = &mut self.webcam {
-                if let Some(frame) = webcam.poll_frame() {
-                    self.webcam_frame = Some(frame.clone());
-                    ctx.request_repaint(); // Keep repainting while camera is active
-                }
-            }
-        }
+        self.update_camera(ctx);
 
         // Check for native menu events (macOS)
         #[cfg(target_os = "macos")]
@@ -6713,7 +7105,16 @@ impl eframe::App for EditorApp {
                         match progress {
                             FileProgress::Done => {
                                 println!("✅ Save complete!");
-                                self.current_file_path = Some(path.clone());
+                                let previous = self.current_file_path.replace(path.clone());
+                                if file_dialog::SANDBOXED {
+                                    if let Some(recovered) = previous.filter(|p| p != path && AutosaveState::is_recovery_path(p)) {
+                                        let _ = std::fs::write(AutosaveState::saved_marker(&recovered), "");
+                                    }
+                                    // Phones end apps without `on_exit`, so don't leave an outdated one behind
+                                    if let Some(recovery) = self.autosave.recovery_path.as_ref().filter(|_| !self.autosave.in_flight) {
+                                        let _ = std::fs::remove_file(recovery);
+                                    }
+                                }
                                 // Manual save persisted everything to the user's file → no unsaved
                                 // work to recover; rebase the autosave epoch so it stays quiet until
                                 // the next real edit. (Inlined rather than reset_autosave_baseline()
@@ -8031,6 +8432,7 @@ impl eframe::App for EditorApp {
 
                         // Send desktop notification (fire-and-forget; never blocks the UI)
                         notifications::notify_export_complete(output_path);
+                        file_dialog::offer_export(output_path);
                     }
                     lightningbeam_core::export::ExportProgress::Error { ref message } => {
                         eprintln!("❌ Export error: {}", message);
@@ -8101,6 +8503,11 @@ impl eframe::App for EditorApp {
                     }
                 }
             });
+        }
+
+        if self.mobile_active() {
+            mobile::banner::show(ctx, &self.theme, &self.transfers_on_stage());
+            mobile::text_menu::show(ctx);
         }
 
         // Render start screen or editor based on app mode
@@ -8324,44 +8731,36 @@ impl eframe::App for EditorApp {
             // Process webcam recording commands from timeline
             if let Some(cmd) = self.webcam_record_command.take() {
                 match cmd {
-                    panes::WebcamRecordCommand::Start { .. } => {
-                        // Ensure webcam is open
-                        if self.webcam.is_none() {
-                            if let Some(device) = lightningbeam_core::webcam::default_camera() {
-                                match lightningbeam_core::webcam::WebcamCapture::open(&device) {
-                                    Ok(cam) => {
-                                        eprintln!("[WEBCAM] Opened camera for recording: {}", device.name);
-                                        self.webcam = Some(cam);
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[WEBCAM] Failed to open camera for recording: {}", e);
-                                    }
-                                }
+                    panes::WebcamRecordCommand::Start { layer_id } => {
+                        // Beside the project, or somewhere temporary until it has a place
+                        let recording_dir = file_dialog::recordings_dir().unwrap_or_else(|| {
+                            match self.current_file_path.as_deref().and_then(|file| file.parent()) {
+                                Some(dir) => dir.to_path_buf(),
+                                None => std::env::temp_dir(),
                             }
-                        }
-                        if let Some(webcam) = &mut self.webcam {
-                            // Generate output path in project directory or temp
-                            let recording_dir = if let Some(ref file_path) = self.current_file_path {
-                                file_path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()
-                            } else {
-                                std::env::temp_dir()
-                            };
-                            let timestamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            let codec = lightningbeam_core::webcam::RecordingCodec::H264; // TODO: read from preferences
-                            let ext = match codec {
-                                lightningbeam_core::webcam::RecordingCodec::H264 => "mp4",
-                                lightningbeam_core::webcam::RecordingCodec::Lossless => "mkv",
-                            };
-                            let recording_path = recording_dir.join(format!("webcam_recording_{}.{}", timestamp, ext));
-                            match webcam.start_recording(recording_path, codec) {
-                                Ok(()) => {
-                                    eprintln!("[WEBCAM] Recording started");
-                                }
-                                Err(e) => {
-                                    eprintln!("[WEBCAM] Failed to start recording: {}", e);
+                        });
+                        let timestamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let codec = lightningbeam_core::webcam::RecordingCodec::H264; // TODO: read from preferences
+                        let ext = match codec {
+                            lightningbeam_core::webcam::RecordingCodec::H264 => "mp4",
+                            lightningbeam_core::webcam::RecordingCodec::Lossless => "mkv",
+                        };
+                        let recording_path = recording_dir.join(format!("webcam_recording_{}.{}", timestamp, ext));
+                        let started = match &mut self.webcam {
+                            Some(webcam) => webcam.start_recording(recording_path, codec),
+                            None => Err("The camera isn't on".to_string()),
+                        };
+                        match started {
+                            Ok(()) => eprintln!("[WEBCAM] Recording started"),
+                            Err(e) => {
+                                eprintln!("[WEBCAM] Failed to start recording: {}", e);
+                                notifications::show_in_app("Couldn't record from the camera", &e);
+                                self.recording_layer_ids.retain(|id| *id != layer_id);
+                                if self.recording_layer_ids.is_empty() {
+                                    self.is_recording = false;
                                 }
                             }
                         }
@@ -8402,6 +8801,7 @@ impl eframe::App for EditorApp {
                                                     frame_rate: info.fps,
                                                     linked_audio_clip_id: None,
                                                     media_id: None,
+                                                    waiting_for: None,
                                                     folder_id: None,
                                                 };
                                                 let clip_id = clip.id;
@@ -8579,12 +8979,14 @@ impl eframe::App for EditorApp {
             }
         }
 
+        // In a text field, copy and paste are for its text, which the field handles itself
+        let editing_text = mobile::text_menu::text_field_focused(ctx);
         ctx.input(|i| {
             // Handle clipboard events (Ctrl+C/X/V) — winit converts these to
             // Event::Copy/Cut/Paste instead of regular key events, so
             // check_shortcuts won't see them via key_pressed().
-            let mut clipboard_handled = false;
-            for event in &i.events {
+            let mut clipboard_handled = editing_text;
+            for event in i.events.iter().filter(|_| !editing_text) {
                 match event {
                     egui::Event::Copy => {
                         self.handle_menu_action(MenuAction::Copy);
@@ -8805,6 +9207,7 @@ impl EditorApp {
                     open_instrument_browser: &mut self.open_instrument_browser,
                     pending_record_toggle: &mut self.pending_record_toggle,
                     mobile_context_menu: &mut self.mobile_context_menu,
+                    mobile_add: &mut self.mobile_add,
                     container_path: self.current_file_path.clone(),
                     onion: {
                         // Onion skinning is disabled during playback.
@@ -8876,6 +9279,8 @@ impl EditorApp {
                         .unwrap_or(&scratch.empty_thumbnail_cache),
                     effect_thumbnails_to_invalidate: &mut self.effect_thumbnails_to_invalidate,
                     webcam_frame: self.webcam_frame.clone(),
+                    camera_count: self.cameras.len(),
+                    switch_camera: &mut self.switch_camera,
                     webcam_record_command: &mut self.webcam_record_command,
                     target_format: self.target_format,
                     pending_menu_actions: &mut scratch.pending_menu_actions,
@@ -8918,6 +9323,29 @@ impl EditorApp {
 
 /// Find which GroupLayer (if any) contains the given layer as a direct child.
 /// Returns None if the layer is at document root level.
+/// Open an image the right way up. Phones save photos sideways and note it in the file, which nothing else
+/// here looks at, so for those this also gives a new file that's upright.
+fn open_image(path: &std::path::Path) -> image::ImageResult<(image::DynamicImage, Option<Vec<u8>>)> {
+    use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    if orientation == Orientation::NoTransforms {
+        return Ok((image, None));
+    }
+    image.apply_orientation(orientation);
+    let mut file = std::io::Cursor::new(Vec::new());
+    if jpeg {
+        image.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95))?;
+    } else {
+        image.write_to(&mut file, ImageFormat::Png)?;
+    }
+    Ok((image, Some(file.into_inner())))
+}
+
 fn find_parent_group_id(doc: &lightningbeam_core::document::Document, layer_id: &uuid::Uuid) -> Option<uuid::Uuid> {
     fn search_children(children: &[lightningbeam_core::layer::AnyLayer], target: &uuid::Uuid) -> Option<uuid::Uuid> {
         for child in children {
@@ -9805,5 +10233,35 @@ where
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod open_image_tests {
+    use super::open_image;
+
+    #[test]
+    fn photos_noted_as_sideways_are_opened_upright() {
+        // Red on the left
+        let image = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb(if x < 32 { [255, 0, 0] } else { [0, 0, 255] }));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let jpeg = jpeg.into_inner();
+        let path = std::env::temp_dir().join(format!("lb_photo_{}.jpg", std::process::id()));
+
+        std::fs::write(&path, &jpeg).unwrap();
+        let (upright, changed) = open_image(&path).unwrap();
+        assert_eq!((upright.width(), upright.height(), changed), (64, 32, None));
+
+        // An EXIF header with just an orientation: turn a quarter clockwise
+        let mut exif = b"\xff\xe1\x00\x22Exif\0\0MM\x00\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        exif.splice(0..0, jpeg[..2].iter().copied());
+        exif.extend_from_slice(&jpeg[2..]);
+        std::fs::write(&path, &exif).unwrap();
+        let (_, changed) = open_image(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let upright = image::load_from_memory(&changed.expect("a new file")).unwrap().to_rgb8();
+        assert_eq!(upright.dimensions(), (32, 64));
+        assert!(upright.get_pixel(16, 5)[0] > 200 && upright.get_pixel(16, 60)[2] > 200);
     }
 }

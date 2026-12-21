@@ -12,6 +12,19 @@ fn main() {
         bundle_windows_dlls();
     }
 
+    if target_os == "ios" {
+        // What our static FFmpeg uses
+        for framework in ["AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "Security", "VideoToolbox"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        if env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim") {
+            // The Simulator reads entitlements from here instead of the signature
+            let file = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../packaging/ios/Simulator.entitlements");
+            println!("cargo:rerun-if-changed={}", file.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__entitlements,{}", file.display());
+        }
+    }
+
     if target_os != "linux" {
         return;
     }

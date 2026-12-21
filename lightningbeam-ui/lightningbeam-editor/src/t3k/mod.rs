@@ -7,8 +7,9 @@
 //! * creator and license travel with every downloaded model (the `.json` sidecar);
 //! * downloads and thumbnails are deleted on request when the user signs out.
 //!
-//! Mobile: the window has a full-screen touch layout, but it has NOT been tested on a mobile
-//! build. Sign-in uses a loopback redirect, which is also untested on mobile.
+//! Mobile: the window has a full-screen touch layout. On iOS the sign-in page opens in a sheet over
+//! the app, because an app that's sent to the background to show Safari can't answer the loopback
+//! redirect. Tokens are in the Keychain there.
 
 mod logo;
 mod thumbs;
@@ -29,12 +30,14 @@ pub fn client() -> Arc<tone3000::Client> {
     static CLIENT: OnceLock<Arc<tone3000::Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            let path = tone3000::default_token_path()
-                .unwrap_or_else(|| std::env::temp_dir().join("lightningbeam-tone3000-tokens.json"));
-            Arc::new(tone3000::Client::new(
-                tone3000::Config::lightningbeam(),
-                tone3000::TokenStore::new(path),
-            ))
+            #[cfg(target_os = "ios")]
+            let store = tone3000::TokenStore::keychain();
+            #[cfg(not(target_os = "ios"))]
+            let store = tone3000::TokenStore::new(
+                tone3000::default_token_path()
+                    .unwrap_or_else(|| std::env::temp_dir().join("lightningbeam-tone3000-tokens.json")),
+            );
+            Arc::new(tone3000::Client::new(tone3000::Config::lightningbeam(), store))
         })
         .clone()
 }

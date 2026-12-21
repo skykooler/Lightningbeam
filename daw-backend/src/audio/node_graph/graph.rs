@@ -214,14 +214,14 @@ impl AudioGraph {
         to: NodeIndex,
         to_port: usize,
     ) {
-        let mut did_remove = false;
-        if let Some(edge_idx) = self.graph.find_edge(from, to) {
-            let conn = &self.graph[edge_idx];
-            if conn.from_port == from_port && conn.to_port == to_port {
-                self.graph.remove_edge(edge_idx);
-                self.topo_cache = None;
-                did_remove = true;
-            }
+        // Two nodes can have several connections between them
+        let edge = self.graph.edges_directed(to, petgraph::Direction::Incoming)
+            .find(|e| e.source() == from && e.weight().from_port == from_port && e.weight().to_port == to_port)
+            .map(|e| e.id());
+        let did_remove = edge.is_some();
+        if let Some(edge) = edge {
+            self.graph.remove_edge(edge);
+            self.topo_cache = None;
         }
 
         // Shrink MixerNode back to n_remaining + 1 spare after a disconnect
@@ -476,20 +476,24 @@ impl AudioGraph {
     }
 
     /// Process the graph and produce audio output
-    pub fn process(&mut self, output_buffer: &mut [f32], midi_events: &[MidiEvent], playback_time: Beats) {
+    pub fn process(&mut self, output_buffer: &mut [f32], midi_events: &[MidiEvent], playback_time: Beats, playing: bool) {
         // Update playback time
         self.playback_time = playback_time;
 
         // Update playback time for all time-dependent nodes before processing
-        use super::nodes::{ArpeggiatorNode, AutomationInputNode, BeatNode};
+        use super::nodes::{ArpeggiatorNode, AutomationInputNode, BeatNode, SequencerNode, VoiceAllocatorNode};
         for node in self.graph.node_weights_mut() {
             if let Some(auto_node) = node.node.as_any_mut().downcast_mut::<AutomationInputNode>() {
                 auto_node.set_playback_time(playback_time);
                 auto_node.set_bpm(self.bpm as f64);
             } else if let Some(beat_node) = node.node.as_any_mut().downcast_mut::<BeatNode>() {
-                beat_node.sync(playback_time, self.bpm, self.beats_per_bar);
+                beat_node.sync(playback_time, self.bpm, self.beats_per_bar, playing);
+            } else if let Some(sequencer) = node.node.as_any_mut().downcast_mut::<SequencerNode>() {
+                sequencer.sync(playing);
+            } else if let Some(voices) = node.node.as_any_mut().downcast_mut::<VoiceAllocatorNode>() {
+                voices.sync(playback_time, self.bpm, self.beats_per_bar, playing);
             } else if let Some(arp_node) = node.node.as_any_mut().downcast_mut::<ArpeggiatorNode>() {
-                arp_node.sync(playback_time, self.bpm);
+                arp_node.sync(playback_time, self.bpm, playing);
             }
         }
 
@@ -1778,7 +1782,7 @@ mod node_fragment_tests {
         wire(&mut g, input, 0, arp, 0);
         wire(&mut g, arp, 2, cv, 0);
         let mut out = vec![0.0; SIZE];
-        g.process(&mut out, &[MidiEvent::note_on(Beats::ZERO, 0, 81, 100)], Beats::ZERO);
+        g.process(&mut out, &[MidiEvent::note_on(Beats::ZERO, 0, 81, 100)], Beats::ZERO, false);
         let gate = &g.get_graph_node(NodeIndex::new(cv as usize)).unwrap().output_buffers[1];
         assert_eq!(gate[10], 1.0);
         assert!(g.connect(NodeIndex::new(0), 0, NodeIndex::new(arp as usize), 1).is_err());
@@ -1801,7 +1805,7 @@ mod node_fragment_tests {
             let mut notes = 0;
             for block in 0..187 {
                 let time = if playing { (block * SIZE) as f64 / RATE as f64 * bpm as f64 / 60.0 } else { 0.0 };
-                g.process(&mut vec![0.0; SIZE * 2], if block == 0 { &chord } else { &[] }, Beats(time));
+                g.process(&mut vec![0.0; SIZE * 2], if block == 0 { &chord } else { &[] }, Beats(time), playing);
                 let node = g.get_graph_node(NodeIndex::new(arp as usize)).unwrap();
                 notes += node.midi_output_buffers[0].iter().filter(|e| e.is_note_on()).count();
             }
@@ -1840,7 +1844,7 @@ mod node_fragment_tests {
                 let (mut pitches, mut attacks, mut level, mut rising) = (Vec::new(), 0, 0.0, false);
                 for block in 0..374 { // just under 4 seconds at 120 bpm: 8 quarter notes
                     let mut out = vec![0.0; SIZE * 2];
-                    g.process(&mut out, if block == 0 { &chord } else { &[] }, Beats::ZERO);
+                    g.process(&mut out, if block == 0 { &chord } else { &[] }, Beats::ZERO, false);
                     let output = |id: u32| &g.get_graph_node(NodeIndex::new(id as usize)).unwrap().output_buffers[0][..SIZE];
                     pitches.extend_from_slice(output(cv));
                     pitches.dedup();

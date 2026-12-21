@@ -31,42 +31,98 @@ pub fn default_token_path() -> Option<PathBuf> {
 }
 
 /// Persists the signed-in user's tokens. Tokens are credentials: the file is created
-/// readable only by the current user on Unix.
+/// readable only by the current user on Unix, and iOS keeps them in the Keychain.
 #[derive(Debug, Clone)]
 pub struct TokenStore {
-    path: PathBuf,
+    place: Place,
+}
+
+#[derive(Debug, Clone)]
+enum Place {
+    File(PathBuf),
+    #[cfg(target_os = "ios")]
+    Keychain,
+}
+
+/// The app's one Keychain item
+#[cfg(target_os = "ios")]
+mod keychain {
+    use security_framework::passwords;
+
+    const SERVICE: &str = "TONE3000";
+    const ACCOUNT: &str = "tokens";
+    /// errSecItemNotFound
+    const NOT_FOUND: i32 = -25300;
+
+    pub fn load() -> Option<String> {
+        match passwords::get_generic_password(SERVICE, ACCOUNT) {
+            Ok(data) => String::from_utf8(data).ok(),
+            Err(e) => {
+                if e.code() != NOT_FOUND {
+                    eprintln!("Couldn't read the TONE3000 sign-in from the Keychain: {e}");
+                }
+                None
+            }
+        }
+    }
+
+    pub fn save(tokens: &str) -> std::io::Result<()> {
+        passwords::set_generic_password(SERVICE, ACCOUNT, tokens.as_bytes()).map_err(std::io::Error::other)
+    }
+
+    pub fn clear() -> std::io::Result<()> {
+        match passwords::delete_generic_password(SERVICE, ACCOUNT) {
+            Err(e) if e.code() != NOT_FOUND => Err(std::io::Error::other(e)),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl TokenStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { place: Place::File(path) }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    #[cfg(target_os = "ios")]
+    pub fn keychain() -> Self {
+        Self { place: Place::Keychain }
     }
 
     pub fn load(&self) -> Option<Tokens> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
+        let text = match &self.place {
+            Place::File(path) => std::fs::read_to_string(path).ok()?,
+            #[cfg(target_os = "ios")]
+            Place::Keychain => keychain::load()?,
+        };
         serde_json::from_str(&text).ok()
     }
 
     pub fn save(&self, tokens: &Tokens) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let text = serde_json::to_string_pretty(tokens)?;
+        match &self.place {
+            Place::File(path) => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let tmp = path.with_extension("json.tmp");
+                write_private(&tmp, text.as_bytes())?;
+                std::fs::rename(&tmp, path)?;
+            }
+            #[cfg(target_os = "ios")]
+            Place::Keychain => keychain::save(&text)?,
         }
-        let tmp = self.path.with_extension("json.tmp");
-        write_private(&tmp, serde_json::to_string_pretty(tokens)?.as_bytes())?;
-        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
     /// Forget the signed-in user (sign out, or the user revoked access).
     pub fn clear(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+        match &self.place {
+            Place::File(path) => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            },
+            #[cfg(target_os = "ios")]
+            Place::Keychain => Ok(keychain::clear()?),
         }
     }
 }
@@ -91,7 +147,8 @@ mod tests {
     #[test]
     fn save_load_clear_roundtrip() {
         let dir = std::env::temp_dir().join(format!("t3k-store-{}", std::process::id()));
-        let store = TokenStore::new(dir.join("tokens.json"));
+        let path = dir.join("tokens.json");
+        let store = TokenStore::new(path.clone());
         assert!(store.load().is_none());
         let t = Tokens { access_token: "a".into(), refresh_token: "r".into(), expires_at: 1, scope: "read".into() };
         store.save(&t).unwrap();
@@ -101,7 +158,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "tokens must not be group/world readable");
         }
         store.clear().unwrap();

@@ -1,0 +1,155 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+		1B0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = 1B0000000000000000000002 /* Build configuration list for PBXProject "Lightningbeam" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 1B0000000000000000000003;
+			productRefGroup = 1B0000000000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				1B0000000000000000000010 /* Lightningbeam */,
+			);
+		};
+		1B0000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				1B0000000000000000000005 /* Info.plist */,
+				1B0000000000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		1B0000000000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1B0000000000000000000006 /* Lightningbeam.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		1B0000000000000000000005 /* Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		1B0000000000000000000006 /* Lightningbeam.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = Lightningbeam.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		1B0000000000000000000010 /* Lightningbeam */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1B0000000000000000000011 /* Build configuration list for PBXNativeTarget "Lightningbeam" */;
+			buildPhases = (
+				1B0000000000000000000012 /* Build with Cargo */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Lightningbeam;
+			productName = Lightningbeam;
+			productReference = 1B0000000000000000000006 /* Lightningbeam.app */;
+			productType = "com.apple.product-type.application";
+		};
+		1B0000000000000000000012 /* Build with Cargo */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
+			name = "Build with Cargo";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec /bin/bash \"$SRCROOT/xcode-build.sh\"\n";
+		};
+		1B0000000000000000000002 /* Build configuration list for PBXProject "Lightningbeam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1B0000000000000000000020 /* Debug */,
+				1B0000000000000000000021 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1B0000000000000000000011 /* Build configuration list for PBXNativeTarget "Lightningbeam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1B0000000000000000000022 /* Debug */,
+				1B0000000000000000000023 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1B0000000000000000000020 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		1B0000000000000000000021 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				SDKROOT = iphoneos;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		1B0000000000000000000022 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				EXECUTABLE_NAME = "lightningbeam-editor";
+				INFOPLIST_FILE = Info.plist;
+				PREBUILT_APP = "";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lightningbeam.editor;
+				PRODUCT_NAME = Lightningbeam;
+				SUPPORTED_PLATFORMS = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		1B0000000000000000000023 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				EXECUTABLE_NAME = "lightningbeam-editor";
+				INFOPLIST_FILE = Info.plist;
+				PREBUILT_APP = "";
+				PRODUCT_BUNDLE_IDENTIFIER = com.lightningbeam.editor;
+				PRODUCT_NAME = Lightningbeam;
+				SUPPORTED_PLATFORMS = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+	};
+	rootObject = 1B0000000000000000000001 /* Project object */;
+}

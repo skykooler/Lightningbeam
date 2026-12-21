@@ -1249,6 +1249,7 @@ pub fn render_frame_to_yuv10_hdr(
     // HDR export composites on the shared device, so it can consume hardware-decoded GPU frames.
     if let Ok(mut vm) = video_manager.lock() {
         vm.set_render_hardware_ok(true);
+        vm.set_preview(false);
     }
 
     let composite_result = render_document_for_compositing(
@@ -1312,6 +1313,7 @@ pub fn render_frame_to_gpu_rgba(
     // runs on its own device and must download to CPU.
     if let Ok(mut vm) = video_manager.lock() {
         vm.set_render_hardware_ok(hardware_ok);
+        vm.set_preview(false);
     }
 
     // Render document for compositing (returns per-layer scenes)

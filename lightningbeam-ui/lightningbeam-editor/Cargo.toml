@@ -13,7 +13,7 @@ tone3000 = { path = "../tone3000" }
 gpu-video-encoder = { path = "../gpu-video-encoder" }
 rtrb = "0.3"
 cpal = "0.17"
-ffmpeg-next = { version = "8.0", features = ["static"] }
+ffmpeg-next = "8.0"
 
 # UI Framework
 eframe = { workspace = true }
@@ -32,9 +32,6 @@ peniko = { workspace = true }
 
 # Windowing
 winit = { workspace = true }
-
-# Native menus
-muda = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -57,14 +54,8 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 petgraph = "0.6"
 rayon = "1.10"
 
-# Native file dialogs
-rfd = "0.15"
-
 # Cross-platform config paths
 directories = "5.0"
-
-# Desktop notifications
-notify-rust = { workspace = true }
 
 # Debug overlay - memory tracking
 memory-stats = "1.1"
@@ -72,11 +63,34 @@ memory-stats = "1.1"
 [dev-dependencies]
 regex = "1"
 
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# On iOS, "static" would link frameworks that only macOS has. FFmpeg is still linked statically
+# there, as that's all FFMPEG_DIR contains; build.rs links the frameworks it needs.
+ffmpeg-next = { version = "8.0", features = ["static"] }
+# Native menus
+muda = { workspace = true }
+# Native file dialogs
+rfd = "0.15"
+# Desktop notifications
+notify-rust = { workspace = true }
+# Reading text to paste from the touch edit menu (iOS uses UIPasteboard instead)
+arboard = "3"
+
 # Same versions as muda, for the native menu bar
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder"] }
 objc2-foundation = { version = "0.2", features = ["NSString", "NSThread"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-avf-audio = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+objc2-photos = "0.3"
+objc2-ui-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers", "UIPasteboard"] }
+objc2-uniform-type-identifiers = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client   = "0.31"

@@ -1,16 +1,18 @@
 #!/bin/bash
-# Build the static FFmpeg used by macOS builds, with every encoder the editor offers:
+# Build the static FFmpeg used by macOS and iOS builds, with every encoder the editor offers:
 # H.264/H.265 (VideoToolbox), VP8/VP9 (libvpx), Opus (libopus), MP3 (LAME) and WebP (libwebp).
 #
-#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix>
+#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]
 #
 # Then build the editor with FFMPEG_DIR=<install-prefix>. Used by CI (build.yml) and for local
-# development, so both link the same thing. Needs nasm, pkg-config and the Xcode command line tools.
+# development, so both link the same thing. Needs nasm, pkg-config and the Xcode command line tools,
+# or for iOS, the full Xcode (set DEVELOPER_DIR if xcode-select points elsewhere).
 # JOBS limits parallelism (default: all cores).
 set -euo pipefail
 
-ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix>}
-PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix>}
+ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]}
+PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]}
+PLATFORM=${3:-macos}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 
 FFMPEG_TAG=n8.0.4
@@ -29,8 +31,22 @@ case $ARCH in
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
-export MACOSX_DEPLOYMENT_TARGET=11.0 # matches LSMinimumSystemVersion in the app bundle
-FLAGS="-arch $ARCH -O2 -fPIC"
+# TARGET_FLAGS picks the platform and SDK, for both compiling and linking
+case $PLATFORM in
+  macos)
+    export MACOSX_DEPLOYMENT_TARGET=11.0 # matches LSMinimumSystemVersion in the app bundle
+    TARGET_FLAGS="-arch $ARCH"
+    ;;
+  ios|ios-sim)
+    [ "$ARCH" = arm64 ] || { echo "iOS builds are arm64 only" >&2; exit 1; }
+    IOS_MIN=16.0 # matches MinimumOSVersion in packaging/ios/Info.plist
+    if [ "$PLATFORM" = ios ]; then SDK=iphoneos SUFFIX=; else SDK=iphonesimulator SUFFIX=-simulator; fi
+    SDK_PATH=$(xcrun --sdk $SDK --show-sdk-path)
+    TARGET_FLAGS="-target arm64-apple-ios$IOS_MIN$SUFFIX -isysroot $SDK_PATH"
+    ;;
+  *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
+esac
+FLAGS="$TARGET_FLAGS -O2 -fPIC"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 DEPS=$WORK/deps
@@ -52,7 +68,7 @@ echo "=== LAME $LAME_VERSION ($ARCH)"
 fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" $LAME_SHA
 cd "lame-$LAME_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
-  --disable-frontend --disable-decoder --disable-gtktest CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+  --disable-frontend --disable-decoder --disable-gtktest CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -61,7 +77,7 @@ echo "=== Opus $OPUS_VERSION ($ARCH)"
 fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" $OPUS_SHA
 cd "opus-$OPUS_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
-  --disable-doc --disable-extra-programs CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+  --disable-doc --disable-extra-programs CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -69,7 +85,16 @@ cd "$WORK"
 echo "=== libvpx $VPX_VERSION ($ARCH)"
 fetch "https://github.com/webmproject/libvpx/archive/refs/tags/v$VPX_VERSION.tar.gz" $VPX_SHA
 mkdir vpx-build && cd vpx-build
-run "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
+VPX_ENV=()
+case $PLATFORM in
+  ios) VPX_TARGET=arm64-darwin-gcc ;; # libvpx's iOS target, which finds the SDK itself
+  ios-sim)
+    # libvpx has no arm64 Simulator target, so build its plain C code (slow, but only for testing)
+    VPX_TARGET=generic-gnu
+    VPX_ENV=(env CC=cc CXX=c++ LD=c++ AR=ar "CFLAGS=$FLAGS" "CXXFLAGS=$FLAGS" "LDFLAGS=$TARGET_FLAGS")
+    ;;
+esac
+run ${VPX_ENV[@]+"${VPX_ENV[@]}"} "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
   --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests
 run make -j"$JOBS"
 run make install
@@ -80,7 +105,7 @@ fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/li
 cd "libwebp-$WEBP_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared --enable-libwebpmux \
   --disable-png --disable-jpeg --disable-tiff --disable-gif --disable-gl --disable-sdl --disable-wic \
-  CC=cc CFLAGS="$FLAGS" LDFLAGS="-arch $ARCH"
+  CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -89,12 +114,12 @@ echo "=== FFmpeg $FFMPEG_TAG ($ARCH)"
 run git clone --depth 1 -b $FFMPEG_TAG https://github.com/FFmpeg/FFmpeg ffmpeg
 cd ffmpeg
 CROSS=()
-[ "$ARCH" = "$(uname -m)" ] || CROSS=(--enable-cross-compile)
+[ "$PLATFORM/$ARCH" = "macos/$(uname -m)" ] || CROSS=(--enable-cross-compile)
 # Autodetect is off so nothing from the build machine (e.g. Homebrew) leaks in; PKG_CONFIG_LIBDIR
 # likewise limits pkg-config to the libraries built above.
 export PKG_CONFIG_LIBDIR=$DEPS/lib/pkgconfig
 run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$ARCH" --target-os=darwin \
-  --cc="cc -arch $ARCH" --pkg-config=pkg-config --pkg-config-flags=--static \
+  --cc="cc $TARGET_FLAGS" --pkg-config=pkg-config --pkg-config-flags=--static \
   --extra-cflags="-I$DEPS/include" --extra-ldflags="-L$DEPS/lib" \
   --enable-static --disable-shared --enable-pthreads --enable-pic \
   --disable-autodetect --disable-programs --disable-doc --disable-debug \
@@ -123,11 +148,15 @@ int main(void) {
   return missing;
 }
 C
-cc -arch "$ARCH" -I"$PREFIX/include" "$WORK/check.c" -L"$PREFIX/lib" -lavcodec -lswresample -lavutil -lc++ \
+# shellcheck disable=SC2086 # TARGET_FLAGS is several arguments
+cc $TARGET_FLAGS -I"$PREFIX/include" "$WORK/check.c" -L"$PREFIX/lib" -lavcodec -lswresample -lavutil -lc++ \
   -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation \
-  -framework CoreServices -o "$WORK/check"
+  $([ "$PLATFORM" != macos ] || echo "-framework CoreServices") -o "$WORK/check"
 echo "=== Encoders"
-if arch -"$ARCH" /usr/bin/true 2>/dev/null; then
+if [ "$PLATFORM" != macos ]; then
+  cp "$WORK/check" "$PREFIX/check-encoders"
+  echo "  linked OK (run $PREFIX/check-encoders with simctl spawn, or on a device, to list them)"
+elif arch -"$ARCH" /usr/bin/true 2>/dev/null; then
   "$WORK/check"
 else
   echo "  linked OK (cannot run $ARCH binaries on this machine)"
