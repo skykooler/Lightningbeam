@@ -2367,6 +2367,7 @@ impl EditorApp {
 
         // Reset action executor with new document
         self.action_executor = lightningbeam_core::action::ActionExecutor::new(document);
+        self.preset_loader.cancel_all();
         // Fresh document → nothing new to recover; rebase the autosave epoch.
         self.reset_autosave_baseline();
 
@@ -3951,6 +3952,147 @@ impl EditorApp {
         }
     }
 
+    /// Undo, or redo, once any sound it needs has loaded
+    fn undo_or_redo(&mut self, undo: bool) {
+        if self.preset_loader.add_step(undo, self.action_executor.epoch()) {
+            return;
+        }
+        // Choosing the preset that's still loading was the last thing done
+        if undo && self.preset_loader.cancel_all() {
+            return;
+        }
+        self.do_steps([undo].into(), None);
+    }
+
+    /// Do these undos (true) and redos, until one needs a sound that has to be loaded. `graph` is the
+    /// first one's, if it has been.
+    fn do_steps(&mut self, mut steps: std::collections::VecDeque<bool>, graph: Option<daw_backend::audio::node_graph::TrackGraph>) {
+        if let Some((graph, &undo)) = graph.zip(steps.front()) {
+            self.action_executor.set_loaded_graph(undo, graph);
+        }
+        while let Some(&undo) = steps.front() {
+            if let (Some(to_load), Some(controller)) = (self.action_executor.graph_to_load(undo), &self.audio_controller) {
+                let sample_rate = controller.lock().unwrap().sample_rate();
+                self.preset_loader.load_for_steps(to_load, steps, self.action_executor.epoch(), sample_rate);
+                return;
+            }
+            steps.pop_front();
+            if undo { self.undo_now() } else { self.redo_now() }
+        }
+    }
+
+    fn undo_now(&mut self) {
+        // Page in the target raster frame first so its dirty-rect diff has a
+        // resident base to apply onto.
+        let hint = self.action_executor.peek_undo_raster_hint();
+        let changes_node_graph = self.action_executor.peek_undo_changes_node_graph();
+        let replaces_node_graph = self.action_executor.peek_undo_replaces_node_graph();
+        self.ensure_raster_resident_for_undo(hint);
+        let undo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
+            let mut controller = controller_arc.lock().unwrap();
+            let mut backend_context = lightningbeam_core::action::BackendContext {
+                audio_controller: Some(&mut *controller),
+                layer_to_track_map: &self.layer_to_track_map,
+                clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
+            };
+            match self.action_executor.undo_with_backend(&mut backend_context) {
+                Ok(true) => {
+                    println!("Undid: {}", self.action_executor.redo_description().unwrap_or_default());
+                    true
+                }
+                Ok(false) => { println!("Nothing to undo"); false }
+                Err(e) => { eprintln!("Undo failed: {}", e); false }
+            }
+        } else {
+            match self.action_executor.undo() {
+                Ok(true) => {
+                    println!("Undid: {}", self.action_executor.redo_description().unwrap_or_default());
+                    true
+                }
+                Ok(false) => { println!("Nothing to undo"); false }
+                Err(e) => { eprintln!("Undo failed: {}", e); false }
+            }
+        };
+        // Rebuild MIDI cache after undo (backend_context dropped, borrows released)
+        if undo_succeeded {
+            self.graph_topology_generation += changes_node_graph as u64;
+            self.project_generation += replaces_node_graph as u64;
+            let multi = self.action_executor.last_redo_all_midi_events();
+            if !multi.is_empty() {
+                for (clip_id, events) in multi {
+                    self.midi_event_cache.insert(clip_id, events);
+                }
+            } else if let Some((clip_id, events)) = self.action_executor.last_redo_midi_events()
+                .map(|(id, ev)| (id, ev.to_vec()))
+            {
+                self.midi_event_cache.insert(clip_id, events);
+            } else {
+                let midi_update = self.action_executor.last_redo_midi_notes()
+                    .map(|(id, notes)| (id, notes.to_vec()));
+                if let Some((clip_id, notes)) = midi_update {
+                    self.rebuild_midi_cache_entry(clip_id, &notes);
+                }
+            }
+            // Stale vertex/edge/face IDs from before the undo would
+            // crash selection rendering on the restored (smaller) DCEL.
+            self.selection.clear_geometry_selection();
+        }
+    }
+
+    fn redo_now(&mut self) {
+        let hint = self.action_executor.peek_redo_raster_hint();
+        let changes_node_graph = self.action_executor.peek_redo_changes_node_graph();
+        let replaces_node_graph = self.action_executor.peek_redo_replaces_node_graph();
+        self.ensure_raster_resident_for_undo(hint);
+        let redo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
+            let mut controller = controller_arc.lock().unwrap();
+            let mut backend_context = lightningbeam_core::action::BackendContext {
+                audio_controller: Some(&mut *controller),
+                layer_to_track_map: &self.layer_to_track_map,
+                clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
+            };
+            match self.action_executor.redo_with_backend(&mut backend_context) {
+                Ok(true) => {
+                    println!("Redid: {}", self.action_executor.undo_description().unwrap_or_default());
+                    true
+                }
+                Ok(false) => { println!("Nothing to redo"); false }
+                Err(e) => { eprintln!("Redo failed: {}", e); false }
+            }
+        } else {
+            match self.action_executor.redo() {
+                Ok(true) => {
+                    println!("Redid: {}", self.action_executor.undo_description().unwrap_or_default());
+                    true
+                }
+                Ok(false) => { println!("Nothing to redo"); false }
+                Err(e) => { eprintln!("Redo failed: {}", e); false }
+            }
+        };
+        // Rebuild MIDI cache after redo (backend_context dropped, borrows released)
+        if redo_succeeded {
+            self.graph_topology_generation += changes_node_graph as u64;
+            self.project_generation += replaces_node_graph as u64;
+            let multi = self.action_executor.last_undo_all_midi_events();
+            if !multi.is_empty() {
+                for (clip_id, events) in multi {
+                    self.midi_event_cache.insert(clip_id, events);
+                }
+            } else if let Some((clip_id, events)) = self.action_executor.last_undo_midi_events()
+                .map(|(id, ev)| (id, ev.to_vec()))
+            {
+                self.midi_event_cache.insert(clip_id, events);
+            } else {
+                let midi_update = self.action_executor.last_undo_midi_notes()
+                    .map(|(id, notes)| (id, notes.to_vec()));
+                if let Some((clip_id, notes)) = midi_update {
+                    self.rebuild_midi_cache_entry(clip_id, &notes);
+                }
+            }
+            self.selection.clear_geometry_selection();
+        }
+    }
+
     /// Resolve a pending region-select cut once its selection has been cleared.
     ///
     /// A region/lasso selection cuts the geometry (an undoable `"Region select"` action)
@@ -4243,114 +4385,10 @@ impl EditorApp {
                     self.cancel_raster_floating();
                     return;
                 }
-                // Page in the target raster frame first so its dirty-rect diff has a
-                // resident base to apply onto.
-                let hint = self.action_executor.peek_undo_raster_hint();
-                let changes_node_graph = self.action_executor.peek_undo_changes_node_graph();
-                let replaces_node_graph = self.action_executor.peek_undo_replaces_node_graph();
-                self.ensure_raster_resident_for_undo(hint);
-                let undo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
-                    let mut controller = controller_arc.lock().unwrap();
-                    let mut backend_context = lightningbeam_core::action::BackendContext {
-                        audio_controller: Some(&mut *controller),
-                        layer_to_track_map: &self.layer_to_track_map,
-                        clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
-                    };
-                    match self.action_executor.undo_with_backend(&mut backend_context) {
-                        Ok(true) => {
-                            println!("Undid: {}", self.action_executor.redo_description().unwrap_or_default());
-                            true
-                        }
-                        Ok(false) => { println!("Nothing to undo"); false }
-                        Err(e) => { eprintln!("Undo failed: {}", e); false }
-                    }
-                } else {
-                    match self.action_executor.undo() {
-                        Ok(true) => {
-                            println!("Undid: {}", self.action_executor.redo_description().unwrap_or_default());
-                            true
-                        }
-                        Ok(false) => { println!("Nothing to undo"); false }
-                        Err(e) => { eprintln!("Undo failed: {}", e); false }
-                    }
-                };
-                // Rebuild MIDI cache after undo (backend_context dropped, borrows released)
-                if undo_succeeded {
-                    self.graph_topology_generation += changes_node_graph as u64;
-                    self.project_generation += replaces_node_graph as u64;
-                    let multi = self.action_executor.last_redo_all_midi_events();
-                    if !multi.is_empty() {
-                        for (clip_id, events) in multi {
-                            self.midi_event_cache.insert(clip_id, events);
-                        }
-                    } else if let Some((clip_id, events)) = self.action_executor.last_redo_midi_events()
-                        .map(|(id, ev)| (id, ev.to_vec()))
-                    {
-                        self.midi_event_cache.insert(clip_id, events);
-                    } else {
-                        let midi_update = self.action_executor.last_redo_midi_notes()
-                            .map(|(id, notes)| (id, notes.to_vec()));
-                        if let Some((clip_id, notes)) = midi_update {
-                            self.rebuild_midi_cache_entry(clip_id, &notes);
-                        }
-                    }
-                    // Stale vertex/edge/face IDs from before the undo would
-                    // crash selection rendering on the restored (smaller) DCEL.
-                    self.selection.clear_geometry_selection();
-                }
+                self.undo_or_redo(true);
             }
             MenuAction::Redo => {
-                let hint = self.action_executor.peek_redo_raster_hint();
-                let changes_node_graph = self.action_executor.peek_redo_changes_node_graph();
-                let replaces_node_graph = self.action_executor.peek_redo_replaces_node_graph();
-                self.ensure_raster_resident_for_undo(hint);
-                let redo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
-                    let mut controller = controller_arc.lock().unwrap();
-                    let mut backend_context = lightningbeam_core::action::BackendContext {
-                        audio_controller: Some(&mut *controller),
-                        layer_to_track_map: &self.layer_to_track_map,
-                        clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
-                    };
-                    match self.action_executor.redo_with_backend(&mut backend_context) {
-                        Ok(true) => {
-                            println!("Redid: {}", self.action_executor.undo_description().unwrap_or_default());
-                            true
-                        }
-                        Ok(false) => { println!("Nothing to redo"); false }
-                        Err(e) => { eprintln!("Redo failed: {}", e); false }
-                    }
-                } else {
-                    match self.action_executor.redo() {
-                        Ok(true) => {
-                            println!("Redid: {}", self.action_executor.undo_description().unwrap_or_default());
-                            true
-                        }
-                        Ok(false) => { println!("Nothing to redo"); false }
-                        Err(e) => { eprintln!("Redo failed: {}", e); false }
-                    }
-                };
-                // Rebuild MIDI cache after redo (backend_context dropped, borrows released)
-                if redo_succeeded {
-                    self.graph_topology_generation += changes_node_graph as u64;
-                    self.project_generation += replaces_node_graph as u64;
-                    let multi = self.action_executor.last_undo_all_midi_events();
-                    if !multi.is_empty() {
-                        for (clip_id, events) in multi {
-                            self.midi_event_cache.insert(clip_id, events);
-                        }
-                    } else if let Some((clip_id, events)) = self.action_executor.last_undo_midi_events()
-                        .map(|(id, ev)| (id, ev.to_vec()))
-                    {
-                        self.midi_event_cache.insert(clip_id, events);
-                    } else {
-                        let midi_update = self.action_executor.last_undo_midi_notes()
-                            .map(|(id, notes)| (id, notes.to_vec()));
-                        if let Some((clip_id, notes)) = midi_update {
-                            self.rebuild_midi_cache_entry(clip_id, &notes);
-                        }
-                    }
-                    self.selection.clear_geometry_selection();
-                }
+                self.undo_or_redo(false);
             }
             MenuAction::Cut if self.nodes_focused() => {
                 self.pending_node_clipboard = Some(panes::ClipboardOp::Cut);
@@ -5575,6 +5613,7 @@ impl EditorApp {
         // Replace document
         let step1_start = std::time::Instant::now();
         self.action_executor = ActionExecutor::new(loaded_project.document);
+        self.preset_loader.cancel_all();
         // Freshly loaded document is clean → rebase the autosave epoch (no spurious recovery write).
         self.reset_autosave_baseline();
         eprintln!("📊 [APPLY] Step 1: Replace document took {:.2}ms", step1_start.elapsed().as_secs_f64() * 1000.0);
@@ -7258,7 +7297,20 @@ impl eframe::App for EditorApp {
 
         let _pre_events_ms = _frame_start.elapsed().as_secs_f64() * 1000.0;
         // Put presets that have finished loading in their tracks
-        for action in self.preset_loader.finished() {
+        for finished in self.preset_loader.finished(self.action_executor.epoch()) {
+            let action = match finished {
+                preset_loader::Finished::Preset(action) => action,
+                preset_loader::Finished::Steps { graph, epoch, mut steps } => {
+                    if epoch == self.action_executor.epoch() {
+                        if graph.is_none() {
+                            // Try once more, to fail as any undo does rather than block all before it
+                            if steps.pop_front() == Some(true) { self.undo_now() } else { self.redo_now() }
+                        }
+                        self.do_steps(steps, graph);
+                    }
+                    continue;
+                }
+            };
             let Some(controller) = &self.audio_controller else { break };
             let mut controller = controller.lock().unwrap();
             let mut backend_context = lightningbeam_core::action::BackendContext {

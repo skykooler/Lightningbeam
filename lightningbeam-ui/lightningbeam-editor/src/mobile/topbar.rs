@@ -86,9 +86,8 @@ fn render_buttons(
     state: &mut MobileState,
     pal: &Palette,
 ) {
-    // Undo also removes a pasted image that hasn't been placed yet
-    let can_undo = rc.shared.action_executor.can_undo() || rc.shared.selection.raster_floating.is_some();
-    let can_redo = rc.shared.action_executor.can_redo();
+    let can_undo = rc.shared.can_undo();
+    let can_redo = rc.shared.can_redo();
     let button = |i: usize, id: &str, icon: &str, enabled: bool, active: bool| {
         let rect = egui::Rect::from_min_size(left_top + egui::vec2(i as f32 * size.x, 0.0), size);
         let resp = ui.interact(rect, ui.id().with(("mobile_topbar", id)), egui::Sense::click());

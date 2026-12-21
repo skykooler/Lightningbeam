@@ -427,6 +427,19 @@ pub struct SharedPaneState<'a> {
     pub mobile_add: &'a mut Option<MobileAdd>,
 }
 
+impl SharedPaneState<'_> {
+    /// Whether there's anything for Undo to do, such as cancel a preset that's loading or remove a
+    /// pasted image that hasn't been placed yet
+    pub fn can_undo(&self) -> bool {
+        self.action_executor.can_undo() || self.selection.raster_floating.is_some() || self.preset_loader.is_loading()
+    }
+
+    /// Whether there's anything for Redo to do, such as cancel an undo that waits for a sound to load
+    pub fn can_redo(&self) -> bool {
+        self.action_executor.can_redo() || self.preset_loader.has_waiting_steps()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobileAdd {
     /// A node, in the node editor

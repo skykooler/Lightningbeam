@@ -4,6 +4,7 @@
 use super::nodes::{AmpSimNode, MultiSamplerNode, SimpleSamplerNode, SubtrackInputsNode, VoiceAllocatorNode};
 use super::{AudioGraph, GraphPreset};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The largest number of frames the graphs process at once
 const BUFFER_SIZE: usize = 8192;
@@ -42,15 +43,31 @@ impl TrackGraph {
 /// their files again, only their paths are kept.
 pub enum StoredGraph {
     Loaded(TrackGraph),
-    Saved { preset: Box<GraphPreset>, is_default: bool },
+    Saved { preset: Arc<GraphPreset>, is_default: bool },
 }
 
 impl StoredGraph {
     pub fn new(track_graph: TrackGraph) -> Self {
         if can_reload(&track_graph.graph) {
-            Self::Saved { preset: Box::new(track_graph.graph.to_preset_without_samples()), is_default: track_graph.is_default }
+            Self::Saved { preset: Arc::new(track_graph.graph.to_preset_without_samples()), is_default: track_graph.is_default }
         } else {
             Self::Loaded(track_graph)
+        }
+    }
+
+    /// Something to call `load` on elsewhere, if that has to read files. This one stays usable.
+    pub fn to_load(&self) -> Option<Self> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Saved { preset, is_default } => Some(Self::Saved { preset: preset.clone(), is_default: *is_default }),
+        }
+    }
+
+    /// The graph's [`AudioGraph::loaded_preset`]
+    pub fn loaded_preset(&self) -> Option<&str> {
+        match self {
+            Self::Loaded(track_graph) => track_graph.graph.loaded_preset(),
+            Self::Saved { preset, .. } => preset.loaded_preset.as_deref(),
         }
     }
 

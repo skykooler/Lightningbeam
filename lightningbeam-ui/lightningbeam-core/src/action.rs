@@ -18,6 +18,7 @@
 //! callbacks), the document is cloned before mutation, preserving their snapshot.
 
 use crate::document::Document;
+use daw_backend::audio::node_graph::{StoredGraph, TrackGraph};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -154,6 +155,14 @@ impl BackendContext<'_> {
     }
 }
 
+/// A track's sound that an undo or redo needs, see [`Action::graph_to_load`]
+pub struct GraphToLoad {
+    pub layer_id: Uuid,
+    /// What the layer will be called with this sound
+    pub name: String,
+    pub graph: StoredGraph,
+}
+
 /// Action trait for undo/redo operations
 ///
 /// Each action must be able to execute (apply changes) and rollback (undo changes).
@@ -197,6 +206,14 @@ pub trait Action: Send {
     fn replaces_node_graph(&self) -> bool {
         false
     }
+
+    /// The graph this action swaps in when next undone or redone, if it has to be loaded first. That
+    /// can take seconds, so the editor does it on a thread and gives it to `set_loaded_graph`.
+    fn graph_to_load(&self) -> Option<GraphToLoad> {
+        None
+    }
+
+    fn set_loaded_graph(&mut self, _graph: TrackGraph) {}
 
     /// Execute backend operations after document changes
     ///
@@ -457,6 +474,24 @@ impl ActionExecutor {
     /// Whether the next redo changes a track's node graph.
     pub fn peek_redo_changes_node_graph(&self) -> bool {
         self.redo_stack.last().is_some_and(|a| a.changes_node_graph())
+    }
+
+    /// The action that's undone or redone next
+    fn next_action(&self, undo: bool) -> Option<&dyn Action> {
+        let stack = if undo { &self.undo_stack } else { &self.redo_stack };
+        stack.last().map(|action| &**action)
+    }
+
+    /// What to load before the next undo or redo, see [`Action::graph_to_load`]
+    pub fn graph_to_load(&self, undo: bool) -> Option<GraphToLoad> {
+        self.next_action(undo).and_then(|action| action.graph_to_load())
+    }
+
+    pub fn set_loaded_graph(&mut self, undo: bool, graph: TrackGraph) {
+        let stack = if undo { &mut self.undo_stack } else { &mut self.redo_stack };
+        if let Some(action) = stack.last_mut() {
+            action.set_loaded_graph(graph);
+        }
     }
 
     /// Whether the next undo replaces a track's node graph.

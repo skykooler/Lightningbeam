@@ -13677,8 +13677,8 @@ impl PaneRenderer for StagePane {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
             // Undo / redo — duplicated here so tablet users don't need the keyboard.
-            let can_undo = shared.action_executor.can_undo();
-            let can_redo = shared.action_executor.can_redo();
+            let can_undo = shared.can_undo();
+            let can_redo = shared.can_redo();
             let icon_btn = |glyph: &str| {
                 egui::Button::new(
                     egui::RichText::new(glyph).font(crate::mobile::icons::font(16.0)),
