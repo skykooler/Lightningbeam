@@ -309,12 +309,44 @@ struct InstanceVelloResources {
 
 /// Container for all Vello instances, stored in egui's CallbackResources
 pub struct VelloResourcesMap {
-    shared: Option<Arc<SharedVelloResources>>,
+    shared: Arc<OnceLock<Result<Arc<SharedVelloResources>, String>>>,
     instances: std::collections::HashMap<u64, InstanceVelloResources>,
 }
 
+/// How many threads compile Vello's shaders, `None` being one per core. More than one doesn't help on Macs.
+const SHADER_THREADS: Option<std::num::NonZeroUsize> =
+    if cfg!(target_os = "android") { None } else { std::num::NonZeroUsize::new(1) };
+
+/// Whether [`prepare_renderer`] has finished
+static RENDERER_PREPARED: AtomicBool = AtomicBool::new(false);
+
+/// Get everything ready that the stage needs to draw. Its shaders can take the graphics driver seconds to
+/// compile the first time, so this happens on another thread, and stages show a spinner until it's done.
+pub fn prepare_renderer(
+    render_state: &egui_wgpu::RenderState,
+    video_manager: Arc<Mutex<lightningbeam_core::video::VideoManager>>,
+) {
+    let shared = Arc::new(OnceLock::new());
+    render_state.renderer.write().callback_resources.insert(VelloResourcesMap {
+        shared: shared.clone(),
+        instances: std::collections::HashMap::new(),
+    });
+    let (device, target_format) = (render_state.device.clone(), render_state.target_format);
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        // wgpu panics if anything's wrong with a shader. The stage then reports that, as it can't draw.
+        let resources = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SharedVelloResources::new(&device, video_manager, target_format).map(Arc::new)
+        }));
+        let _ = shared.set(resources.unwrap_or_else(|_| Err("Couldn't prepare the stage's shaders".to_string())));
+        println!("🎨 Prepared the stage in {:.1}s", started.elapsed().as_secs_f32());
+        RENDERER_PREPARED.store(true, Ordering::Release);
+        crate::system::request_repaint();
+    });
+}
+
 impl SharedVelloResources {
-    pub fn new(device: &wgpu::Device, video_manager: std::sync::Arc<std::sync::Mutex<lightningbeam_core::video::VideoManager>>, target_format: wgpu::TextureFormat) -> Result<Self, String> {
+    fn new(device: &wgpu::Device, video_manager: std::sync::Arc<std::sync::Mutex<lightningbeam_core::video::VideoManager>>, target_format: wgpu::TextureFormat) -> Result<Self, String> {
         let use_cpu = FORCE_CPU_RENDERER.load(Ordering::Relaxed);
 
         // wgpu panics (rather than returning Err) when shader validation fails, so we
@@ -333,7 +365,7 @@ impl SharedVelloResources {
                     vello::RendererOptions {
                         use_cpu: false,
                         antialiasing_support: vello::AaSupport::all(),
-                        num_init_threads: std::num::NonZeroUsize::new(1),
+                        num_init_threads: SHADER_THREADS,
                         pipeline_cache: None,
                     },
                 )
@@ -354,7 +386,7 @@ impl SharedVelloResources {
                     vello::RendererOptions {
                         use_cpu: true,
                         antialiasing_support: vello::AaSupport::all(),
-                        num_init_threads: std::num::NonZeroUsize::new(1),
+                        num_init_threads: SHADER_THREADS,
                         pipeline_cache: None,
                     },
                 ).map_err(|e| format!("CPU fallback renderer also failed: {e}"))?;
@@ -816,25 +848,13 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        // Get or create the resources map
-        if !resources.contains::<VelloResourcesMap>() {
-            resources.insert(VelloResourcesMap {
-                shared: None,
-                instances: std::collections::HashMap::new(),
-            });
-        }
-
-        let map: &mut VelloResourcesMap = resources.get_mut().unwrap();
-
-        // Initialize shared resources if not yet created (only happens once for first Stage pane)
-        if map.shared.is_none() {
-            map.shared = Some(Arc::new(
-                SharedVelloResources::new(device, self.ctx.video_manager.clone(), self.ctx.target_format)
-                    .unwrap_or_else(|e| panic!("{}", e))
-            ));
-        }
-
-        let shared = map.shared.as_ref().unwrap().clone();
+        // `prepare_renderer` adds it at launch, and stages only draw once that's finished
+        let Some(map) = resources.get_mut::<VelloResourcesMap>() else { return Vec::new() };
+        let shared = match map.shared.get() {
+            Some(Ok(shared)) => shared.clone(),
+            Some(Err(e)) => panic!("{e}"),
+            None => return Vec::new(),
+        };
 
         // Get or create per-instance resources
         let instance_resources = map.instances.entry(self.ctx.instance_id).or_insert_with(|| {
@@ -3361,9 +3381,8 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         };
 
         // Get shared resources
-        let shared = match &map.shared {
-            Some(s) => s,
-            None => return, // Shared resources not initialized yet
+        let Some(Ok(shared)) = map.shared.get() else {
+            return; // Shared resources not initialized yet
         };
 
         // Get instance resources
@@ -13756,6 +13775,13 @@ impl PaneRenderer for StagePane {
         _path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
+        if !RENDERER_PREPARED.load(Ordering::Acquire) {
+            // Draws again when it's ready
+            let spinner = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(32.0));
+            egui::Spinner::new().paint_at(ui, spinner);
+            return;
+        }
+
         let (rect, scrollbars) = crate::widgets::CanvasScrollbars::reserve(rect, shared.is_mobile);
 
         // Store viewport rect for zoom-to-fit calculation

@@ -1849,6 +1849,11 @@ impl EditorApp {
             .map(|rs| rs.target_format)
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
 
+        let video_manager = std::sync::Arc::new(std::sync::Mutex::new(lightningbeam_core::video::VideoManager::new()));
+        if let Some(render_state) = &cc.wgpu_render_state {
+            panes::stage::prepare_renderer(render_state, video_manager.clone());
+        }
+
         let (waveform_result_tx, waveform_result_rx) = std::sync::mpsc::channel();
         let (raster_load_result_tx, raster_load_result_rx) = std::sync::mpsc::channel();
 
@@ -1913,9 +1918,7 @@ impl EditorApp {
             pending_note_clipboard: None,
             audio_sample_rate,
             audio_channels,
-            video_manager: std::sync::Arc::new(std::sync::Mutex::new(
-                lightningbeam_core::video::VideoManager::new()
-            )),
+            video_manager,
             shared_device: None,
             webcam: None,
             webcam_frame: None,
