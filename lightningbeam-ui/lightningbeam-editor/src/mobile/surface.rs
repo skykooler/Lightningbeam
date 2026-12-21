@@ -17,17 +17,18 @@ pub fn render_surface_fullbleed(
     pane_type: PaneType,
     rc: &mut RenderContext,
 ) {
-    // Get-or-create the instance for this slot (recreate if the type changed).
-    let needs_new = rc
-        .pane_instances
-        .get(path)
-        .map(|inst| inst.pane_type() != pane_type)
-        .unwrap_or(true);
-    if needs_new {
-        rc.pane_instances.insert(path.clone(), PaneInstance::new(pane_type));
-    }
+    instance(path, pane_type, rc.pane_instances).render_content(ui, rect, path, &mut rc.shared);
+}
 
-    if let Some(inst) = rc.pane_instances.get_mut(path) {
-        inst.render_content(ui, rect, path, &mut rc.shared);
+/// The pane instance for a slot, created if there's none or its type changed
+pub fn instance<'a>(
+    path: &NodePath,
+    pane_type: PaneType,
+    instances: &'a mut std::collections::HashMap<NodePath, PaneInstance>,
+) -> &'a mut PaneInstance {
+    let instance = instances.entry(path.clone()).or_insert_with(|| PaneInstance::new(pane_type));
+    if instance.pane_type() != pane_type {
+        *instance = PaneInstance::new(pane_type);
     }
+    instance
 }

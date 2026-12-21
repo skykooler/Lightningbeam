@@ -3,6 +3,7 @@
 /// Renders composited layers using Vello GPU renderer via egui callbacks.
 /// Supports HDR compositing pipeline with per-layer buffers and effects.
 
+use crate::tools::{SourcePick, ToolRequest};
 use eframe::egui;
 use daw_backend::Seconds;
 use lightningbeam_core::action::Action;
@@ -9095,9 +9096,10 @@ impl StagePane {
             return;
         }
 
-        // --- Keyboard shortcuts ---
+        // --- Keyboard shortcuts, or the buttons in the tool's settings ---
+        let request = shared.raster_settings.tool_request;
         // Enter: queue final dispatch + readback, keep state alive until readback completes.
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) || request == Some(ToolRequest::Apply) {
             let dispatch = self.raster_transform_state.as_ref().and_then(|ts| {
                 if ts.transform_applied {
                     let (new_w, new_h, new_x, new_y, a00, a01, a10, a11, b0, b1) =
@@ -9129,7 +9131,7 @@ impl StagePane {
         // Escape: float canvas is unchanged — just clear state.
         // The anchor/display canvases are orphaned; they'll be freed when the GPU engine
         // is next queried (the canvases are small and short-lived).
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || request == Some(ToolRequest::Cancel) {
             self.raster_transform_state = None;
             return;
         }
@@ -9562,9 +9564,10 @@ impl StagePane {
         let grid_cols = shared.raster_settings.warp_grid_cols.max(2);
         let grid_rows = shared.raster_settings.warp_grid_rows.max(2);
 
-        // ---- Keyboard: Enter = commit, Escape = cancel ----
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // ---- Enter = commit, Escape = cancel, or the buttons in the tool's settings ----
+        let request = shared.raster_settings.tool_request;
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || request == Some(ToolRequest::Apply);
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) || request == Some(ToolRequest::Cancel);
 
         if escape {
             if let Some(ws) = self.warp_state.take() {
@@ -9876,9 +9879,10 @@ impl StagePane {
         let strength = shared.raster_settings.liquify_strength;
         let mode     = shared.raster_settings.liquify_mode.as_u32();
 
-        // ---- Keyboard: Enter = commit, Escape = cancel ----
-        let enter  = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        // ---- Enter = commit, Escape = cancel, or the buttons in the tool's settings ----
+        let request = shared.raster_settings.tool_request;
+        let enter  = ui.input(|i| i.key_pressed(egui::Key::Enter)) || request == Some(ToolRequest::Apply);
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) || request == Some(ToolRequest::Cancel);
 
         if escape {
             if let Some(ls) = self.liquify_state.take() {
@@ -12707,9 +12711,39 @@ impl StagePane {
         #[cfg(not(debug_assertions))]
         let has_synthetic = false;
 
+        // From the tool's settings, so the pointer isn't over the stage
+        if shared.raster_settings.tool_request.is_some() {
+            use lightningbeam_core::tool::Tool;
+            match *shared.selected_tool {
+                Tool::Warp => self.handle_raster_warp_tool(ui, &response, egui::Vec2::ZERO, shared),
+                Tool::Liquify => self.handle_raster_liquify_tool(ui, &response, egui::Vec2::ZERO, shared),
+                Tool::Transform if shared.selection.raster_floating.is_some() => {
+                    self.handle_raster_transform_tool(ui, &response, egui::Vec2::ZERO, shared)
+                }
+                _ => {}
+            }
+            shared.raster_settings.tool_request = None;
+            // What it does on the GPU is picked up in the next frame
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let tool_uses_source = crate::tools::raster_tool_def(shared.selected_tool).is_some_and(|d| d.uses_alt_click());
+        if !tool_uses_source || (shared.raster_settings.source_pick == SourcePick::Picked && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())) {
+            shared.raster_settings.source_pick = SourcePick::Off;
+        }
+
         if !response.hovered() && !has_synthetic {
             self.is_panning = false;
             self.last_pan_pos = None;
+            // Touchscreens have no hovering, so keep the warp grid's points visible to drag
+            if shared.is_mobile
+                && matches!(*shared.selected_tool, lightningbeam_core::tool::Tool::Warp)
+                && !response.dragged()
+                && !response.drag_stopped()
+            {
+                self.handle_raster_warp_tool(ui, &response, egui::Vec2::splat(-1e6), shared);
+            }
             return;
         }
 
@@ -12788,17 +12822,19 @@ impl StagePane {
             });
         }
 
-        // Alt+click: set source point for clone/healing tools.
+        // Alt+click, or a click after "Set Source": set source point for clone/healing tools.
+        let picking_source = shared.raster_settings.source_pick != SourcePick::Off;
         {
-            let tool_uses_alt = crate::tools::raster_tool_def(shared.selected_tool)
-                .map_or(false, |d| d.uses_alt_click());
-            if tool_uses_alt
-                && alt_held
+            if tool_uses_source
+                && (alt_held || picking_source)
                 && self.rsp_primary_pressed(ui)
                 && response.hovered()
             {
                 eprintln!("[clone/healing] set clone source to ({:.1}, {:.1})", world_pos.x, world_pos.y);
                 shared.raster_settings.clone_source = Some(world_pos);
+                if picking_source {
+                    shared.raster_settings.source_pick = SourcePick::Picked;
+                }
             }
         }
 
@@ -12807,7 +12843,7 @@ impl StagePane {
         // by the release handler above). While armed we suppress the normal tool dispatch so a
         // brush/etc. doesn't paint during the gesture. A double-tap without a drag falls through
         // (Select tool handles zoom-to-fit). Mobile-only so it can't hijack a desktop Brush/Draw drag.
-        if shared.is_mobile && !is_replaying && !alt_held {
+        if shared.is_mobile && !is_replaying && !alt_held && !picking_source {
             use vello::kurbo::Point;
             let point = Point::new(world_pos.x as f64, world_pos.y as f64);
             let press_pos = mouse_canvas_pos.to_pos2();
@@ -12983,7 +13019,7 @@ impl StagePane {
         // tip is still down while panning, so without this the brush would paint as you pan.
         let pen_panning = crate::tablet::active_button_action()
             == Some(crate::config::TabletButtonAction::Pan);
-        if !alt_held && !pen_panning && !self.marquee_gesture_active && !self.menu_took_press {
+        if !alt_held && !picking_source && !pen_panning && !self.marquee_gesture_active && !self.menu_took_press {
             use lightningbeam_core::tool::Tool;
 
             // On a shape-tween in-between frame the active vector layer's geometry is an
@@ -14606,6 +14642,17 @@ impl PaneRenderer for StagePane {
         let tool_uses_alt = crate::tools::raster_tool_def(shared.selected_tool)
             .map_or(false, |d| d.uses_alt_click());
         if tool_uses_alt {
+            if shared.raster_settings.source_pick == SourcePick::Waiting {
+                let text = ui.painter().layout_no_wrap(
+                    "Touch where to copy from".to_owned(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                );
+                let at = egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 28.0), text.size());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(at.expand2(egui::vec2(12.0, 6.0)), 6.0, egui::Color32::from_black_alpha(180));
+                painter.galley(at.min, text, egui::Color32::WHITE);
+            }
             if let Some(src_world) = shared.raster_settings.clone_source {
                 let src_canvas = egui::vec2(
                     src_world.x * self.zoom + self.pan_offset.x,
@@ -14649,6 +14696,22 @@ impl PaneRenderer for StagePane {
         }
         if let Some(y) = new_y {
             self.pan_offset.y = -y as f32;
+        }
+
+        // How big the size is that's being changed in the tool's settings. High up, where the mobile UI's
+        // settings don't cover it.
+        if let Some(radius) = shared.raster_settings.size_preview.take() {
+            let at = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.3);
+            let on_raster = shared.active_layer_id
+                .and_then(|id| shared.action_executor.document().get_layer(&id))
+                .is_some_and(|l| matches!(l, lightningbeam_core::layer::AnyLayer::Raster(_)));
+            if on_raster && crate::tools::raster_tool_def(shared.selected_tool).is_some() {
+                self.draw_brush_cursor(ui, rect, at, shared);
+            } else {
+                for (width, color) in [(3.0, egui::Color32::BLACK), (1.5, egui::Color32::WHITE)] {
+                    ui.painter_at(rect).circle_stroke(at, (radius * self.zoom).max(1.0), egui::Stroke::new(width, color));
+                }
+            }
         }
 
         // Set custom tool cursor when pointer is over the stage canvas.

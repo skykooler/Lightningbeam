@@ -177,6 +177,40 @@ pub struct RasterToolSettings {
     /// The bone whose weights are being painted (must belong to the active raster layer's armature
     /// group). `None` ⇒ nothing to paint into (the stage shows a hint).
     pub weight_paint_bone: Option<uuid::Uuid>,
+    // --- What the tool settings ask of the stage, for touchscreens, which have no Enter, Esc or Alt ---
+    pub tool_request: Option<ToolRequest>,
+    pub source_pick: SourcePick,
+    /// Radius in canvas pixels to show on the stage while it's being changed
+    pub size_preview: Option<f32>,
+}
+
+/// Finish what a tool has started
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRequest {
+    Apply,
+    Cancel,
+}
+
+/// Choosing where clone and healing brushes copy from, by touching the stage
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourcePick {
+    #[default]
+    Off,
+    Waiting,
+    /// Chosen, but still being touched
+    Picked,
+}
+
+/// Shown by the tools that copy from a source point
+pub fn source_ui(ui: &mut egui::Ui, s: &mut RasterToolSettings) {
+    ui.horizontal(|ui| {
+        ui.label(if s.clone_source.is_none() { "No source point yet." } else { "Source point set." });
+        let waiting = s.source_pick != SourcePick::Off;
+        let button = egui::Button::new("Set Source").selected(waiting);
+        if ui.add(button).on_hover_text("Then click the stage. Or Alt+click it.").clicked() {
+            s.source_pick = if waiting { SourcePick::Off } else { SourcePick::Waiting };
+        }
+    });
 }
 
 impl RasterToolSettings {
@@ -279,6 +313,9 @@ impl Default for RasterToolSettings {
             gradient_opacity: 1.0,
             weight_paint: false,
             weight_paint_bone: None,
+            tool_request: None,
+            source_pick: SourcePick::Off,
+            size_preview: None,
         }
     }
 }

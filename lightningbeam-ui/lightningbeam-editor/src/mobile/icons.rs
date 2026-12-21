@@ -45,6 +45,7 @@ pub const PAUSE: &str = "\u{e12e}";
 pub const REPEAT: &str = "\u{e146}"; // cycle / loop region toggle
 pub const TRASH: &str = "\u{e18d}"; // delete a take
 pub const SETTINGS: &str = "\u{e154}";
+pub const SLIDERS: &str = "\u{e29a}";
 pub const SEARCH: &str = "\u{e151}";
 pub const PLUS: &str = "\u{e13d}";
 pub const X: &str = "\u{e1b2}";

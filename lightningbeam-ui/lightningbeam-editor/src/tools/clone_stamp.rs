@@ -14,8 +14,6 @@ impl RasterToolDef for CloneStampTool {
     fn tool_params(&self, _s: &RasterToolSettings) -> [f32; 4] { [0.0; 4] }
     fn uses_alt_click(&self) -> bool { true }
     fn render_ui(&self, ui: &mut egui::Ui, s: &mut RasterToolSettings) {
-        if s.clone_source.is_none() {
-            ui.label("Alt+click to set source point.");
-        }
+        super::source_ui(ui, s);
     }
 }

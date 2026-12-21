@@ -270,390 +270,400 @@ impl InfopanelPane {
 
     /// Render tool-specific options section
     fn render_tool_section(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState) {
-        let tool = *shared.selected_tool;
-
-        let active_is_raster = shared.active_layer_id
-            .and_then(|id| shared.action_executor.document().get_layer(&id))
-            .map_or(false, |l| matches!(l, AnyLayer::Raster(_)));
-
-        let raster_tool_def = active_is_raster.then(|| crate::tools::raster_tool_def(&tool)).flatten();
-        let is_raster_paint_tool = raster_tool_def.is_some();
-
-        // Only show tool options for tools that have options
-        let is_vector_tool = !active_is_raster && matches!(
-            tool,
-            Tool::Select | Tool::BezierEdit | Tool::Draw | Tool::Rectangle
-            | Tool::Ellipse | Tool::Line | Tool::Polygon
-        );
-        let is_raster_transform = active_is_raster
-            && matches!(tool, Tool::Transform)
-            && shared.selection.raster_floating.is_some();
-
-        let is_raster_select = active_is_raster && matches!(tool, Tool::Select);
-        let is_raster_shape = active_is_raster && matches!(
-            tool,
-            Tool::Rectangle | Tool::Ellipse | Tool::Line | Tool::Polygon
-        );
-        let has_options = is_vector_tool || is_raster_paint_tool || is_raster_transform
-            || is_raster_select || is_raster_shape || matches!(
-            tool,
-            Tool::PaintBucket | Tool::RegionSelect | Tool::MagicWand | Tool::QuickSelect
-            | Tool::Warp | Tool::Liquify | Tool::Gradient | Tool::Eyedropper
-        );
-
-        if !has_options {
-            return;
-        }
-
-        let header_label = if is_raster_transform {
-            "Raster Transform"
-        } else {
-            raster_tool_def.map(|d| d.header_label()).unwrap_or("Tool Options")
-        };
-
+        let Some(header_label) = tool_options_label(shared) else { return };
         egui::CollapsingHeader::new(header_label)
             .id_salt(("tool_options", path))
             .default_open(self.tool_section_open)
             .show(ui, |ui| {
                 self.tool_section_open = true;
                 ui.add_space(4.0);
-
-                if is_vector_tool {
-                    ui.checkbox(shared.snap_enabled, "Snap to Geometry");
-                    ui.add_space(2.0);
-                }
-
-                // Raster transform tool hint.
-                if is_raster_transform {
-                    ui.label("Drag handles to move, scale, or rotate.");
-                    ui.add_space(4.0);
-                    ui.label("Enter — apply    Esc — cancel");
-                    ui.add_space(4.0);
-                    return;
-                }
-
-                // Raster paint tool: tool-unique controls, then the shared brush controls
-                // (library, color, size/strength/hardness/spacing) that every brush tool gets.
-                if let Some(def) = raster_tool_def {
-                    def.render_ui(ui, shared.raster_settings);
-                    self.render_raster_tool_options(ui, shared, def);
-                }
-
-                match tool {
-                    Tool::Draw if !is_raster_paint_tool => {
-                        // Stroke width
-                        ui.horizontal(|ui| {
-                            ui.label("Stroke Width:");
-                            ui.add(DragValue::new(shared.stroke_width).speed(0.1).range(0.1..=100.0));
-                        });
-
-                        // Simplify mode
-                        ui.horizontal(|ui| {
-                            ui.label("Simplify:");
-                            egui::ComboBox::from_id_salt(("draw_simplify", path))
-                                .selected_text(match shared.draw_simplify_mode {
-                                    SimplifyMode::Corners => "Corners",
-                                    SimplifyMode::Smooth => "Smooth",
-                                    SimplifyMode::Verbatim => "Verbatim",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        shared.draw_simplify_mode,
-                                        SimplifyMode::Corners,
-                                        "Corners",
-                                    );
-                                    ui.selectable_value(
-                                        shared.draw_simplify_mode,
-                                        SimplifyMode::Smooth,
-                                        "Smooth",
-                                    );
-                                    ui.selectable_value(
-                                        shared.draw_simplify_mode,
-                                        SimplifyMode::Verbatim,
-                                        "Verbatim",
-                                    );
-                                });
-                        });
-
-                        // Fill shape toggle
-                        ui.checkbox(shared.fill_enabled, "Fill Shape");
-                    }
-
-                    Tool::Rectangle | Tool::Ellipse => {
-                        // Stroke width
-                        ui.horizontal(|ui| {
-                            ui.label("Stroke Width:");
-                            ui.add(DragValue::new(shared.stroke_width).speed(0.1).range(0.1..=100.0));
-                        });
-
-                        // Fill shape toggle
-                        ui.checkbox(shared.fill_enabled, "Fill Shape");
-                    }
-
-                    Tool::Eyedropper => {
-                        // Which swatch the sampled color lands in.
-                        render_color_slot_row(ui, &mut shared.raster_settings.eyedropper_use_fg);
-                    }
-
-                    Tool::PaintBucket => {
-                        render_color_slot_row(ui, &mut shared.raster_settings.fill_use_fg);
-
-                        if active_is_raster {
-                            use crate::tools::FillThresholdMode;
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut shared.raster_settings.fill_threshold,
-                                        0.0_f32..=255.0,
-                                    )
-                                    .step_by(1.0),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Softness:");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut shared.raster_settings.fill_softness,
-                                        0.0_f32..=100.0,
-                                    )
-                                    .custom_formatter(|v, _| format!("{:.0}%", v)),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Mode:");
-                                ui.selectable_value(
-                                    &mut shared.raster_settings.fill_threshold_mode,
-                                    FillThresholdMode::Absolute,
-                                    "Absolute",
-                                );
-                                ui.selectable_value(
-                                    &mut shared.raster_settings.fill_threshold_mode,
-                                    FillThresholdMode::Relative,
-                                    "Relative",
-                                );
-                            });
-                        } else {
-                            // Vector: gap tolerance
-                            ui.horizontal(|ui| {
-                                ui.label("Gap Tolerance:");
-                                ui.add(
-                                    DragValue::new(shared.paint_bucket_gap_tolerance)
-                                        .speed(0.1)
-                                        .range(0.0..=50.0),
-                                );
-                            });
-                        }
-                    }
-
-                    Tool::Select if is_raster_select => {
-                        use crate::tools::SelectionShape;
-                        ui.horizontal(|ui| {
-                            ui.label("Shape:");
-                            ui.selectable_value(
-                                &mut shared.raster_settings.select_shape,
-                                SelectionShape::Rect,
-                                "Rectangle",
-                            );
-                            ui.selectable_value(
-                                &mut shared.raster_settings.select_shape,
-                                SelectionShape::Ellipse,
-                                "Ellipse",
-                            );
-                        });
-                    }
-
-                    Tool::MagicWand => {
-                        use crate::tools::FillThresholdMode;
-                        ui.horizontal(|ui| {
-                            ui.label("Threshold:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut shared.raster_settings.wand_threshold,
-                                    0.0_f32..=255.0,
-                                )
-                                .step_by(1.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Mode:");
-                            ui.selectable_value(
-                                &mut shared.raster_settings.wand_mode,
-                                FillThresholdMode::Absolute,
-                                "Absolute",
-                            );
-                            ui.selectable_value(
-                                &mut shared.raster_settings.wand_mode,
-                                FillThresholdMode::Relative,
-                                "Relative",
-                            );
-                        });
-                        ui.checkbox(&mut shared.raster_settings.wand_contiguous, "Contiguous");
-                    }
-
-                    Tool::QuickSelect => {
-                        use crate::tools::FillThresholdMode;
-                        ui.horizontal(|ui| {
-                            ui.label("Radius:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut shared.raster_settings.quick_select_radius,
-                                    1.0_f32..=200.0,
-                                )
-                                .step_by(1.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Threshold:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut shared.raster_settings.wand_threshold,
-                                    0.0_f32..=255.0,
-                                )
-                                .step_by(1.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Mode:");
-                            ui.selectable_value(
-                                &mut shared.raster_settings.wand_mode,
-                                FillThresholdMode::Absolute,
-                                "Absolute",
-                            );
-                            ui.selectable_value(
-                                &mut shared.raster_settings.wand_mode,
-                                FillThresholdMode::Relative,
-                                "Relative",
-                            );
-                        });
-                    }
-
-                    Tool::Warp => {
-                        ui.horizontal(|ui| {
-                            ui.label("Grid:");
-                            let cols = shared.raster_settings.warp_grid_cols;
-                            let rows = shared.raster_settings.warp_grid_rows;
-                            for (label, c, r) in [("3×3", 3u32, 3u32), ("4×4", 4, 4), ("5×5", 5, 5), ("8×8", 8, 8)] {
-                                let selected = cols == c && rows == r;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    shared.raster_settings.warp_grid_cols = c;
-                                    shared.raster_settings.warp_grid_rows = r;
-                                }
-                            }
-                        });
-                        ui.small("Enter to commit · Escape to cancel");
-                    }
-
-                    Tool::Liquify => {
-                        use crate::tools::LiquifyMode;
-                        ui.horizontal(|ui| {
-                            ui.label("Mode:");
-                            for (label, mode) in [
-                                ("Push",        LiquifyMode::Push),
-                                ("Pucker",       LiquifyMode::Pucker),
-                                ("Bloat",        LiquifyMode::Bloat),
-                                ("Smooth",       LiquifyMode::Smooth),
-                                ("Reconstruct",  LiquifyMode::Reconstruct),
-                            ] {
-                                let selected = shared.raster_settings.liquify_mode == mode;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    shared.raster_settings.liquify_mode = mode;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Radius:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut shared.raster_settings.liquify_radius,
-                                    5.0_f32..=500.0,
-                                )
-                                .step_by(1.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Strength:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut shared.raster_settings.liquify_strength,
-                                    0.01_f32..=1.0,
-                                )
-                                .step_by(0.01),
-                            );
-                        });
-                        ui.small("Enter to commit · Escape to cancel");
-                    }
-
-                    Tool::Polygon => {
-                        // Number of sides
-                        ui.horizontal(|ui| {
-                            ui.label("Sides:");
-                            let mut sides = *shared.polygon_sides as i32;
-                            if ui.add(DragValue::new(&mut sides).range(3..=20)).changed() {
-                                *shared.polygon_sides = sides.max(3) as u32;
-                            }
-                        });
-
-                        // Stroke width
-                        ui.horizontal(|ui| {
-                            ui.label("Stroke Width:");
-                            ui.add(DragValue::new(shared.stroke_width).speed(0.1).range(0.1..=100.0));
-                        });
-
-                        // Fill shape toggle
-                        ui.checkbox(shared.fill_enabled, "Fill Shape");
-                    }
-
-                    Tool::Line => {
-                        // Stroke width
-                        ui.horizontal(|ui| {
-                            ui.label("Stroke Width:");
-                            ui.add(DragValue::new(shared.stroke_width).speed(0.1).range(0.1..=100.0));
-                        });
-                    }
-
-                    Tool::RegionSelect => {
-                        use lightningbeam_core::tool::RegionSelectMode;
-                        ui.horizontal(|ui| {
-                            ui.label("Mode:");
-                            if ui.selectable_label(
-                                *shared.region_select_mode == RegionSelectMode::Rectangle,
-                                "Rectangle",
-                            ).clicked() {
-                                *shared.region_select_mode = RegionSelectMode::Rectangle;
-                            }
-                            if ui.selectable_label(
-                                *shared.region_select_mode == RegionSelectMode::Lasso,
-                                "Lasso",
-                            ).clicked() {
-                                *shared.region_select_mode = RegionSelectMode::Lasso;
-                            }
-                        });
-                    }
-
-                    Tool::Gradient => {
-                        if active_is_raster {
-                            ui.horizontal(|ui| {
-                                ui.label("Opacity:");
-                                ui.add(egui::Slider::new(
-                                    &mut shared.raster_settings.gradient_opacity,
-                                    0.0_f32..=1.0,
-                                ).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                            });
-                            ui.add_space(4.0);
-                        }
-                        gradient_stop_editor(
-                            ui,
-                            &mut shared.raster_settings.gradient,
-                            &mut self.selected_tool_gradient_stop,
-                        );
-                    }
-
-                    _ => {}
-                }
-
+                self.render_tool_options(ui, path, shared);
                 ui.add_space(4.0);
             });
+    }
+
+    /// The mobile UI's tool settings: the colors, which are in the toolbar on desktop, and the tool's options
+    pub fn render_tool_settings(&mut self, ui: &mut Ui, rect: egui::Rect, path: &NodePath, shared: &mut SharedPaneState) {
+        let content_rect = rect.shrink2(egui::vec2(16.0, 4.0));
+        let mut content_ui = ui.new_child(
+            egui::UiBuilder::new().max_rect(content_rect).layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        egui::ScrollArea::vertical().id_salt(("tool_settings_scroll", path, *shared.selected_tool as usize)).show(&mut content_ui, |ui| {
+            ui.set_min_width(content_rect.width() - ui.spacing().scroll.bar_width);
+            // Leave room for a label before each slider and a value after it
+            ui.spacing_mut().slider_width = (content_rect.width() - 190.0).clamp(80.0, 320.0);
+            if tool_has_colors(shared) {
+                let is_raster = active_is_raster(shared);
+                ui.horizontal(|ui| {
+                    for (label, id, color) in [
+                        (if is_raster { "FG" } else { "Stroke" }, "stroke", &mut *shared.stroke_color),
+                        (if is_raster { "BG" } else { "Fill" }, "fill", &mut *shared.fill_color),
+                    ] {
+                        ui.label(label);
+                        let (swatch, _) = ui.allocate_exact_size(egui::vec2(52.0, 38.0), egui::Sense::hover());
+                        crate::widgets::color_swatch::color_swatch(ui, ui.id().with(("tool_color", id)), swatch, color);
+                        ui.add_space(8.0);
+                    }
+                    if ui.button("Swap").clicked() {
+                        std::mem::swap(shared.stroke_color, shared.fill_color);
+                    }
+                });
+            }
+            if tool_options_label(shared).is_some() {
+                self.render_tool_options(ui, path, shared);
+            }
+            if let Some(layer_id) = *shared.active_layer_id {
+                self.render_text_layer_section(ui, path, shared, layer_id);
+            }
+            ui.add_space(8.0);
+        });
+    }
+
+    fn render_tool_options(&mut self, ui: &mut Ui, path: &NodePath, shared: &mut SharedPaneState) {
+        let tool = *shared.selected_tool;
+
+        let active_is_raster = active_is_raster(shared);
+
+        let raster_tool_def = active_is_raster.then(|| crate::tools::raster_tool_def(&tool)).flatten();
+        let is_raster_paint_tool = raster_tool_def.is_some();
+
+        let is_vector_tool = !active_is_raster && has_vector_options(tool);
+        let is_raster_transform = is_raster_transform(shared);
+        let is_raster_select = active_is_raster && matches!(tool, Tool::Select);
+
+        if is_vector_tool {
+            ui.checkbox(shared.snap_enabled, "Snap to Geometry");
+            ui.add_space(2.0);
+        }
+
+        // Raster transform tool hint.
+        if is_raster_transform {
+            ui.label("Drag handles to move, scale, or rotate.");
+            ui.add_space(4.0);
+            if !shared.is_mobile {
+                render_apply_buttons(ui, shared);
+            }
+            ui.add_space(4.0);
+            return;
+        }
+
+        // Raster paint tool: tool-unique controls, then the shared brush controls
+        // (library, color, size/strength/hardness/spacing) that every brush tool gets.
+        if let Some(def) = raster_tool_def {
+            def.render_ui(ui, shared.raster_settings);
+            self.render_raster_tool_options(ui, shared, def);
+        }
+
+        match tool {
+            Tool::Draw if !is_raster_paint_tool => {
+                // Stroke width
+                render_stroke_width_row(ui, shared);
+
+                // Simplify mode
+                ui.horizontal(|ui| {
+                    ui.label("Simplify:");
+                    egui::ComboBox::from_id_salt(("draw_simplify", path))
+                        .selected_text(match shared.draw_simplify_mode {
+                            SimplifyMode::Corners => "Corners",
+                            SimplifyMode::Smooth => "Smooth",
+                            SimplifyMode::Verbatim => "Verbatim",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                shared.draw_simplify_mode,
+                                SimplifyMode::Corners,
+                                "Corners",
+                            );
+                            ui.selectable_value(
+                                shared.draw_simplify_mode,
+                                SimplifyMode::Smooth,
+                                "Smooth",
+                            );
+                            ui.selectable_value(
+                                shared.draw_simplify_mode,
+                                SimplifyMode::Verbatim,
+                                "Verbatim",
+                            );
+                        });
+                });
+
+                // Fill shape toggle
+                ui.checkbox(shared.fill_enabled, "Fill Shape");
+            }
+
+            Tool::Rectangle | Tool::Ellipse => {
+                // Stroke width
+                render_stroke_width_row(ui, shared);
+
+                // Fill shape toggle
+                ui.checkbox(shared.fill_enabled, "Fill Shape");
+            }
+
+            Tool::Eyedropper => {
+                // Which swatch the sampled color lands in.
+                render_color_slot_row(ui, &mut shared.raster_settings.eyedropper_use_fg);
+            }
+
+            Tool::PaintBucket => {
+                render_color_slot_row(ui, &mut shared.raster_settings.fill_use_fg);
+
+                if active_is_raster {
+                    use crate::tools::FillThresholdMode;
+                    ui.horizontal(|ui| {
+                        ui.label("Threshold:");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut shared.raster_settings.fill_threshold,
+                                0.0_f32..=255.0,
+                            )
+                            .step_by(1.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Softness:");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut shared.raster_settings.fill_softness,
+                                0.0_f32..=100.0,
+                            )
+                            .custom_formatter(|v, _| format!("{:.0}%", v)),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Mode:");
+                        ui.selectable_value(
+                            &mut shared.raster_settings.fill_threshold_mode,
+                            FillThresholdMode::Absolute,
+                            "Absolute",
+                        );
+                        ui.selectable_value(
+                            &mut shared.raster_settings.fill_threshold_mode,
+                            FillThresholdMode::Relative,
+                            "Relative",
+                        );
+                    });
+                } else {
+                    // Vector: gap tolerance
+                    ui.horizontal(|ui| {
+                        ui.label("Gap Tolerance:");
+                        ui.add(
+                            DragValue::new(shared.paint_bucket_gap_tolerance)
+                                .speed(0.1)
+                                .range(0.0..=50.0),
+                        );
+                    });
+                }
+            }
+
+            Tool::Select if is_raster_select => {
+                use crate::tools::SelectionShape;
+                ui.horizontal(|ui| {
+                    ui.label("Shape:");
+                    ui.selectable_value(
+                        &mut shared.raster_settings.select_shape,
+                        SelectionShape::Rect,
+                        "Rectangle",
+                    );
+                    ui.selectable_value(
+                        &mut shared.raster_settings.select_shape,
+                        SelectionShape::Ellipse,
+                        "Ellipse",
+                    );
+                });
+            }
+
+            Tool::MagicWand => {
+                use crate::tools::FillThresholdMode;
+                ui.horizontal(|ui| {
+                    ui.label("Threshold:");
+                    ui.add(
+                        egui::Slider::new(
+                            &mut shared.raster_settings.wand_threshold,
+                            0.0_f32..=255.0,
+                        )
+                        .step_by(1.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    ui.selectable_value(
+                        &mut shared.raster_settings.wand_mode,
+                        FillThresholdMode::Absolute,
+                        "Absolute",
+                    );
+                    ui.selectable_value(
+                        &mut shared.raster_settings.wand_mode,
+                        FillThresholdMode::Relative,
+                        "Relative",
+                    );
+                });
+                ui.checkbox(&mut shared.raster_settings.wand_contiguous, "Contiguous");
+            }
+
+            Tool::QuickSelect => {
+                use crate::tools::FillThresholdMode;
+                ui.horizontal(|ui| {
+                    ui.label("Radius:");
+                    let slider = ui.add(
+                        egui::Slider::new(
+                            &mut shared.raster_settings.quick_select_radius,
+                            1.0_f32..=200.0,
+                        )
+                        .step_by(1.0),
+                    );
+if slider.dragged() {
+    shared.raster_settings.size_preview = Some(shared.raster_settings.quick_select_radius);
+}
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Threshold:");
+                    ui.add(
+                        egui::Slider::new(
+                            &mut shared.raster_settings.wand_threshold,
+                            0.0_f32..=255.0,
+                        )
+                        .step_by(1.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    ui.selectable_value(
+                        &mut shared.raster_settings.wand_mode,
+                        FillThresholdMode::Absolute,
+                        "Absolute",
+                    );
+                    ui.selectable_value(
+                        &mut shared.raster_settings.wand_mode,
+                        FillThresholdMode::Relative,
+                        "Relative",
+                    );
+                });
+            }
+
+            Tool::Warp => {
+                ui.horizontal(|ui| {
+                    ui.label("Grid:");
+                    let cols = shared.raster_settings.warp_grid_cols;
+                    let rows = shared.raster_settings.warp_grid_rows;
+                    for (label, c, r) in [("3×3", 3u32, 3u32), ("4×4", 4, 4), ("5×5", 5, 5), ("8×8", 8, 8)] {
+                        let selected = cols == c && rows == r;
+                        if ui.selectable_label(selected, label).clicked() {
+                            shared.raster_settings.warp_grid_cols = c;
+                            shared.raster_settings.warp_grid_rows = r;
+                        }
+                    }
+                });
+                if !shared.is_mobile {
+                    render_apply_buttons(ui, shared);
+                }
+            }
+
+            Tool::Liquify => {
+                use crate::tools::LiquifyMode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Mode:");
+                    for (label, mode) in [
+                        ("Push",        LiquifyMode::Push),
+                        ("Pucker",       LiquifyMode::Pucker),
+                        ("Bloat",        LiquifyMode::Bloat),
+                        ("Smooth",       LiquifyMode::Smooth),
+                        ("Reconstruct",  LiquifyMode::Reconstruct),
+                    ] {
+                        let selected = shared.raster_settings.liquify_mode == mode;
+                        if ui.selectable_label(selected, label).clicked() {
+                            shared.raster_settings.liquify_mode = mode;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Radius:");
+                    let slider = ui.add(
+                        egui::Slider::new(
+                            &mut shared.raster_settings.liquify_radius,
+                            5.0_f32..=500.0,
+                        )
+                        .step_by(1.0),
+                    );
+if slider.dragged() {
+    shared.raster_settings.size_preview = Some(shared.raster_settings.liquify_radius);
+}
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Strength:");
+                    ui.add(
+                        egui::Slider::new(
+                            &mut shared.raster_settings.liquify_strength,
+                            0.01_f32..=1.0,
+                        )
+                        .step_by(0.01),
+                    );
+                });
+                if !shared.is_mobile {
+                    render_apply_buttons(ui, shared);
+                }
+            }
+
+            Tool::Polygon => {
+                // Number of sides
+                ui.horizontal(|ui| {
+                    ui.label("Sides:");
+                    let mut sides = *shared.polygon_sides as i32;
+                    if ui.add(DragValue::new(&mut sides).range(3..=20)).changed() {
+                        *shared.polygon_sides = sides.max(3) as u32;
+                    }
+                });
+
+                // Stroke width
+                render_stroke_width_row(ui, shared);
+
+                // Fill shape toggle
+                ui.checkbox(shared.fill_enabled, "Fill Shape");
+            }
+
+            Tool::Line => {
+                // Stroke width
+                render_stroke_width_row(ui, shared);
+            }
+
+            Tool::RegionSelect => {
+                use lightningbeam_core::tool::RegionSelectMode;
+                ui.horizontal(|ui| {
+                    ui.label("Mode:");
+                    if ui.selectable_label(
+                        *shared.region_select_mode == RegionSelectMode::Rectangle,
+                        "Rectangle",
+                    ).clicked() {
+                        *shared.region_select_mode = RegionSelectMode::Rectangle;
+                    }
+                    if ui.selectable_label(
+                        *shared.region_select_mode == RegionSelectMode::Lasso,
+                        "Lasso",
+                    ).clicked() {
+                        *shared.region_select_mode = RegionSelectMode::Lasso;
+                    }
+                });
+            }
+
+            Tool::Gradient => {
+                if active_is_raster {
+                    ui.horizontal(|ui| {
+                        ui.label("Opacity:");
+                        ui.add(egui::Slider::new(
+                            &mut shared.raster_settings.gradient_opacity,
+                            0.0_f32..=1.0,
+                        ).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                    });
+                    ui.add_space(4.0);
+                }
+                gradient_stop_editor(
+                    ui,
+                    &mut shared.raster_settings.gradient,
+                    &mut self.selected_tool_gradient_stop,
+                );
+            }
+
+            _ => {}
+        }
     }
 
     /// Render the shared controls every dab-painting tool has: the brush library, the FG/BG
@@ -667,20 +677,25 @@ impl InfopanelPane {
         def: &'static dyn crate::tools::RasterToolDef,
     ) {
         let kind = def.brush_kind();
-        self.render_brush_preset_grid(ui, shared, kind);
-        ui.add_space(2.0);
+        // It's tall, so on mobile it goes last, to keep the sliders in view
+        if !shared.is_mobile {
+            self.render_brush_preset_grid(ui, shared, kind);
+            ui.add_space(2.0);
+        }
 
         if def.uses_color() {
             render_color_slot_row(ui, &mut shared.raster_settings.brush_mut(kind).use_fg);
         }
 
         let slot = shared.raster_settings.brush_mut(kind);
+        let mut resizing = None;
 
         ui.horizontal(|ui| {
             ui.label("Size:");
-            ui.add(egui::Slider::new(&mut slot.radius, 1.0_f32..=500.0)
+            let slider = ui.add(egui::Slider::new(&mut slot.radius, 1.0_f32..=500.0)
                 .logarithmic(true)
                 .suffix(" px"));
+            resizing = slider.dragged().then_some(slot.radius);
         });
         ui.horizontal(|ui| {
             ui.label(format!("{}:", def.strength_label()));
@@ -706,6 +721,12 @@ impl InfopanelPane {
                     .suffix("°")
                     .custom_formatter(|v, _| format!("{:.0}°", v)));
             });
+        }
+        if resizing.is_some() {
+            shared.raster_settings.size_preview = resizing;
+        }
+        if shared.is_mobile {
+            self.render_brush_preset_grid(ui, shared, kind);
         }
     }
 
@@ -1994,7 +2015,10 @@ impl PaneRenderer for InfopanelPane {
                 ui.set_min_width(content_rect.width() - 16.0);
 
                 // 1. Tool options section (always shown if tool has options)
-                self.render_tool_section(ui, path, shared);
+                // On mobile they have their own place, see `render_tool_settings`
+                if !shared.is_mobile {
+                    self.render_tool_section(ui, path, shared);
+                }
 
                 // 2. Focus-driven content
                 // Clone focus to avoid borrow issues with shared
@@ -2071,6 +2095,96 @@ impl PaneRenderer for InfopanelPane {
     fn name(&self) -> &str {
         "Info Panel"
     }
+}
+
+fn active_is_raster(shared: &SharedPaneState) -> bool {
+    shared.active_layer_id
+        .and_then(|id| shared.action_executor.document().get_layer(&id))
+        .is_some_and(|l| matches!(l, AnyLayer::Raster(_)))
+}
+
+fn has_vector_options(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::Select | Tool::BezierEdit | Tool::Draw | Tool::Rectangle | Tool::Ellipse | Tool::Line | Tool::Polygon
+    )
+}
+
+fn is_raster_transform(shared: &SharedPaneState) -> bool {
+    active_is_raster(shared)
+        && matches!(*shared.selected_tool, Tool::Transform)
+        && shared.selection.raster_floating.is_some()
+}
+
+/// What to call the selected tool's options, if it has any
+fn tool_options_label(shared: &SharedPaneState) -> Option<&'static str> {
+    let tool = *shared.selected_tool;
+    if is_raster_transform(shared) {
+        return Some("Raster Transform");
+    }
+    let has_options = if active_is_raster(shared) {
+        if let Some(def) = crate::tools::raster_tool_def(&tool) {
+            return Some(def.header_label());
+        }
+        matches!(tool, Tool::Select | Tool::Rectangle | Tool::Ellipse | Tool::Line | Tool::Polygon)
+    } else {
+        has_vector_options(tool)
+    };
+    let has_options = has_options || matches!(
+        tool,
+        Tool::PaintBucket | Tool::RegionSelect | Tool::MagicWand | Tool::QuickSelect
+        | Tool::Warp | Tool::Liquify | Tool::Gradient | Tool::Eyedropper
+    );
+    has_options.then_some("Tool Options")
+}
+
+/// Whether the active layer can be drawn on with the stroke and fill colors
+pub fn tool_has_colors(shared: &SharedPaneState) -> bool {
+    match shared.active_layer_id.and_then(|id| shared.action_executor.document().get_layer(&id)) {
+        None | Some(AnyLayer::Vector(_) | AnyLayer::Raster(_)) => true,
+        Some(_) => false,
+    }
+}
+
+/// Whether [`InfopanelPane::render_tool_settings`] has anything to show
+pub fn has_tool_settings(shared: &SharedPaneState) -> bool {
+    tool_has_colors(shared)
+        || tool_options_label(shared).is_some()
+        || shared.active_layer_id
+            .and_then(|id| shared.action_executor.document().get_layer(&id))
+            .is_some_and(|l| matches!(l, AnyLayer::Text(_)))
+}
+
+fn render_stroke_width_row(ui: &mut Ui, shared: &mut SharedPaneState) {
+    ui.horizontal(|ui| {
+        ui.label("Stroke Width:");
+        let response = if shared.is_mobile {
+            ui.add(egui::Slider::new(shared.stroke_width, 0.1..=100.0).logarithmic(true).max_decimals(1))
+        } else {
+            ui.add(DragValue::new(shared.stroke_width).speed(0.1).range(0.1..=100.0))
+        };
+        if response.dragged() {
+            shared.raster_settings.size_preview = Some(*shared.stroke_width as f32 / 2.0);
+        }
+    });
+}
+
+/// Whether the selected tool's changes have to be applied
+pub fn tool_has_apply(shared: &SharedPaneState) -> bool {
+    is_raster_transform(shared) || (active_is_raster(shared) && matches!(*shared.selected_tool, Tool::Warp | Tool::Liquify))
+}
+
+/// Finish or undo what the tool has done so far. On mobile they're next to the settings' title.
+pub fn render_apply_buttons(ui: &mut Ui, shared: &mut SharedPaneState) {
+    use crate::tools::ToolRequest;
+    ui.horizontal(|ui| {
+        if ui.button("Apply").on_hover_text("Enter").clicked() {
+            shared.raster_settings.tool_request = Some(ToolRequest::Apply);
+        }
+        if ui.button("Cancel").on_hover_text("Esc").clicked() {
+            shared.raster_settings.tool_request = Some(ToolRequest::Cancel);
+        }
+    });
 }
 
 /// The FG/BG selector shared by every tool that reads or writes a color (brush, paint bucket,

@@ -16,6 +16,7 @@ use crate::RenderContext;
 
 const FAB_R: f32 = 26.0;
 const IR: f32 = 20.0;
+const SETTINGS_R: f32 = 22.0;
 const PRIMARY: [Tool; 14] = [
     Tool::Select,
     Tool::Draw,
@@ -58,7 +59,7 @@ fn tool_icon(t: Tool) -> &'static str {
         Tool::BezierEdit => icons::PEN_TOOL,
         Tool::MagicWand | Tool::QuickSelect => icons::WAND_SPARKLES,
         Tool::Split => icons::SCISSORS,
-        _ => icons::BRUSH,
+        _ => icons::tool_glyph(t).unwrap_or(icons::BRUSH),
     }
 }
 
@@ -99,7 +100,37 @@ fn close_all(state: &mut MobileState) {
     state.omni_create_open = false;
 }
 
-pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, state: &mut MobileState, pal: &Palette) {
+/// The part of `region` that `sheet` leaves for the buttons
+pub fn area(region: egui::Rect, sheet: Option<egui::Rect>, landscape: bool) -> egui::Rect {
+    match sheet {
+        Some(sheet) if landscape => egui::Rect::from_min_max(region.min, egui::pos2(sheet.left(), region.bottom())),
+        Some(sheet) => egui::Rect::from_min_max(region.min, egui::pos2(region.right(), sheet.top())),
+        None => region,
+    }
+}
+
+fn fab_center(area: egui::Rect) -> egui::Pos2 {
+    area.max - egui::Vec2::splat(18.0 + FAB_R)
+}
+
+fn settings_center(area: egui::Rect) -> egui::Pos2 {
+    let distance = FAB_R + 14.0 + SETTINGS_R;
+    // Next to the omnibutton if there's little height, as in landscape
+    if area.height() < 260.0 {
+        fab_center(area) - egui::vec2(distance, 0.0)
+    } else {
+        fab_center(area) - egui::vec2(0.0, distance)
+    }
+}
+
+/// Where the omnibutton and the tool settings button are
+pub fn buttons_rect(area: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(fab_center(area), egui::Vec2::splat(FAB_R * 2.0))
+        .union(egui::Rect::from_center_size(settings_center(area), egui::Vec2::splat(SETTINGS_R * 2.0)))
+}
+
+/// `area` is what's left of `region` next to a sheet, if one is open
+pub fn render(ui: &mut egui::Ui, region: egui::Rect, area: egui::Rect, rc: &mut RenderContext, state: &mut MobileState, pal: &Palette) {
     let ctx_tools: Vec<Tool> = Tool::for_layer_type(active_layer_type(rc)).to_vec();
     let primary: Vec<Tool> = PRIMARY
         .iter()
@@ -111,11 +142,7 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
 
     // Tools are only relevant when the Stage is on screen. Off-Stage the omnibutton is purely a
     // "+New" create button.
-    let stage_slot = super::STACK
-        .iter()
-        .position(|p| *p == super::StackPane::Stage)
-        .unwrap_or(2);
-    let stage_visible = (state.window_top..state.window_top + state.window_count).contains(&stage_slot);
+    let stage_visible = super::stage_visible(state);
     if !stage_visible {
         state.omni_open = false; // no tool radial off-Stage
     }
@@ -130,7 +157,7 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
         state.omni_create_open = true;
     }
 
-    let fab_center = egui::pos2(region.right() - 18.0 - FAB_R, region.bottom() - 18.0 - FAB_R);
+    let fab_center = fab_center(area);
 
     if state.omni_grid_open {
         // Full-tools grid.
@@ -232,11 +259,15 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
         }
     }
 
+    let open = state.omni_open || state.omni_grid_open || state.omni_create_open;
+    if stage_visible && !open && crate::panes::infopanel::has_tool_settings(&rc.shared) {
+        settings_button(ui, settings_center(area), rc, state, pal);
+    }
+
     // The FAB itself (on top). Closed → current tool icon; open → ✕.
     let fab_rect = egui::Rect::from_center_size(fab_center, egui::vec2(FAB_R * 2.0, FAB_R * 2.0));
     let fresp = ui.interact(fab_rect, ui.id().with("mobile_omni_fab"), egui::Sense::click_and_drag());
     ui.painter().circle_filled(fab_center, FAB_R, pal.accent);
-    let open = state.omni_open || state.omni_grid_open || state.omni_create_open;
     let glyph = if open {
         icons::X
     } else if stage_visible {
@@ -247,6 +278,9 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
     ui.painter()
         .text(fab_center, egui::Align2::CENTER_CENTER, glyph, icons::font(22.0), pal.on_accent);
     if fresp.clicked() {
+        state.tool_settings_open = false;
+        state.inspector_dismissed |= state.inspector_visible;
+        state.inspector_visible = false;
         if open {
             close_all(state);
         } else if stage_visible {
@@ -256,6 +290,30 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, rc: &mut RenderContext, sta
         } else {
             state.omni_create_open = true;
         }
+    }
+}
+
+/// Opens the tool's settings. Shows the colors it draws with.
+fn settings_button(ui: &mut egui::Ui, center: egui::Pos2, rc: &RenderContext, state: &mut MobileState, pal: &Palette) {
+    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(SETTINGS_R * 2.0));
+    // (senses drags too, or the stage behind it would get them)
+    let resp = ui.interact(rect, ui.id().with("mobile_tool_settings"), egui::Sense::click_and_drag());
+    let (bg, fg) = if state.tool_settings_open { (pal.accent, pal.on_accent) } else { (petal_bg(&resp, pal), pal.text) };
+    ui.painter().circle_filled(center, SETTINGS_R, bg);
+    ui.painter().circle_stroke(center, SETTINGS_R, egui::Stroke::new(1.0, pal.line));
+    let mut icon_at = center;
+    if crate::panes::infopanel::tool_has_colors(&rc.shared) {
+        icon_at.y -= 5.0;
+        // Fill behind stroke
+        for (x, color) in [(5.0, *rc.shared.fill_color), (-5.0, *rc.shared.stroke_color)] {
+            let dot = center + egui::vec2(x, 11.0);
+            ui.painter().circle_filled(dot, 7.0, pal.text);
+            ui.painter().circle_filled(dot, 5.5, color.to_opaque());
+        }
+    }
+    ui.painter().text(icon_at, egui::Align2::CENTER_CENTER, icons::SLIDERS, icons::font(18.0), fg);
+    if resp.clicked() {
+        state.tool_settings_open = !state.tool_settings_open;
     }
 }
 

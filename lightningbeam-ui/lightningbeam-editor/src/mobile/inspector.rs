@@ -7,7 +7,7 @@ use lightningbeam_core::pane::PaneType;
 use lightningbeam_core::selection::FocusSelection;
 
 use super::{surface, MobileState, Palette, MOBILE_NS};
-use crate::panes::{NodePath, SharedPaneState};
+use crate::panes::{infopanel, NodePath, PaneInstance, SharedPaneState};
 use crate::RenderContext;
 
 const GRAB_H: f32 = 16.0;
@@ -117,43 +117,7 @@ pub fn render(
     pal: &Palette,
     landscape: bool,
 ) {
-    // Panel background + border, with rounded corners on the edge that faces the content (top in
-    // portrait, left in landscape).
-    let radius = if landscape {
-        egui::CornerRadius { nw: 14, ne: 0, sw: 14, se: 0 }
-    } else {
-        egui::CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }
-    };
-    ui.painter().rect_filled(rect, radius, pal.surface_alt);
-    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-
-    // Grab handle — top strip (portrait, drags height) or left strip (landscape, drags width).
-    // `content_area` is the panel minus the grab strip.
-    let content_area = if landscape {
-        let grab = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + GRAB_H, rect.bottom()));
-        let gresp = ui.interact(grab, ui.id().with("mobile_inspector_grab"), egui::Sense::drag());
-        let pill = egui::Rect::from_center_size(grab.center(), egui::vec2(4.0, 34.0));
-        ui.painter().rect_filled(pill, 2.0, if gresp.hovered() || gresp.dragged() { pal.accent } else { pal.line });
-        if gresp.dragged() && region.width() > 1.0 {
-            state.inspector_width_frac = (state.inspector_width_frac - gresp.drag_delta().x / region.width()).clamp(0.2, 0.7);
-        }
-        if gresp.hovered() || gresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        egui::Rect::from_min_max(egui::pos2(grab.right(), rect.top()), rect.max)
-    } else {
-        let grab = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + GRAB_H));
-        let gresp = ui.interact(grab, ui.id().with("mobile_inspector_grab"), egui::Sense::drag());
-        let pill = egui::Rect::from_center_size(grab.center(), egui::vec2(34.0, 4.0));
-        ui.painter().rect_filled(pill, 2.0, if gresp.hovered() || gresp.dragged() { pal.accent } else { pal.line });
-        if gresp.dragged() && region.height() > 1.0 {
-            state.inspector_frac = (state.inspector_frac - gresp.drag_delta().y / region.height()).clamp(0.2, 0.85);
-        }
-        if gresp.hovered() || gresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        egui::Rect::from_min_max(egui::pos2(rect.left(), grab.bottom()), rect.max)
-    };
+    let content_area = sheet_frame(ui, rect, region, state, pal, landscape);
 
     // Single header row (egui widgets — they inherit the mobile touch sizing + theme visuals):
     // title on the left, [Timeline] [Nodes] jump buttons + ✕ close on the right.
@@ -206,5 +170,94 @@ pub fn render(
     );
     if content.height() > 1.0 {
         surface::render_surface_fullbleed(ui, content, &inspector_path(), PaneType::Infopanel, rc);
+    }
+}
+
+/// The current tool's settings, in the inspector's place
+pub fn render_tool_settings(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    region: egui::Rect,
+    rc: &mut RenderContext,
+    state: &mut MobileState,
+    pal: &Palette,
+    landscape: bool,
+) {
+    // Keep touches from reaching the stage behind it
+    ui.interact(rect, ui.id().with("mobile_tool_settings_sheet"), egui::Sense::click_and_drag());
+    let content_area = sheet_frame(ui, rect, region, state, pal, landscape);
+    let head = egui::Rect::from_min_max(content_area.min, egui::pos2(content_area.right(), content_area.top() + HEAD_H));
+    let mut head_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(head.shrink2(egui::vec2(16.0, 5.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    head_ui.label(egui::RichText::new(rc.shared.selected_tool.display_name()).color(pal.text));
+    head_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let close = egui::RichText::new(super::icons::X).font(super::icons::font(18.0));
+        if ui.add(egui::Button::new(close).frame(false)).clicked() {
+            state.tool_settings_open = false;
+        }
+        if infopanel::tool_has_apply(&rc.shared) {
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Max), |ui| {
+                infopanel::render_apply_buttons(ui, &mut rc.shared);
+            });
+        }
+    });
+
+    let content = egui::Rect::from_min_max(egui::pos2(content_area.left(), head.bottom()), content_area.max);
+    if content.height() > 1.0 {
+        let path = inspector_path();
+        if let PaneInstance::Infopanel(pane) = surface::instance(&path, PaneType::Infopanel, rc.pane_instances) {
+            pane.render_tool_settings(ui, content, &path, &mut rc.shared);
+        }
+    }
+}
+
+/// A sheet's background and its handle for resizing. Returns the rest of it.
+fn sheet_frame(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    region: egui::Rect,
+    state: &mut MobileState,
+    pal: &Palette,
+    landscape: bool,
+) -> egui::Rect {
+    // Panel background + border, with rounded corners on the edge that faces the content (top in
+    // portrait, left in landscape).
+    let radius = if landscape {
+        egui::CornerRadius { nw: 14, ne: 0, sw: 14, se: 0 }
+    } else {
+        egui::CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }
+    };
+    ui.painter().rect_filled(rect, radius, pal.surface_alt);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+
+    // Grab handle — top strip (portrait, drags height) or left strip (landscape, drags width).
+    if landscape {
+        let grab = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + GRAB_H, rect.bottom()));
+        let gresp = ui.interact(grab, ui.id().with("mobile_inspector_grab"), egui::Sense::drag());
+        let pill = egui::Rect::from_center_size(grab.center(), egui::vec2(4.0, 34.0));
+        ui.painter().rect_filled(pill, 2.0, if gresp.hovered() || gresp.dragged() { pal.accent } else { pal.line });
+        if gresp.dragged() && region.width() > 1.0 {
+            state.inspector_width_frac = (state.inspector_width_frac - gresp.drag_delta().x / region.width()).clamp(0.2, 0.7);
+        }
+        if gresp.hovered() || gresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        egui::Rect::from_min_max(egui::pos2(grab.right(), rect.top()), rect.max)
+    } else {
+        let grab = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + GRAB_H));
+        let gresp = ui.interact(grab, ui.id().with("mobile_inspector_grab"), egui::Sense::drag());
+        let pill = egui::Rect::from_center_size(grab.center(), egui::vec2(34.0, 4.0));
+        ui.painter().rect_filled(pill, 2.0, if gresp.hovered() || gresp.dragged() { pal.accent } else { pal.line });
+        if gresp.dragged() && region.height() > 1.0 {
+            state.inspector_frac = (state.inspector_frac - gresp.drag_delta().y / region.height()).clamp(0.2, 0.85);
+        }
+        if gresp.hovered() || gresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        egui::Rect::from_min_max(egui::pos2(rect.left(), grab.bottom()), rect.max)
     }
 }

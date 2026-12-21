@@ -159,6 +159,12 @@ impl StackPane {
     }
 }
 
+/// Whether the stage is one of the panes on screen, so that tools can be used
+fn stage_visible(state: &MobileState) -> bool {
+    STACK.iter().position(|p| *p == StackPane::Stage)
+        .is_some_and(|slot| (state.window_top..state.window_top + state.window_count).contains(&slot))
+}
+
 /// `pane_instances` key for a stack slot.
 fn slot_path(slot: usize) -> NodePath {
     vec![MOBILE_NS, slot]
@@ -215,6 +221,8 @@ pub struct MobileState {
     pub inspector_dismissed: bool,
     /// Cheap signature of the current selection, to detect when it changes (re-show the inspector).
     pub inspector_sel_sig: u64,
+    /// Whether the tool settings are open. They take the inspector's place.
+    pub tool_settings_open: bool,
     /// Whether the omnibutton radial tool menu is open.
     pub omni_open: bool,
     /// Whether the omnibutton "more" grid (all tools) is open.
@@ -247,6 +255,7 @@ impl Default for MobileState {
             inspector_anchor_y: 0.0,
             inspector_dismissed: false,
             inspector_sel_sig: 0,
+            tool_settings_open: false,
             omni_open: false,
             omni_grid_open: false,
             omni_create_open: false,
@@ -336,7 +345,12 @@ pub fn render_mobile_shell(
         }
         state.inspector_visible = true;
     }
-    let mut inspector_shown = state.inspector_visible;
+    // Close it to choose a source point on the stage, or to see the result
+    state.tool_settings_open &= stage_visible(state)
+        && crate::panes::infopanel::has_tool_settings(&rc.shared)
+        && rc.shared.raster_settings.source_pick == crate::tools::SourcePick::Off
+        && rc.shared.raster_settings.tool_request.is_none();
+    let mut inspector_shown = state.inspector_visible && !state.tool_settings_open;
 
     // Inspector geometry: a bottom sheet in portrait, a right-side vertical column in landscape.
     // Clamp defensively: on a very small region the desired minimum can exceed the available space,
@@ -356,16 +370,18 @@ pub fn render_mobile_shell(
     // Tapping outside the inspector (but not on the transport) dismisses (hides) it. We only hide —
     // NOT clear the selection — so actions dispatched from overlays (context menu, "+New" grid) still
     // see the selection. It stays dismissed until the selection changes (sig above).
-    if inspector_shown {
-        let dismiss = ui.input(|i| {
-            i.pointer.primary_pressed()
-                && i.pointer.press_origin().map_or(false, |p| {
-                    !inspector_rect.contains(p) && !transport_rect.contains(p)
-                })
+    if inspector_shown || state.tool_settings_open {
+        let pressed = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.press_origin()).flatten());
+        let dismiss = pressed.is_some_and(|p| {
+            // Its menus and color pickers can reach outside it
+            let in_popup = ui.ctx().layer_id_at(p).is_some_and(|layer| layer != ui.layer_id());
+            let on_buttons = omni::buttons_rect(omni::area(region, Some(inspector_rect), landscape)).contains(p);
+            !inspector_rect.contains(p) && !transport_rect.contains(p) && !in_popup && !on_buttons
         });
         if dismiss {
             state.inspector_visible = false;
-            state.inspector_dismissed = true;
+            state.inspector_dismissed = active;
+            state.tool_settings_open = false;
             inspector_shown = false;
         }
     }
@@ -401,13 +417,16 @@ pub fn render_mobile_shell(
 
     if inspector_shown {
         inspector::render(ui, inspector_rect, region, rc, state, &pal, landscape);
+    } else if state.tool_settings_open {
+        inspector::render_tool_settings(ui, inspector_rect, region, rc, state, &pal, landscape);
     }
 
     // Transport floor: drawn last = always on top, the persistent spine.
     transport::render(ui, transport_rect, &mut rc.shared, &pal);
 
     // Omnibutton FAB (radial tool menu) — drawn above the stack region, on top of everything else.
-    omni::render(ui, region, rc, state, &pal);
+    let sheet = (inspector_shown || state.tool_settings_open).then_some(inspector_rect);
+    omni::render(ui, region, omni::area(region, sheet, landscape), rc, state, &pal);
 
     // Instrument-browser request from the music pane's header → show the Preset Browser fullscreen.
     if *rc.shared.open_instrument_browser {
