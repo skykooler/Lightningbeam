@@ -117,6 +117,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                     app.create_new_project(intent.focus, intent.for_recording);
                     app.mobile_state.window_top = intent.window.0;
                     app.mobile_state.window_count = intent.window.1;
+                    app.mobile_state.layout_history.clear();
                     app.mobile_state.weights = intent.weights;
                 }
             }

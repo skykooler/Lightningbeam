@@ -195,6 +195,15 @@ pub struct LayoutAnim {
     pub secs: f64,
 }
 
+/// Which panes were visible, to go back to them
+#[derive(Debug, Clone, Copy)]
+pub struct StackLayout {
+    pub top: usize,
+    pub count: usize,
+    pub weights: [f32; 3],
+    pub show_instruments: bool,
+}
+
 /// Persistent mobile-shell state, cached on `EditorApp`.
 pub struct MobileState {
     /// Index into `STACK` of the topmost visible pane.
@@ -238,6 +247,9 @@ pub struct MobileState {
     pub palette_query: String,
     /// Active handle drag (transient).
     pub drag: Option<StackDrag>,
+    /// The layouts to go back to with a fullscreen pane's restore button, the last one first to be restored.
+    /// Emptied when the user drags to other panes.
+    pub layout_history: Vec<StackLayout>,
     /// In-flight layout ease (transient).
     pub anim: Option<LayoutAnim>,
 }
@@ -265,6 +277,7 @@ impl Default for MobileState {
             palette_open: false,
             palette_query: String::new(),
             drag: None,
+            layout_history: Vec::new(),
             anim: None,
         }
     }
@@ -435,9 +448,9 @@ pub fn render_mobile_shell(
     // Instrument-browser request from the music pane's header → show the Preset Browser fullscreen.
     if *rc.shared.open_instrument_browser {
         *rc.shared.open_instrument_browser = false;
-        state.show_instruments = true;
         // Node/Instrument band (PresetBrowser when show_instruments)
         stack::slide_to(ui.ctx(), state, 5, 1);
+        state.show_instruments = true;
     }
 
     // Top bar (filename + ⌕ palette + ⋯ commands). Its menus overlay the whole shell, so it's last.

@@ -18,7 +18,7 @@
 
 use eframe::egui;
 
-use super::{icons, slot_path, LayoutAnim, MobileState, Palette, StackDrag, StackPane, STACK};
+use super::{icons, slot_path, LayoutAnim, MobileState, Palette, StackDrag, StackLayout, StackPane, STACK};
 use crate::RenderContext;
 
 const N: usize = STACK.len();
@@ -600,13 +600,51 @@ fn handle_key(h: Handle) -> (usize, usize) {
 /// Toggle a slot between filling the stack (count==1) and a 2-pane split with an adjacent pane.
 fn toggle_fullscreen(state: &mut MobileState, slot: usize, now: f64, max: usize) {
     if state.window_count == 1 && state.window_top == slot {
+        if let Some(layout) = state.layout_history.pop() {
+            restore_layout(state, layout, now, max);
+            return;
+        }
         // Restore: split with the pane below if possible, else above.
         if let Some((t, c)) = op_r5(slot, 1, max).or_else(|| op_r6(slot, 1, max)) {
             set_window(state, t, c, now);
         }
     } else {
-        set_window(state, slot, 1, now);
+        switch_window(state, slot, 1, now);
     }
+}
+
+/// Go back to an earlier layout, with at most `max` panes, as the device may have been turned since.
+fn restore_layout(state: &mut MobileState, layout: StackLayout, now: f64, max: usize) {
+    let count = layout.count.min(max);
+    let weights = if count == layout.count { layout.weights } else { even_arr(count) };
+    let history = std::mem::take(&mut state.layout_history);
+    let from_w = to_arr(&nweights(&state.weights, state.window_count));
+    begin_anim(state, state.window_top, state.window_count, from_w, layout.top, count, weights, 0.0, now);
+    state.layout_history = history;
+    if let Some(anim) = &mut state.anim {
+        anim.secs = SLIDE_ANIM_SECS;
+    }
+    // Only if it's visible there, or it would change while sliding out
+    if (layout.top..layout.top + count).any(|slot| STACK[slot] == StackPane::NodeInstrument) {
+        state.show_instruments = layout.show_instruments;
+    }
+}
+
+/// [`set_window`], remembering the current layout for the restore button
+fn switch_window(state: &mut MobileState, top: usize, count: usize, now: f64) {
+    const MAX_HISTORY: usize = 8;
+    let mut history = std::mem::take(&mut state.layout_history);
+    if history.len() == MAX_HISTORY {
+        history.remove(0);
+    }
+    history.push(StackLayout {
+        top: state.window_top,
+        count: state.window_count,
+        weights: state.weights,
+        show_instruments: state.show_instruments,
+    });
+    set_window(state, top, count, now);
+    state.layout_history = history;
 }
 
 fn handle_interactions(
@@ -851,6 +889,9 @@ fn begin_anim(
     start_p: f32,
     now: f64,
 ) {
+    if (to_top, to_count) != (state.window_top, state.window_count) {
+        state.layout_history.clear();
+    }
     state.window_top = to_top;
     state.window_count = to_count;
     state.weights = to_w;
@@ -869,8 +910,11 @@ fn begin_anim(
 /// Switch to other panes from a button elsewhere in the UI, sliding them in so it's clear where they are in
 /// the stack.
 pub fn slide_to(ctx: &egui::Context, state: &mut MobileState, top: usize, count: usize) {
+    if (top, count) == (state.window_top, state.window_count) {
+        return;
+    }
     state.drag = None;
-    set_window(state, top, count, ctx.input(|i| i.time));
+    switch_window(state, top, count, ctx.input(|i| i.time));
     if let Some(anim) = &mut state.anim {
         anim.secs = SLIDE_ANIM_SECS;
     }

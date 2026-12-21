@@ -158,6 +158,9 @@ pub fn render(
     }
     if let Some((top, count)) = jump {
         super::stack::slide_to(ui.ctx(), state, top, count);
+        if super::STACK[top] == super::StackPane::NodeInstrument {
+            state.show_instruments = false; // it may have been left on the presets
+        }
     }
 
     // Properties content — reuse the Infopanel full-bleed.
