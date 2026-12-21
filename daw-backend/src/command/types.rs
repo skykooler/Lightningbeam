@@ -219,8 +219,6 @@ pub enum Command {
     GraphSavePreset(TrackId, String, String, String, Vec<String>, bool),
     /// Load a preset into a track's graph (track_id, preset_path)
     GraphLoadPreset(TrackId, String),
-    /// Load a .lbins instrument bundle into a track's graph (track_id, path)
-    GraphLoadLbins(TrackId, std::path::PathBuf),
     /// Save a track's graph as a .lbins instrument bundle (track_id, path, preset_name, description, tags)
     GraphSaveLbins(TrackId, std::path::PathBuf, String, String, Vec<String>),
 
@@ -459,6 +457,10 @@ pub enum Query {
     TakeNodes(TrackId, Option<u32>, Vec<u32>),
     /// Insert nodes (track_id, voice_allocator_id, nodes, ids of the groups to add them to)
     InsertNodes(TrackId, Option<u32>, Box<crate::audio::node_graph::NodeFragment>, Vec<u32>),
+    /// Replace a track's graph
+    SwapGraph(TrackId, crate::audio::node_graph::TrackGraph),
+    /// Which preset a track's graph was loaded from
+    GetLoadedPreset(TrackId),
     /// Get oscilloscope data from a node (track_id, node_id, sample_count)
     GetOscilloscopeData(TrackId, u32, usize),
     /// Get oscilloscope data from a node inside a VoiceAllocator's best voice
@@ -573,6 +575,9 @@ pub enum QueryResponse {
     GraphNodes(Result<Box<crate::audio::node_graph::GraphPreset>, String>),
     /// Ids of the nodes inserted into a graph
     NodesInserted(Result<Vec<u32>, String>),
+    /// The graph that was replaced, or the new one if there's no such track
+    GraphSwapped(Result<crate::audio::node_graph::TrackGraph, crate::audio::node_graph::TrackGraph>),
+    LoadedPreset(Option<String>),
     /// Oscilloscope data samples
     OscilloscopeData(Result<OscilloscopeData, String>),
     /// MIDI clip data

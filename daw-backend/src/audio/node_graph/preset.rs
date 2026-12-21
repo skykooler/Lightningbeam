@@ -100,6 +100,10 @@ pub struct GraphPreset {
     /// Frontend-only group definitions (backend stores opaquely, does not interpret)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<SerializedGroup>,
+
+    /// Which preset the graph was loaded from (see `AudioGraph::loaded_preset`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_preset: Option<String>,
 }
 
 /// Metadata about the preset
@@ -288,6 +292,7 @@ impl GraphPreset {
             midi_targets: Vec::new(),
             output_node: None,
             groups: Vec::new(),
+            loaded_preset: None,
         }
     }
 

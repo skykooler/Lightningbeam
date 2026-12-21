@@ -193,6 +193,11 @@ pub trait Action: Send {
         false
     }
 
+    /// Whether this action replaces a track's whole node graph, so views of it must start over
+    fn replaces_node_graph(&self) -> bool {
+        false
+    }
+
     /// Execute backend operations after document changes
     ///
     /// Called AFTER execute() succeeds. If this returns an error, execute()
@@ -452,6 +457,16 @@ impl ActionExecutor {
     /// Whether the next redo changes a track's node graph.
     pub fn peek_redo_changes_node_graph(&self) -> bool {
         self.redo_stack.last().is_some_and(|a| a.changes_node_graph())
+    }
+
+    /// Whether the next undo replaces a track's node graph.
+    pub fn peek_undo_replaces_node_graph(&self) -> bool {
+        self.undo_stack.last().is_some_and(|a| a.replaces_node_graph())
+    }
+
+    /// Whether the next redo replaces a track's node graph.
+    pub fn peek_redo_replaces_node_graph(&self) -> bool {
+        self.redo_stack.last().is_some_and(|a| a.replaces_node_graph())
     }
 
     /// Get MIDI cache data from the last action on the undo stack (after redo).

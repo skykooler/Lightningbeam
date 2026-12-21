@@ -2037,6 +2037,7 @@ impl Engine {
                     preset.metadata.description = description;
                     preset.metadata.tags = tags;
                     preset.metadata.author = String::from("User");
+                    preset.loaded_preset = None;
 
                     // Write to file
                     if let Ok(json) = preset.to_json() {
@@ -2119,51 +2120,6 @@ impl Engine {
                         let _ = self.event_tx.push(AudioEvent::GraphConnectionError(
                             track_id,
                             format!("Failed to read preset file: {}", e)
-                        ));
-                    }
-                }
-            }
-
-            Command::GraphLoadLbins(track_id, path) => {
-                match crate::audio::node_graph::lbins::load_lbins(&path) {
-                    Ok((preset, assets)) => {
-                        let preset_name = preset.metadata.name.clone();
-                        match AudioGraph::from_preset(&preset, self.sample_rate, 8192, None, Some(&assets)) {
-                            Ok(graph) => {
-                                match self.project.get_track_mut(track_id) {
-                                    Some(TrackNode::Midi(track)) => {
-                                        track.instrument_graph = graph;
-                                        track.graph_is_default = true;
-                                        let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
-                                        let _ = self.event_tx.push(AudioEvent::GraphPresetLoaded(track_id, preset_name));
-                                    }
-                                    Some(TrackNode::Audio(track)) => {
-                                        track.effects_graph = graph;
-                                        track.graph_is_default = true;
-                                        let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
-                                        let _ = self.event_tx.push(AudioEvent::GraphPresetLoaded(track_id, preset_name));
-                                    }
-                                    Some(TrackNode::Group(track)) => {
-                                        track.audio_graph = graph;
-                                        track.graph_is_default = true;
-                                        let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
-                                        let _ = self.event_tx.push(AudioEvent::GraphPresetLoaded(track_id, preset_name));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Err(e) => {
-                                let _ = self.event_tx.push(AudioEvent::GraphConnectionError(
-                                    track_id,
-                                    format!("Failed to load .lbins graph: {}", e),
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = self.event_tx.push(AudioEvent::GraphConnectionError(
-                            track_id,
-                            format!("Failed to open .lbins file: {}", e),
                         ));
                     }
                 }
@@ -2886,6 +2842,31 @@ impl Engine {
             Query::InsertNodes(track_id, va_id, fragment, groups) => {
                 QueryResponse::NodesInserted(self.edit_graph(track_id, va_id, true, |graph| graph.insert_nodes(*fragment, &groups)))
             }
+            Query::SwapGraph(track_id, mut new) => {
+                let current = match self.project.get_track_mut(track_id) {
+                    Some(TrackNode::Midi(track)) => Some((&mut track.instrument_graph, &mut track.graph_is_default)),
+                    Some(TrackNode::Audio(track)) => Some((&mut track.effects_graph, &mut track.graph_is_default)),
+                    Some(TrackNode::Group(track)) => Some((&mut track.audio_graph, &mut track.graph_is_default)),
+                    _ => None,
+                };
+                QueryResponse::GraphSwapped(match current {
+                    Some((graph, is_default)) => {
+                        new.graph.copy_tempo(graph);
+                        std::mem::swap(graph, &mut *new.graph);
+                        std::mem::swap(is_default, &mut new.is_default);
+                        let _ = self.event_tx.push(AudioEvent::GraphStateChanged(track_id));
+                        Ok(new)
+                    }
+                    // Not dropped here: that takes long for large samples
+                    None => Err(new),
+                })
+            }
+            Query::GetLoadedPreset(track_id) => QueryResponse::LoadedPreset(match self.project.get_track(track_id) {
+                Some(TrackNode::Midi(track)) => track.instrument_graph.loaded_preset().map(str::to_string),
+                Some(TrackNode::Audio(track)) => track.effects_graph.loaded_preset().map(str::to_string),
+                Some(TrackNode::Group(track)) => track.audio_graph.loaded_preset().map(str::to_string),
+                _ => None,
+            }),
             Query::GetTemplateState(track_id, voice_allocator_id) => {
                 if let Some(TrackNode::Midi(track)) = self.project.get_track_mut(track_id) {
                     let graph = &mut track.instrument_graph;
@@ -4462,11 +4443,6 @@ impl EngineController {
         let _ = self.command_tx.push(Command::GraphLoadPreset(track_id, preset_path));
     }
 
-    /// Load a `.lbins` instrument bundle into a track's graph
-    pub fn graph_load_lbins(&mut self, track_id: TrackId, path: std::path::PathBuf) {
-        let _ = self.command_tx.push(Command::GraphLoadLbins(track_id, path));
-    }
-
     /// Save a track's graph as a `.lbins` instrument bundle
     pub fn graph_save_lbins(&mut self, track_id: TrackId, path: std::path::PathBuf, preset_name: String, description: String, tags: Vec<String>) {
         let _ = self.command_tx.push(Command::GraphSaveLbins(track_id, path, preset_name, description, tags));
@@ -4662,6 +4638,27 @@ impl EngineController {
             QueryResponse::NodesInserted(ids) => Some(ids),
             _ => None,
         })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Replace a track's graph, returning the one it had. Drop that outside the audio thread, or keep it with
+    /// [`StoredGraph`](crate::audio::node_graph::StoredGraph).
+    pub fn swap_graph(&mut self, track_id: TrackId, new: crate::audio::node_graph::TrackGraph) -> Result<crate::audio::node_graph::TrackGraph, String> {
+        self.query_nodes(Query::SwapGraph(track_id, new), |r| match r {
+            QueryResponse::GraphSwapped(old) => Some(old.map_err(|_| "Track not found".to_string())),
+            _ => None,
+        })
+    }
+
+    /// Which preset a track's graph was loaded from, even if it has been changed since
+    pub fn query_loaded_preset(&mut self, track_id: TrackId) -> Option<String> {
+        self.query_nodes(Query::GetLoadedPreset(track_id), |r| match r {
+            QueryResponse::LoadedPreset(id) => Some(Ok(id)),
+            _ => None,
+        }).ok().flatten()
     }
 
     /// Query a template graph state

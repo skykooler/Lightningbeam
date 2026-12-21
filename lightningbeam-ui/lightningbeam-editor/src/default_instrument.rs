@@ -26,8 +26,11 @@ pub fn load_default_instrument(
     track_id: daw_backend::TrackId,
 ) -> Result<(), String> {
     // Verify the embedded JSON is valid by attempting to parse it
-    let _preset: serde_json::Value = serde_json::from_str(DEFAULT_MIDI_INSTRUMENT)
+    let mut preset: serde_json::Value = serde_json::from_str(DEFAULT_MIDI_INSTRUMENT)
         .map_err(|e| format!("Failed to parse embedded default instrument: {}", e))?;
+
+    // Mark it as the track's preset in the preset browser
+    preset["loaded_preset"] = "factory:synthesizers/bass.json".into();
 
     // Create temp directory path
     let temp_dir = std::env::temp_dir();
@@ -35,7 +38,7 @@ pub fn load_default_instrument(
     let temp_path = temp_dir.join(&temp_filename);
 
     // Write preset to temporary file
-    std::fs::write(&temp_path, DEFAULT_MIDI_INSTRUMENT)
+    std::fs::write(&temp_path, preset.to_string())
         .map_err(|e| format!("Failed to write temp preset file: {}", e))?;
 
     // Load preset into track's instrument graph via daw-backend API

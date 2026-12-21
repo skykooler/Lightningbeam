@@ -1,0 +1,179 @@
+//! A track's whole graph as one thing, to load it outside the audio thread, swap it with the track's
+//! current one, and keep that for undo.
+
+use super::nodes::{AmpSimNode, MultiSamplerNode, SimpleSamplerNode, SubtrackInputsNode, VoiceAllocatorNode};
+use super::{AudioGraph, GraphPreset};
+use std::path::Path;
+
+/// The largest number of frames the graphs process at once
+const BUFFER_SIZE: usize = 8192;
+
+pub struct TrackGraph {
+    pub graph: Box<AudioGraph>,
+    /// The track's `graph_is_default`
+    pub is_default: bool,
+}
+
+impl std::fmt::Debug for TrackGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackGraph").field("is_default", &self.is_default).finish_non_exhaustive()
+    }
+}
+
+impl TrackGraph {
+    /// Load a `.json` or `.lbins` preset with its samples and models, which can take seconds. `id` is what
+    /// [`AudioGraph::loaded_preset`] will be. Also returns the preset's name.
+    pub fn load_preset(path: &Path, id: String, sample_rate: u32) -> Result<(Self, String), String> {
+        let (preset, assets) = if path.extension().is_some_and(|ext| ext == "lbins") {
+            let (preset, assets) = super::lbins::load_lbins(path)?;
+            (preset, Some(assets))
+        } else {
+            let json = std::fs::read_to_string(path).map_err(|e| format!("Failed to read preset file: {e}"))?;
+            (GraphPreset::from_json(&json).map_err(|e| format!("Failed to parse preset: {e}"))?, None)
+        };
+        let base = if assets.is_some() { None } else { path.parent() };
+        let mut graph = AudioGraph::from_preset(&preset, sample_rate, BUFFER_SIZE, base, assets.as_ref())?;
+        graph.set_loaded_preset(Some(id));
+        Ok((Self { graph: Box::new(graph), is_default: true }, preset.metadata.name))
+    }
+}
+
+/// A graph that isn't in use, for undo. Decoded samples can take hundreds of MB, so if they can be read from
+/// their files again, only their paths are kept.
+pub enum StoredGraph {
+    Loaded(TrackGraph),
+    Saved { preset: Box<GraphPreset>, is_default: bool },
+}
+
+impl StoredGraph {
+    pub fn new(track_graph: TrackGraph) -> Self {
+        if can_reload(&track_graph.graph) {
+            Self::Saved { preset: Box::new(track_graph.graph.to_preset_without_samples()), is_default: track_graph.is_default }
+        } else {
+            Self::Loaded(track_graph)
+        }
+    }
+
+    /// Load it again if needed. Its nodes have the same ids as before.
+    pub fn load(self, sample_rate: u32) -> Result<TrackGraph, (Self, String)> {
+        match self {
+            Self::Loaded(track_graph) => Ok(track_graph),
+            Self::Saved { preset, is_default } => match AudioGraph::restore(&preset, sample_rate, BUFFER_SIZE) {
+                Ok(graph) => Ok(TrackGraph { graph: Box::new(graph), is_default }),
+                Err(e) => Err((Self::Saved { preset, is_default }, e)),
+            },
+        }
+    }
+}
+
+/// Whether `to_preset_without_samples` keeps everything
+fn can_reload(graph: &AudioGraph) -> bool {
+    let readable = |path: Option<&str>| path.is_some_and(|path| Path::new(path).is_absolute() && Path::new(path).is_file());
+    graph.node_indices().filter_map(|idx| graph.get_node(idx)).all(|node| {
+        let node = node.as_any();
+        if let Some(sampler) = node.downcast_ref::<SimpleSamplerNode>() {
+            sampler.sample_len() == 0 || readable(sampler.get_sample_path())
+        } else if let Some(sampler) = node.downcast_ref::<MultiSamplerNode>() {
+            sampler.get_layers_info().iter().all(|layer| readable(layer.file_path.as_deref()))
+        } else if let Some(voices) = node.downcast_ref::<VoiceAllocatorNode>() {
+            can_reload(voices.template_graph())
+        } else if let Some(amp) = node.downcast_ref::<AmpSimNode>() {
+            // Its model may only exist inside the project
+            amp.model_path().is_none()
+        } else {
+            // Which tracks its ports belong to isn't saved
+            !node.is::<SubtrackInputsNode>()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::node_graph::nodes::create_node;
+    use petgraph::stable_graph::NodeIndex;
+
+    const RATE: u32 = 48000;
+
+    fn graph(kinds: &[&str]) -> AudioGraph {
+        let mut graph = AudioGraph::new(RATE, BUFFER_SIZE);
+        for kind in kinds {
+            graph.add_node(create_node(kind, RATE, BUFFER_SIZE).unwrap());
+        }
+        graph
+    }
+
+    fn ids(graph: &AudioGraph) -> Vec<usize> {
+        graph.node_indices().map(|idx| idx.index()).collect()
+    }
+
+    fn store_and_load(graph: AudioGraph) -> (bool, TrackGraph) {
+        let stored = StoredGraph::new(TrackGraph { graph: Box::new(graph), is_default: false });
+        let saved = matches!(stored, StoredGraph::Saved { .. });
+        (saved, stored.load(RATE).map_err(|(_, e)| e).unwrap())
+    }
+
+    #[test]
+    fn restored_nodes_keep_their_ids() {
+        let mut g = graph(&["MidiInput", "Gain", "Oscillator", "Gain", "AudioOutput"]);
+        g.connect(NodeIndex::new(2), 0, NodeIndex::new(3), 0).unwrap();
+        g.set_output_node(Some(NodeIndex::new(4)));
+        g.get_node_mut(NodeIndex::new(3)).unwrap().set_parameter(0, 0.25);
+        g.set_loaded_preset(Some("factory:a.json".into()));
+        g.remove_node(NodeIndex::new(0));
+        g.remove_node(NodeIndex::new(1));
+        let (saved, restored) = store_and_load(g);
+        assert!(saved);
+        assert!(!restored.is_default);
+        assert_eq!(ids(&restored.graph), [2, 3, 4]);
+        assert_eq!(restored.graph.get_node(NodeIndex::new(3)).unwrap().get_parameter(0), 0.25);
+        assert_eq!(restored.graph.to_preset("").connections.len(), 1);
+        assert_eq!(restored.graph.to_preset("").output_node, Some(4));
+        assert_eq!(restored.graph.loaded_preset(), Some("factory:a.json"));
+    }
+
+    #[test]
+    fn samples_without_a_file_stay_loaded() {
+        let mut g = graph(&["SimpleSampler"]);
+        let sampler = g.get_node_mut(NodeIndex::new(0)).unwrap().as_any_mut().downcast_mut::<SimpleSamplerNode>().unwrap();
+        sampler.set_sample(vec![0.5; 200_000], RATE as f32);
+        let (saved, restored) = store_and_load(g);
+        assert!(!saved);
+        let sampler = restored.graph.get_node(NodeIndex::new(0)).unwrap().as_any().downcast_ref::<SimpleSamplerNode>().unwrap();
+        assert_eq!(sampler.sample_len(), 200_000);
+    }
+
+    /// The factory presets load, and come back the same after being stored
+    #[test]
+    fn factory_presets_survive_undo() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/assets/instruments");
+        for (path, has_samples) in [("synthesizers/bass.json", false), ("orchestral/timpani/timpani.json", true)] {
+            let (loaded, name) = TrackGraph::load_preset(&dir.join(path), format!("factory:{path}"), RATE).unwrap();
+            assert!(!name.is_empty());
+            let json = |g: &AudioGraph| serde_json::to_value(g.to_preset_without_samples()).unwrap();
+            let before = json(&loaded.graph);
+            assert_eq!(before.to_string().contains(".mp3"), has_samples);
+            let stored = StoredGraph::new(loaded);
+            assert!(matches!(stored, StoredGraph::Saved { .. }), "{path}");
+            let restored = stored.load(RATE).map_err(|(_, e)| e).unwrap();
+            assert!(restored.is_default);
+            assert_eq!(json(&restored.graph), before, "{path}");
+        }
+    }
+
+    /// Not a check: how long the largest preset takes. Run with --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn time_largest_preset() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/assets/instruments/guitar/acoustic-guitar/acoustic-guitar.json");
+        let start = std::time::Instant::now();
+        let (loaded, _) = TrackGraph::load_preset(&path, String::new(), RATE).unwrap();
+        println!("left load {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let stored = StoredGraph::new(loaded);
+        println!("left store {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let _ = stored.load(RATE);
+        println!("left restore {:?}", start.elapsed());
+    }
+}

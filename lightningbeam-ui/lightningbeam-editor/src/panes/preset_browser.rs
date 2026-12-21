@@ -7,18 +7,12 @@ use eframe::egui;
 use std::path::PathBuf;
 use super::{NodePath, PaneRenderer, SharedPaneState};
 
-/// Format of a preset file
-#[derive(Clone, Copy, PartialEq)]
-enum PresetFormat {
-    Json,
-    Lbins,
-}
-
 /// Metadata extracted from a preset file
 struct PresetInfo {
     name: String,
     path: PathBuf,
-    format: PresetFormat,
+    /// Which preset a track has is saved in the project, so this has no absolute path
+    id: String,
     category: String,
     description: String,
     author: String,
@@ -50,8 +44,9 @@ impl Default for SaveDialogState {
 pub struct PresetBrowserPane {
     presets: Vec<PresetInfo>,
     search_query: String,
-    /// Index into `self.presets` of the currently selected preset
-    selected_index: Option<usize>,
+    /// The id of the preset the active track was loaded from, and when that was looked up
+    current: Option<String>,
+    current_as_of: Option<(uuid::Uuid, u64, u64)>,
     selected_category: Option<String>,
     needs_reload: bool,
     save_dialog: Option<SaveDialogState>,
@@ -64,7 +59,8 @@ impl PresetBrowserPane {
         Self {
             presets: Vec::new(),
             search_query: String::new(),
-            selected_index: None,
+            current: None,
+            current_as_of: None,
             selected_category: None,
             needs_reload: true,
             save_dialog: None,
@@ -146,14 +142,14 @@ impl PresetBrowserPane {
     /// Load metadata from a preset file (.json or .lbins)
     fn load_preset_info(&self, path: &std::path::Path, base_dir: &std::path::Path, is_factory: bool) -> Option<PresetInfo> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let (preset, format) = if ext == "lbins" {
+        let preset = if ext == "lbins" {
             let (p, _assets) = daw_backend::audio::node_graph::lbins::load_lbins(path).ok()?;
-            (p, PresetFormat::Lbins)
+            p
         } else {
             let contents = std::fs::read_to_string(path).ok()?;
             let p: daw_backend::audio::node_graph::GraphPreset =
                 serde_json::from_str(&contents).ok()?;
-            (p, PresetFormat::Json)
+            p
         };
 
         // Category = first directory component relative to base_dir
@@ -163,10 +159,13 @@ impl PresetBrowserPane {
             .unwrap_or("other")
             .to_string();
 
+        let source = if is_factory { "factory" } else { "user" };
+        let id = format!("{source}:{}", relative.to_string_lossy().replace('\\', "/"));
+
         Some(PresetInfo {
             name: preset.metadata.name,
             path: path.to_path_buf(),
-            format,
+            id,
             category,
             description: preset.metadata.description,
             author: preset.metadata.author,
@@ -222,29 +221,26 @@ impl PresetBrowserPane {
             .collect()
     }
 
-    /// Load the selected preset into the current track
+    /// Load a preset into the active track
     fn load_preset(&self, preset_index: usize, shared: &mut SharedPaneState) {
         let preset = &self.presets[preset_index];
-
-        let track_id = match shared.active_layer_id.and_then(|lid| shared.layer_to_track_map.get(&lid)) {
-            Some(&tid) => tid,
-            None => return,
-        };
-
-        if let Some(audio_controller) = &shared.audio_controller {
-            let mut controller = audio_controller.lock().unwrap();
-            match preset.format {
-                PresetFormat::Json => {
-                    controller.graph_load_preset(track_id, preset.path.to_string_lossy().to_string());
-                }
-                PresetFormat::Lbins => {
-                    controller.graph_load_lbins(track_id, preset.path.clone());
-                }
-            }
+        if let (Some(layer_id), Some(controller)) = (*shared.active_layer_id, shared.audio_controller) {
+            let sample_rate = controller.lock().unwrap().sample_rate();
+            shared.preset_loader.load(layer_id, preset.id.clone(), preset.path.clone(), sample_rate);
         }
-        // Note: project_generation is incremented by the GraphPresetLoaded event handler
-        // in main.rs, which fires after the audio thread has actually processed the load.
-        // This avoids a race where the node graph queries stale backend state.
+    }
+
+    /// Look up the active track's preset again if it may have changed
+    fn update_current(&mut self, shared: &SharedPaneState) {
+        let as_of = shared.active_layer_id.map(|id| (id, *shared.project_generation, *shared.graph_topology_generation));
+        if as_of == self.current_as_of {
+            return;
+        }
+        self.current_as_of = as_of;
+        self.current = shared.active_layer_id
+            .and_then(|id| shared.layer_to_track_map.get(&id))
+            .zip(shared.audio_controller)
+            .and_then(|(track_id, controller)| controller.lock().unwrap().query_loaded_preset(*track_id));
     }
 
     /// Render the save preset dialog
@@ -433,7 +429,6 @@ impl PaneRenderer for PresetBrowserPane {
                 self.render_search(ui, search_width);
 
                 let selected = self.selected_category.as_deref().map_or("All".to_owned(), capitalize_first);
-                let before = self.selected_category.clone();
                 egui::ComboBox::from_id_salt("preset_category")
                     .selected_text(selected)
                     .width(category_width)
@@ -444,9 +439,6 @@ impl PaneRenderer for PresetBrowserPane {
                             ui.selectable_value(&mut self.selected_category, Some(cat.clone()), capitalize_first(cat));
                         }
                     });
-                if self.selected_category != before {
-                    self.selected_index = None;
-                }
             });
         } else {
             let width = ui.available_width().min(ui.spacing().text_edit_width);
@@ -458,7 +450,6 @@ impl PaneRenderer for PresetBrowserPane {
                 let all_selected = self.selected_category.is_none();
                 if ui.selectable_label(all_selected, "All").clicked() {
                     self.selected_category = None;
-                    self.selected_index = None;
                 }
                 for cat in &self.categories.clone() {
                     let is_selected = self.selected_category.as_ref() == Some(cat);
@@ -469,8 +460,7 @@ impl PaneRenderer for PresetBrowserPane {
                         } else {
                             self.selected_category = Some(cat.clone());
                         }
-                        self.selected_index = None;
-                    }
+                        }
                 }
             });
         }
@@ -488,31 +478,40 @@ impl PaneRenderer for PresetBrowserPane {
             return;
         }
 
+        self.update_current(shared);
+        let has_track = shared.active_layer_id.is_some_and(|id| shared.layer_to_track_map.contains_key(&id));
+        let loading = shared.active_layer_id.and_then(|id| shared.preset_loader.loading(&id));
+        let current = loading.as_ref().or(self.current.as_ref()).filter(|_| has_track);
+        if !has_track {
+            ui.label(egui::RichText::new("Select an audio or MIDI layer to load presets into").color(text_secondary));
+        }
+
         let mut load_index = None;
         let mut delete_path = None;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let mut new_selection = self.selected_index;
-
             for &idx in &filtered {
                 let preset = &self.presets[idx];
-                let is_selected = self.selected_index == Some(idx);
+                let is_current = current == Some(&preset.id);
 
                 let response = ui.push_id(idx, |ui| {
                     let frame = egui::Frame::NONE
                         .inner_margin(egui::Margin::same(6))
                         .corner_radius(4.0);
 
-                    let mut button_clicked = false;
-
                     let frame_response = frame.show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
 
-                        ui.label(
-                            egui::RichText::new(&preset.name).strong().color(text_color)
-                        );
+                        let name = ui.label(egui::RichText::new(&preset.name).strong().color(text_color));
+                        if is_current && loading.is_some() {
+                            let center = egui::pos2(ui.max_rect().right() - 12.0, name.rect.center().y);
+                            egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(center, egui::Vec2::splat(16.0)));
+                        }
+                        if let Some((_, error)) = shared.preset_loader.error.as_ref().filter(|(id, _)| *id == preset.id) {
+                            ui.label(egui::RichText::new(error).small().color(ui.visuals().error_fg_color));
+                        }
 
-                        if is_selected {
+                        if is_current {
                             if !preset.description.is_empty() {
                                 ui.label(egui::RichText::new(&preset.description)
                                     .color(text_secondary)
@@ -533,40 +532,33 @@ impl PaneRenderer for PresetBrowserPane {
                                 });
                             }
 
-                            ui.horizontal(|ui| {
-                                if !preset.author.is_empty() {
-                                    ui.label(egui::RichText::new(format!("by {}", preset.author))
-                                        .small()
-                                        .color(text_secondary));
-                                }
-
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if !preset.is_factory {
-                                        if ui.small_button("Delete").clicked() {
-                                            delete_path = Some(preset.path.clone());
-                                            button_clicked = true;
-                                        }
+                            if !preset.author.is_empty() || !preset.is_factory {
+                                ui.horizontal(|ui| {
+                                    if !preset.author.is_empty() {
+                                        ui.label(egui::RichText::new(format!("by {}", preset.author))
+                                            .small()
+                                            .color(text_secondary));
                                     }
-
-                                    let has_track = shared.active_layer_id
-                                        .and_then(|lid| shared.layer_to_track_map.get(&lid))
-                                        .is_some();
-                                    if ui.add_enabled(has_track, egui::Button::new("Load")).clicked() {
-                                        load_index = Some(idx);
-                                        button_clicked = true;
+                                    if !preset.is_factory {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("Delete").clicked() {
+                                                delete_path = Some(preset.path.clone());
+                                            }
+                                        });
                                     }
                                 });
-                            });
+                            }
                         }
                     });
 
-                    // Hover highlight and click-to-select (no ui.interact overlay)
+                    // Hover highlight and click-to-load (no ui.interact overlay)
                     let frame_rect = frame_response.response.rect;
                     let is_hovered = ui.rect_contains_pointer(frame_rect);
+                    let can_load = has_track && !is_current;
 
-                    let fill = if is_selected {
+                    let fill = if is_current {
                         ui.visuals().selection.bg_fill.linear_multiply(0.3)
-                    } else if is_hovered {
+                    } else if is_hovered && can_load {
                         ui.visuals().widgets.hovered.bg_fill.linear_multiply(0.3)
                     } else {
                         egui::Color32::TRANSPARENT
@@ -575,11 +567,11 @@ impl PaneRenderer for PresetBrowserPane {
                         ui.painter().rect_filled(frame_rect, 4.0, fill);
                     }
 
-                    if is_hovered {
+                    if is_hovered && can_load {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if is_hovered && !button_clicked && ui.input(|i| i.pointer.any_click()) {
-                        new_selection = if is_selected { None } else { Some(idx) };
+                        if ui.input(|i| i.pointer.any_click()) {
+                            load_index = Some(idx);
+                        }
                     }
                 });
 
@@ -589,16 +581,11 @@ impl PaneRenderer for PresetBrowserPane {
                     egui::Stroke::new(0.5, ui.visuals().widgets.noninteractive.bg_stroke.color),
                 );
             }
-
-            self.selected_index = new_selection;
         });
 
         // Deferred actions after ScrollArea borrow is released
         if let Some(idx) = load_index {
             self.load_preset(idx, shared);
-            // Signal that we're expecting a GraphPresetLoaded event so the
-            // repaint loop stays alive until the audio thread responds.
-            shared.pending_graph_loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(path) = delete_path {
             if let Err(e) = std::fs::remove_file(&path) {

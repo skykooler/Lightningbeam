@@ -107,6 +107,19 @@ pub struct AudioGraph {
 
     /// Frontend-only group definitions (stored opaquely for persistence)
     frontend_groups: Vec<crate::audio::node_graph::preset::SerializedGroup>,
+
+    /// Which preset this was loaded from, as the frontend named it (stored opaquely)
+    loaded_preset: Option<String>,
+}
+
+/// Which samples to put in a serialized graph, instead of only the paths of their files
+#[derive(Clone, Copy, PartialEq)]
+enum EmbedSamples {
+    None,
+    /// Those with a small file, and small ones whose file can't be read
+    Small,
+    /// Those with a small file, and all whose file can't be read
+    Unreadable,
 }
 
 impl AudioGraph {
@@ -129,10 +142,25 @@ impl AudioGraph {
             beats_per_bar: 4,
             topo_cache: None,
             frontend_groups: Vec::new(),
+            loaded_preset: None,
         }
     }
 
     /// Set the project tempo and time signature for BeatNodes
+    /// Use the tempo of the graph this one replaces
+    pub fn copy_tempo(&mut self, other: &AudioGraph) {
+        self.set_tempo(other.bpm, other.beats_per_bar);
+    }
+
+    /// Which preset this was loaded from, even if it has been changed since
+    pub fn loaded_preset(&self) -> Option<&str> {
+        self.loaded_preset.as_deref()
+    }
+
+    pub fn set_loaded_preset(&mut self, id: Option<String>) {
+        self.loaded_preset = id;
+    }
+
     pub fn set_tempo(&mut self, bpm: f32, beats_per_bar: u32) {
         self.bpm = bpm;
         self.beats_per_bar = beats_per_bar;
@@ -847,6 +875,7 @@ impl AudioGraph {
 
         // Clone frontend groups
         new_graph.frontend_groups = self.frontend_groups.clone();
+        new_graph.loaded_preset = self.loaded_preset.clone();
 
         new_graph
     }
@@ -890,18 +919,22 @@ impl AudioGraph {
         name: impl Into<String>,
         nam: crate::audio::node_graph::preset::NamEmbed,
     ) -> crate::audio::node_graph::preset::GraphPreset {
-        self.serialize(name, None, false, nam)
+        self.serialize(name, None, EmbedSamples::Small, nam)
+    }
+
+    /// Serialize the graph with only the paths of its samples and models
+    pub fn to_preset_without_samples(&self) -> crate::audio::node_graph::preset::GraphPreset {
+        self.serialize("", None, EmbedSamples::None, crate::audio::node_graph::preset::NamEmbed::None)
     }
 
     /// Serialize the graph, or only the nodes in `only`, in that order, with every connection
-    /// that touches them. `embed_all` embeds samples that can't be reloaded from a file however
-    /// large they are; otherwise only small ones are embedded. `nam` selects which amp models are
+    /// that touches them. `nam` selects which amp models are
     /// embedded.
     fn serialize(
         &self,
         name: impl Into<String>,
         only: Option<&[u32]>,
-        embed_all: bool,
+        embed: EmbedSamples,
         nam: crate::audio::node_graph::preset::NamEmbed,
     ) -> crate::audio::node_graph::preset::GraphPreset {
         use crate::audio::node_graph::preset::{GraphPreset, SerializedConnection, SerializedNode};
@@ -913,9 +946,12 @@ impl AudioGraph {
         // Embed a sample (as opposed to only saving its path) if its file is small or can't be read
         const SMALL: usize = 100_000;
         let should_embed = |path: Option<&str>, sample_count: usize| {
+            if embed == EmbedSamples::None {
+                return false;
+            }
             match path.and_then(|p| std::fs::metadata(p).ok()) {
                 Some(file) => file.len() < SMALL as u64,
-                None => sample_count > 0 && (embed_all || sample_count < SMALL),
+                None => sample_count > 0 && (embed == EmbedSamples::Unreadable || sample_count < SMALL),
             }
         };
 
@@ -953,7 +989,7 @@ impl AudioGraph {
                 if node.node_type() == "VoiceAllocator" {
                     // Downcast using safe Any trait
                     if let Some(va_node) = node.as_any().downcast_ref::<VoiceAllocatorNode>() {
-                        let template_preset = va_node.template_graph().serialize("template", None, embed_all, nam);
+                        let template_preset = va_node.template_graph().serialize("template", None, embed, nam);
                         serialized.template_graph = Some(Box::new(template_preset));
                     }
                 }
@@ -1117,12 +1153,22 @@ impl AudioGraph {
 
         // Frontend groups (stored opaquely)
         preset.groups = self.frontend_groups.clone();
+        preset.loaded_preset = self.loaded_preset.clone();
 
         preset
     }
 
     /// Deserialize a preset into the graph
     pub fn from_preset(preset: &crate::audio::node_graph::preset::GraphPreset, sample_rate: u32, buffer_size: usize, preset_base_path: Option<&std::path::Path>, embedded_assets: Option<&std::collections::HashMap<String, Vec<u8>>>) -> Result<Self, String> {
+        Self::deserialize(preset, sample_rate, buffer_size, preset_base_path, embedded_assets, false)
+    }
+
+    /// Like `from_preset`, but the nodes also get the ids they had, which undo steps refer to
+    pub fn restore(preset: &crate::audio::node_graph::preset::GraphPreset, sample_rate: u32, buffer_size: usize) -> Result<Self, String> {
+        Self::deserialize(preset, sample_rate, buffer_size, None, None, true)
+    }
+
+    fn deserialize(preset: &crate::audio::node_graph::preset::GraphPreset, sample_rate: u32, buffer_size: usize, preset_base_path: Option<&std::path::Path>, embedded_assets: Option<&std::collections::HashMap<String, Vec<u8>>>, keep_ids: bool) -> Result<Self, String> {
         use crate::audio::node_graph::nodes::*;
         use petgraph::stable_graph::NodeIndex;
         use std::collections::HashMap;
@@ -1158,8 +1204,17 @@ impl AudioGraph {
             *entry = (*entry).max(conn.to_port + 2); // port N + 1 spare
         }
 
-        // Create all nodes
-        for serialized_node in &preset.nodes {
+        // Create all nodes. Ids are given out in order, so to keep them, fill the gaps for now.
+        let mut fillers: Vec<NodeIndex> = Vec::new();
+        let mut nodes: Vec<_> = preset.nodes.iter().collect();
+        if keep_ids {
+            nodes.sort_by_key(|node| node.id);
+        }
+        for serialized_node in nodes {
+            while keep_ids && index_map.len() + fillers.len() < serialized_node.id as usize {
+                let filler = create_node("Gain", sample_rate, buffer_size).ok_or("No filler node")?;
+                fillers.push(graph.add_node(filler));
+            }
             // Create the node based on type
             let mut node = crate::audio::node_graph::nodes::create_node(&serialized_node.node_type, sample_rate, buffer_size)
                 .ok_or_else(|| format!("Unknown node type: {}", serialized_node.node_type))?;
@@ -1193,7 +1248,7 @@ impl AudioGraph {
             if serialized_node.node_type == "VoiceAllocator" {
                 if let Some(ref template_preset) = serialized_node.template_graph {
                     if let Some(va) = node.as_any_mut().downcast_mut::<VoiceAllocatorNode>() {
-                        let template_graph = Self::from_preset(template_preset, sample_rate, buffer_size, preset_base_path, embedded_assets)?;
+                        let template_graph = Self::deserialize(template_preset, sample_rate, buffer_size, preset_base_path, embedded_assets, keep_ids)?;
                         *va.template_graph_mut() = template_graph;
                         va.rebuild_voices();
                     }
@@ -1448,6 +1503,10 @@ impl AudioGraph {
             graph.set_node_position(node_idx, serialized_node.position.0, serialized_node.position.1);
         }
 
+        for filler in fillers {
+            graph.remove_node(filler);
+        }
+
         // Create connections
         for conn in &preset.connections {
             let from_idx = index_map.get(&conn.from_node)
@@ -1475,6 +1534,7 @@ impl AudioGraph {
 
         // Restore frontend groups (stored opaquely)
         graph.frontend_groups = preset.groups.clone();
+        graph.loaded_preset = preset.loaded_preset.clone();
 
         Ok(graph)
     }
@@ -1490,7 +1550,7 @@ impl AudioGraph {
         let ids: Vec<u32> = ids.iter().copied()
             .filter(|&id| self.graph.contains_node(NodeIndex::new(id as usize)))
             .collect();
-        self.serialize("Nodes", Some(&ids), true, nam)
+        self.serialize("Nodes", Some(&ids), EmbedSamples::Unreadable, nam)
     }
 
     /// Remove some nodes, returning what `NodeFragment::restoring` needs to put them back.

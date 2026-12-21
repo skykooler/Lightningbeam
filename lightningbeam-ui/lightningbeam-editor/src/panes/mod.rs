@@ -379,10 +379,7 @@ pub struct SharedPaneState<'a> {
     pub region_select_mode: &'a mut lightningbeam_core::tool::RegionSelectMode,
     /// Lasso select sub-mode (Freehand / Polygonal / Magnetic)
     pub lasso_mode: &'a mut lightningbeam_core::tool::LassoMode,
-    /// Counter for in-flight graph preset loads — increment when sending a
-    /// GraphLoadPreset command so the repaint loop stays alive until the
-    /// audio thread sends GraphPresetLoaded back
-    pub pending_graph_loads: &'a std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub preset_loader: &'a mut crate::preset_loader::PresetLoader,
     /// Remappable keyboard shortcut manager
     pub keymap: &'a crate::keymap::KeymapManager,
     /// Set by MenuAction::Group when focus is Nodes — consumed by node graph pane

@@ -46,6 +46,7 @@ mod keymap;
 use keymap::KeymapManager;
 
 mod default_instrument;
+mod preset_loader;
 
 mod export;
 
@@ -1470,9 +1471,7 @@ struct EditorApp {
     audio_buffer_size: u32,
     audio_event_rx: Option<rtrb::Consumer<daw_backend::AudioEvent>>,
     last_input_monitoring: bool,
-    /// Count of in-flight graph preset loads — keeps the repaint loop alive
-    /// until the audio thread sends GraphPresetLoaded events for all of them
-    pending_graph_loads: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    preset_loader: preset_loader::PresetLoader,
     /// Set by raster select tools when a new interaction requires committing the floating selection
     commit_raster_floating_if_any: bool,
     /// A pasted image larger than the canvas, while asking whether to scale it
@@ -1903,7 +1902,7 @@ impl EditorApp {
             audio_input,
             audio_input_stream: None,
             audio_buffer_size: config.audio_buffer_size,
-            pending_graph_loads: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            preset_loader: preset_loader::PresetLoader::new(&cc.egui_ctx),
             commit_raster_floating_if_any: false,
             oversized_paste: None,
             #[cfg(target_os = "ios")]
@@ -4248,6 +4247,7 @@ impl EditorApp {
                 // resident base to apply onto.
                 let hint = self.action_executor.peek_undo_raster_hint();
                 let changes_node_graph = self.action_executor.peek_undo_changes_node_graph();
+                let replaces_node_graph = self.action_executor.peek_undo_replaces_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let undo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -4277,6 +4277,7 @@ impl EditorApp {
                 // Rebuild MIDI cache after undo (backend_context dropped, borrows released)
                 if undo_succeeded {
                     self.graph_topology_generation += changes_node_graph as u64;
+                    self.project_generation += replaces_node_graph as u64;
                     let multi = self.action_executor.last_redo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -4301,6 +4302,7 @@ impl EditorApp {
             MenuAction::Redo => {
                 let hint = self.action_executor.peek_redo_raster_hint();
                 let changes_node_graph = self.action_executor.peek_redo_changes_node_graph();
+                let replaces_node_graph = self.action_executor.peek_redo_replaces_node_graph();
                 self.ensure_raster_resident_for_undo(hint);
                 let redo_succeeded = if let Some(ref controller_arc) = self.audio_controller {
                     let mut controller = controller_arc.lock().unwrap();
@@ -4330,6 +4332,7 @@ impl EditorApp {
                 // Rebuild MIDI cache after redo (backend_context dropped, borrows released)
                 if redo_succeeded {
                     self.graph_topology_generation += changes_node_graph as u64;
+                    self.project_generation += replaces_node_graph as u64;
                     let multi = self.action_executor.last_undo_all_midi_events();
                     if !multi.is_empty() {
                         for (clip_id, events) in multi {
@@ -7254,9 +7257,20 @@ impl eframe::App for EditorApp {
         }
 
         let _pre_events_ms = _frame_start.elapsed().as_secs_f64() * 1000.0;
-        // Keep repainting while waiting for graph preset loads to complete
-        if self.pending_graph_loads.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            ctx.request_repaint();
+        // Put presets that have finished loading in their tracks
+        for action in self.preset_loader.finished() {
+            let Some(controller) = &self.audio_controller else { break };
+            let mut controller = controller.lock().unwrap();
+            let mut backend_context = lightningbeam_core::action::BackendContext {
+                audio_controller: Some(&mut *controller),
+                layer_to_track_map: &self.layer_to_track_map,
+                clip_instance_to_backend_map: &mut self.clip_instance_to_backend_map,
+            };
+            // It fails if the layer is gone by now
+            match self.action_executor.execute_with_backend(Box::new(action), &mut backend_context) {
+                Ok(()) => self.project_generation += 1,
+                Err(e) => eprintln!("Couldn't load the preset: {e}"),
+            }
         }
 
         // Drain recording mirror buffer for live waveform display
@@ -8025,13 +8039,6 @@ impl eframe::App for EditorApp {
                             // Preset was loaded on the audio thread — bump generation
                             // so the node graph pane reloads from backend
                             self.project_generation += 1;
-                            // Decrement pending counter (saturating to avoid underflow from
-                            // loads not initiated by the preset browser, e.g. default instruments)
-                            let _ = self.pending_graph_loads.fetch_update(
-                                std::sync::atomic::Ordering::Relaxed,
-                                std::sync::atomic::Ordering::Relaxed,
-                                |v| if v > 0 { Some(v - 1) } else { Some(0) },
-                            );
                             // Auto-rename the MIDI layer to match the preset name, unless
                             // the user has already given it a custom name
                             if let Some(&layer_uuid) = self.track_to_layer_map.get(&track_id) {
@@ -9297,7 +9304,7 @@ impl EditorApp {
                     pending_region_cut_base: &mut self.pending_region_cut_base,
                     region_select_mode: &mut self.region_select_mode,
                     lasso_mode: &mut self.lasso_mode,
-                    pending_graph_loads: &self.pending_graph_loads,
+                    preset_loader: &mut self.preset_loader,
                     keymap: &self.keymap,
                     pending_node_group: &mut self.pending_node_group,
                     pending_node_ungroup: &mut self.pending_node_ungroup,
