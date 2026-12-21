@@ -175,6 +175,27 @@ impl PresetBrowserPane {
         })
     }
 
+    /// The search field, with an icon at its start
+    fn render_search(&mut self, ui: &mut egui::Ui, width: f32) {
+        use crate::mobile::icons;
+        let height = ui.spacing().interact_size.y;
+        let icon_size = (height * 0.5).clamp(12.0, 18.0);
+        let response = ui.add_sized(
+            [width, height],
+            egui::TextEdit::singleline(&mut self.search_query)
+                .margin(egui::Margin { left: (icon_size + 10.0) as i8, right: 4, top: 2, bottom: 2 })
+                .vertical_align(egui::Align::Center),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search presets"));
+        ui.painter().text(
+            egui::pos2(response.rect.left() + 5.0 + icon_size / 2.0, response.rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            icons::SEARCH,
+            icons::font(icon_size),
+            ui.visuals().weak_text_color(),
+        );
+    }
+
     /// Get indices of presets matching the current search query and category filter
     fn filtered_indices(&self) -> Vec<usize> {
         let query = self.search_query.to_lowercase();
@@ -404,34 +425,55 @@ impl PaneRenderer for PresetBrowserPane {
             return;
         }
 
-        // Search bar
-        ui.horizontal(|ui| {
-            ui.label("Search:");
-            ui.text_edit_singleline(&mut self.search_query);
-        });
+        if shared.is_mobile {
+            // The search field and the categories share a row
+            ui.horizontal(|ui| {
+                let category_width = (ui.available_width() * 0.4).min(180.0);
+                let search_width = ui.available_width() - category_width - ui.spacing().item_spacing.x;
+                self.render_search(ui, search_width);
 
-        ui.add_space(4.0);
-
-        // Category chips
-        ui.horizontal_wrapped(|ui| {
-            let all_selected = self.selected_category.is_none();
-            if ui.selectable_label(all_selected, "All").clicked() {
-                self.selected_category = None;
-                self.selected_index = None;
-            }
-            for cat in &self.categories.clone() {
-                let is_selected = self.selected_category.as_ref() == Some(cat);
-                let display = capitalize_first(cat);
-                if ui.selectable_label(is_selected, &display).clicked() {
-                    if is_selected {
-                        self.selected_category = None;
-                    } else {
-                        self.selected_category = Some(cat.clone());
-                    }
+                let selected = self.selected_category.as_deref().map_or("All".to_owned(), capitalize_first);
+                let before = self.selected_category.clone();
+                egui::ComboBox::from_id_salt("preset_category")
+                    .selected_text(selected)
+                    .width(category_width)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.selected_category, None, "All");
+                        for cat in &self.categories {
+                            ui.selectable_value(&mut self.selected_category, Some(cat.clone()), capitalize_first(cat));
+                        }
+                    });
+                if self.selected_category != before {
                     self.selected_index = None;
                 }
-            }
-        });
+            });
+        } else {
+            let width = ui.available_width().min(ui.spacing().text_edit_width);
+            self.render_search(ui, width);
+            ui.add_space(4.0);
+
+            // Category chips
+            ui.horizontal_wrapped(|ui| {
+                let all_selected = self.selected_category.is_none();
+                if ui.selectable_label(all_selected, "All").clicked() {
+                    self.selected_category = None;
+                    self.selected_index = None;
+                }
+                for cat in &self.categories.clone() {
+                    let is_selected = self.selected_category.as_ref() == Some(cat);
+                    let display = capitalize_first(cat);
+                    if ui.selectable_label(is_selected, &display).clicked() {
+                        if is_selected {
+                            self.selected_category = None;
+                        } else {
+                            self.selected_category = Some(cat.clone());
+                        }
+                        self.selected_index = None;
+                    }
+                }
+            });
+        }
 
         ui.separator();
 
@@ -536,7 +578,7 @@ impl PaneRenderer for PresetBrowserPane {
                     if is_hovered {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if is_hovered && !button_clicked && ui.input(|i| i.pointer.any_released()) {
+                    if is_hovered && !button_clicked && ui.input(|i| i.pointer.any_click()) {
                         new_selection = if is_selected { None } else { Some(idx) };
                     }
                 });
