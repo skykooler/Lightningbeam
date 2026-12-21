@@ -967,7 +967,7 @@ if slider.dragged() {
                     if let Some(Some(color)) = info.fill_color {
                         ui.horizontal(|ui| {
                             let mut rgba = [color.r, color.g, color.b, color.a];
-                            if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                            if crate::widgets::color_swatch::color_button(ui, "shape_fill", &mut rgba) {
                                 let new_color = ShapeColor::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
                                 let action = SetFillPaintAction::solid(
                                     layer_id, time, face_ids.clone(), Some(new_color),
@@ -1018,7 +1018,7 @@ if slider.dragged() {
                     match info.stroke_color {
                         Some(Some(color)) => {
                             let mut rgba = [color.r, color.g, color.b, color.a];
-                            if ui.color_edit_button_srgba_unmultiplied(&mut rgba).changed() {
+                            if crate::widgets::color_swatch::color_button(ui, "shape_stroke", &mut rgba) {
                                 let new_color = ShapeColor::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
                                 let action = SetShapePropertiesAction::set_stroke_color(
                                     layer_id, time, edge_ids.clone(), Some(new_color),
@@ -1170,7 +1170,7 @@ if slider.dragged() {
                     ui.label("Background:");
                     let bg = background_color;
                     let mut color = [bg.r, bg.g, bg.b, bg.a];
-                    if ui.color_edit_button_srgba_unmultiplied(&mut color).changed() {
+                    if crate::widgets::color_swatch::color_button(ui, "document_background", &mut color) {
                         let action = SetDocumentPropertiesAction::set_background_color(
                             ShapeColor::rgba(color[0], color[1], color[2], color[3]),
                         );
@@ -1624,19 +1624,9 @@ if slider.dragged() {
                 ui.horizontal(|ui| {
                     ui.label("Color:");
                     // content.color is sRGB-encoded RGBA in 0..1 (matches peniko Color::new).
-                    let mut col = egui::Color32::from_rgba_unmultiplied(
-                        (content.color[0] * 255.0).round() as u8,
-                        (content.color[1] * 255.0).round() as u8,
-                        (content.color[2] * 255.0).round() as u8,
-                        (content.color[3] * 255.0).round() as u8,
-                    );
-                    if ui.color_edit_button_srgba(&mut col).changed() {
-                        content.color = [
-                            col.r() as f32 / 255.0,
-                            col.g() as f32 / 255.0,
-                            col.b() as f32 / 255.0,
-                            col.a() as f32 / 255.0,
-                        ];
+                    let mut rgba = content.color.map(|c| (c * 255.0).round() as u8);
+                    if crate::widgets::color_swatch::color_button(ui, "text_color", &mut rgba) {
+                        content.color = rgba.map(|c| c as f32 / 255.0);
                         content_changed = true;
                     }
                 });

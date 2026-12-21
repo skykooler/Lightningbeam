@@ -28,6 +28,7 @@ pub fn color_picker_popup(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.spacing_mut().slider_width = 275.0;
+            fix_number_widths(ui);
             changed = egui::color_picker::color_picker_color32(
                 ui,
                 color,
@@ -50,6 +51,36 @@ pub fn color_picker_popup(
         }
     }
 
+    changed
+}
+
+/// Give the picker's numbers the width of the longest, or the popup's width changes with the color, which moves
+/// it if it's at the edge of the window.
+fn fix_number_widths(ui: &mut egui::Ui) {
+    let longest = match ui.visuals().numeric_color_space {
+        egui::style::NumericColorSpace::GammaByte => "R 255",
+        egui::style::NumericColorSpace::Linear => "R 0.000",
+    };
+    let font = ui.style().drag_value_text_style.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(longest.to_owned(), font, egui::Color32::WHITE);
+    let spacing = ui.spacing_mut();
+    // Keep the row narrow enough for a phone
+    spacing.button_padding.x = spacing.button_padding.x.min(6.0);
+    spacing.item_spacing.x = spacing.item_spacing.x.min(6.0);
+    spacing.interact_size.x = text.size().x.ceil() + 2.0 * spacing.button_padding.x + 2.0;
+}
+
+/// [`color_swatch`] in a layout, for a color that isn't premultiplied. Like egui's color button, but its
+/// picker keeps its size.
+pub fn color_button(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, rgba: &mut [u8; 4]) -> bool {
+    let (rect, _) = ui.allocate_exact_size(ui.spacing().interact_size, egui::Sense::hover());
+    let [r, g, b, a] = *rgba;
+    let mut color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+    let before = color;
+    let changed = color_swatch(ui, ui.id().with(id_salt), rect, &mut color) && color != before;
+    if changed {
+        *rgba = color.to_srgba_unmultiplied();
+    }
     changed
 }
 
