@@ -96,8 +96,7 @@ pub fn save_lbins(path: &Path, preset: &GraphPreset, asset_base: Option<&Path>) 
     let mut resolve_asset = |orig_path: &str, subdir: &str| -> Result<String, String> {
         // Already a ZIP-relative path — no re-reading needed, caller stored bytes already
         // or the asset will be provided by a prior pass.  Just normalise the subdirectory.
-        // Factory samples come with every copy of the app.
-        if orig_path.starts_with(&format!("{}/", subdir)) || orig_path.starts_with(super::factory::FACTORY_PREFIX) {
+        if orig_path.starts_with(&format!("{}/", subdir)) {
             return Ok(orig_path.to_string());
         }
 
@@ -110,8 +109,8 @@ pub fn save_lbins(path: &Path, preset: &GraphPreset, asset_base: Option<&Path>) 
 
         if !asset_map.contains_key(orig_path) {
             // Resolve to an absolute filesystem path
-            let fs_path = if Path::new(orig_path).is_absolute() {
-                std::path::PathBuf::from(orig_path)
+            let fs_path = if Path::new(orig_path).is_absolute() || super::factory::is_factory_sample(orig_path) {
+                std::path::PathBuf::from(super::factory::find_sample(orig_path))
             } else if let Some(base) = asset_base {
                 base.join(orig_path)
             } else {

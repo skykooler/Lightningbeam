@@ -1,5 +1,5 @@
 use super::node_trait::AudioNode;
-use super::factory::{to_reference, FACTORY_PREFIX};
+use super::factory::{find_sample, is_factory_sample, to_reference};
 use super::types::{ConnectionError, SignalType};
 use crate::audio::midi::MidiEvent;
 use crate::time::Beats;
@@ -948,8 +948,8 @@ impl AudioGraph {
         // Embed a sample (as opposed to only saving its path) if its file is small or can't be read
         const SMALL: usize = 100_000;
         let should_embed = |path: Option<&str>, sample_count: usize| {
-            // Factory samples come with every copy of the app
-            if embed == EmbedSamples::None || path.is_some_and(|p| to_reference(p).starts_with(FACTORY_PREFIX)) {
+            // Every copy of the app has the factory samples
+            if embed == EmbedSamples::None || path.is_some_and(is_factory_sample) {
                 return false;
             }
             match path.and_then(|p| std::fs::metadata(p).ok()) {
@@ -1178,14 +1178,11 @@ impl AudioGraph {
 
         // Helper function to resolve sample paths relative to preset
         let resolve_sample_path = |path: &str| -> String {
-            if let Some(path) = super::factory::resolve(path) {
-                return path.to_string_lossy().to_string();
-            }
             let path_obj = std::path::Path::new(path);
 
-            // If path is absolute, use it as-is
-            if path_obj.is_absolute() {
-                return path.to_string();
+            // If the path isn't relative to the preset, use it unless the file has moved
+            if path_obj.is_absolute() || preset_base_path.is_none() || is_factory_sample(path) {
+                return find_sample(path);
             }
 
             // If we have a base path and the path is relative, resolve it
@@ -1321,7 +1318,7 @@ impl AudioGraph {
                                             .collect();
 
                                         sampler_node.set_sample(samples, embedded.sample_rate as f32);
-                                        sampler_node.set_sample_path(file_path.clone());
+                                        sampler_node.set_sample_path(file_path.as_deref().map(find_sample));
                                     }
                                 } else if let Some(ref path) = file_path {
                                     // Check embedded assets map first (from .lbins bundle)
@@ -1374,7 +1371,7 @@ impl AudioGraph {
                                                 .collect();
 
                                             multi_sampler_node.add_layer(
-                                                layer.file_path.clone(),
+                                                layer.file_path.as_deref().map(find_sample),
                                                 samples,
                                                 embedded.sample_rate as f32,
                                                 layer.key_min,

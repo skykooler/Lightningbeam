@@ -196,16 +196,21 @@ mod tests {
         (json, graph)
     }
 
-    /// A project mustn't refer to the app's folder, which moves when the app is updated on iOS
+    /// The app's folder moves when it's updated on iOS, and whenever the AppImage starts
     #[test]
-    fn projects_refer_to_factory_samples_by_name() {
+    fn projects_find_factory_samples_after_the_app_moves() {
         let dir = super::super::factory_presets_dir().unwrap();
         let (loaded, _) = TrackGraph::load_preset(&dir.join("brass/trombone-section/trombone-section.json"), "".into(), RATE).unwrap();
         let before = layers(&loaded.graph);
         assert_eq!(before.len(), 18);
-        let (json, opened) = save_and_open(&loaded.graph);
-        assert!(json.contains("factory:brass/trombone-section/samples/A2.mp3"));
+        let json = loaded.graph.to_preset_embedding("", super::super::preset::NamEmbed::All).to_json().unwrap();
         assert!(!json.contains(dir.to_str().unwrap()) && !json.contains("data_base64"));
+        assert_eq!(json.matches("factory:brass/trombone-section/samples/").count(), 18);
+        // As before format 1.1.0
+        let moved = json.replace("factory:", "/tmp/.mount_LightnXyZ/usr/bin/presets/");
+        let same = AudioGraph::from_preset(&GraphPreset::from_json(&json).unwrap(), RATE, BUFFER_SIZE, None, None).unwrap();
+        assert_eq!(layers(&same), before);
+        let opened = AudioGraph::from_preset(&GraphPreset::from_json(&moved).unwrap(), RATE, BUFFER_SIZE, None, None).unwrap();
         assert_eq!(layers(&opened), before);
     }
 
