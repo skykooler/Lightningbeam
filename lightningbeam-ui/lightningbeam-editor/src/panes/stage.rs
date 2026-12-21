@@ -1801,8 +1801,10 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                                     // Pick the source texture and the LOGICAL dims the blit
                                     // should map it to. A full texture uses its own dims; a
                                     // proxy uses the keyframe's full dims so it upscales.
+                                    // Without a tool, only the cache is up to date: a tool
+                                    // may have left a canvas for the keyframe.
                                     let blit = if let Some(use_kf_id) = full_kf {
-                                        gpu_brush.canvases.get(&use_kf_id)
+                                        gpu_canvas_kf.and_then(|id| gpu_brush.canvases.get(&id))
                                             .or_else(|| gpu_brush.raster_layer_cache.get(&use_kf_id))
                                             .map(|c| (c, c.width, c.height, false))
                                     } else if let Some((pkf, lw, lh)) = raster_proxy_blit {
@@ -9569,7 +9571,9 @@ impl StagePane {
                 // Schedule cleanup of display canvas.
                 self.pending_canvas_removal = Some(ws.display_canvas_id);
                 self.painting_canvas = None;
-                let _ = (ws.anchor_canvas_id, ws.disp_buf_id);
+                if ws.float_offset.is_none() {
+                    self.pending_canvas_removals.push(ws.anchor_canvas_id);
+                }
             }
             return;
         }
@@ -9880,7 +9884,9 @@ impl StagePane {
             if let Some(ls) = self.liquify_state.take() {
                 self.pending_canvas_removal = Some(ls.display_canvas_id);
                 self.painting_canvas = None;
-                let _ = (ls.anchor_canvas_id, ls.disp_buf_id);
+                if ls.float_offset.is_none() {
+                    self.pending_canvas_removals.push(ls.anchor_canvas_id);
+                }
             }
             return;
         }
@@ -10012,14 +10018,16 @@ impl StagePane {
                 None => return,
             };
 
-            let mut op: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid, u32, u32, f64, f32, f32, f32, f32)> = None;
+            let mut op: Option<(uuid::Uuid, uuid::Uuid, uuid::Uuid, u32, u32, f64)> = None;
+            // (x, y, direction x, direction y)
+            let mut steps: Vec<[f32; 4]> = Vec::new();
 
             if drag_started_l {
                 ls.last_brush_pos = Some((world_pos.x, world_pos.y));
                 ls.liquify_applied = true;
                 op = Some((ls.anchor_canvas_id, ls.disp_buf_id, ls.display_canvas_id,
-                           ls.anchor_w, ls.anchor_h, ls.time,
-                           world_pos.x, world_pos.y, 0.0, 0.0));
+                           ls.anchor_w, ls.anchor_h, ls.time));
+                steps.push([world_pos.x, world_pos.y, 0.0, 0.0]);
             } else if dragged_l {
                 if let Some((lx, ly)) = ls.last_brush_pos {
                     let dx = world_pos.x - lx;
@@ -10028,10 +10036,16 @@ impl StagePane {
                     let min_step = (radius / 4.0).max(1.0);
                     if dist2 >= min_step * min_step {
                         let len = dist2.sqrt().max(0.001);
-                        ls.last_brush_pos = Some((world_pos.x, world_pos.y));
+                        let (dir_x, dir_y) = (dx / len, dy / len);
+                        // The pointer can go far in one frame, so step along the way
+                        let count = (len / min_step).floor().min(256.0) as usize;
+                        steps.extend((1..=count).map(|i| {
+                            let along = min_step * i as f32;
+                            [lx + dir_x * along, ly + dir_y * along, dir_x, dir_y]
+                        }));
+                        ls.last_brush_pos = steps.last().map(|step| (step[0], step[1]));
                         op = Some((ls.anchor_canvas_id, ls.disp_buf_id, ls.display_canvas_id,
-                                   ls.anchor_w, ls.anchor_h, ls.time,
-                                   world_pos.x, world_pos.y, dx / len, dy / len));
+                                   ls.anchor_w, ls.anchor_h, ls.time));
                     }
                 }
             }
@@ -10039,7 +10053,7 @@ impl StagePane {
                 ls.last_brush_pos = None;
             }
             let is_float = ls.float_offset.is_some();
-            op.map(|o| (ls.layer_id, is_float, o))
+            op.map(|o| (ls.layer_id, is_float, o, steps))
         };
 
         // For full-layer liquify: override layer blit with display canvas.
@@ -10050,8 +10064,8 @@ impl StagePane {
             }
         }
 
-        if let Some((ls_layer_id, is_float_warp, (anchor_id, disp_buf, display_id, w, h, time, cx, cy, dx, dy))) = brush_op {
-            self.pending_warp_ops.push(PendingWarpOp::LiquifyBrushStep {
+        if let Some((ls_layer_id, is_float_warp, (anchor_id, disp_buf, display_id, w, h, time), steps)) = brush_op {
+            self.pending_warp_ops.extend(steps.into_iter().map(|[cx, cy, dx, dy]| PendingWarpOp::LiquifyBrushStep {
                 disp_buf_id: disp_buf,
                 params: crate::gpu_brush::LiquifyBrushParams {
                     cx, cy, radius, strength,
@@ -10059,7 +10073,7 @@ impl StagePane {
                     map_w: w, map_h: h,
                     _pad0: 0, _pad1: 0, _pad2: 0,
                 },
-            });
+            }));
             self.pending_warp_ops.push(PendingWarpOp::LiquifyApply {
                 anchor_canvas_id:  anchor_id,
                 disp_buf_id:       disp_buf,
@@ -13852,7 +13866,8 @@ impl PaneRenderer for StagePane {
                         rb.y + rb.height as i32,
                     )
                 );
-                // Readback complete — clear transform state.
+                // Readback complete — clear transform state. The new pixels are uploaded for the next frame.
+                ui.ctx().request_repaint();
                 self.raster_transform_state = None;
             }
         }
@@ -13863,6 +13878,8 @@ impl PaneRenderer for StagePane {
             .lock()
         {
             if let Some(rb) = results.remove(&self.instance_id) {
+                // The changed pixels are uploaded for the next frame
+                ui.ctx().request_repaint();
                 if rb.is_float_warp {
                     // Float warp: update the floating selection's pixel data and GPU canvas.
                     // Do NOT write to kf.raw_pixels (it belongs to the full-canvas keyframe).
@@ -13883,6 +13900,7 @@ impl PaneRenderer for StagePane {
 
                     // Clean up display canvas (deferred: keep alive this frame to avoid flash).
                     self.pending_canvas_removal = Some(rb.display_canvas_id);
+                    self.pending_canvas_removals.push(rb.anchor_canvas_id);
                 }
 
                 self.painting_canvas = None;

@@ -4,6 +4,9 @@
 // Each pixel within the brush radius receives a displacement contribution
 // weighted by a Gaussian falloff.
 //
+// warp_apply.wgsl reads each output pixel from its position plus the displacement, so to move the
+// picture one way the displacement has to point the other way.
+//
 // Modes:
 //   0 = Push        — displace in brush-drag direction (dx, dy)
 //   1 = Pucker      — pull toward brush center
@@ -60,15 +63,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     switch params.mode {
         case 0u: { // Push
-            d = d + vec2f(params.dx, params.dy) * influence * params.radius;
+            d = d - vec2f(params.dx, params.dy) * influence * params.radius;
         }
         case 1u: { // Pucker — toward center
             let len = sqrt(dist2) + 0.0001;
-            d = d + vec2f(-ddx / len, -ddy / len) * influence * params.radius;
+            d = d - vec2f(-ddx / len, -ddy / len) * influence * params.radius;
         }
         case 2u: { // Bloat — away from center
             let len = sqrt(dist2) + 0.0001;
-            d = d + vec2f(ddx / len, ddy / len) * influence * params.radius;
+            d = d - vec2f(ddx / len, ddy / len) * influence * params.radius;
         }
         case 3u: { // Smooth — blend toward average of 4 neighbours
             let xi = i32(map_x);
