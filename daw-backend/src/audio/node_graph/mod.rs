@@ -1,3 +1,4 @@
+mod factory;
 mod graph;
 mod node_trait;
 mod types;
@@ -6,6 +7,7 @@ pub mod nam_cache;
 pub mod nodes;
 pub mod preset;
 
+pub use factory::factory_presets_dir;
 pub use graph::{Connection, GraphNode, AudioGraph, NodeFragment};
 pub use node_trait::{AudioNode, cv_input_or_default};
 pub use preset::{GraphPreset, PresetMetadata, SerializedConnection, SerializedNode, SerializedGroup, SerializedBoundaryConnection};

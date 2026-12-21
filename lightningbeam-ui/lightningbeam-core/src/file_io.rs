@@ -22,8 +22,32 @@ use uuid::Uuid;
 use zip::ZipArchive;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
-/// File format version
-pub const BEAM_VERSION: &str = "1.0.0";
+/// File format version. Raise it, and `BeamArchive::SCHEMA_VERSION`, for any change that older builds can't
+/// read, and keep reading the older versions.
+///
+/// - 1.0.0: up to 1.0.11-alpha
+/// - 1.1.0: animation curves are a list rather than a map (as some 1.0.0 files have too), and factory
+///   samples are referred to as `factory:<path>` rather than embedded or by absolute path. Both are
+///   converted while they're read, by `animation::curves_as_seq` and `node_graph::factory`.
+pub const BEAM_VERSION: &str = "1.1.0";
+
+/// The versions that can be read
+const READABLE_VERSIONS: [&str; 2] = ["1.0.0", BEAM_VERSION];
+
+/// Check the version before reading the rest, which may not be possible for one that isn't known
+fn check_version(project_json: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: String,
+    }
+    let Header { version } = serde_json::from_str(project_json)
+        .map_err(|e| format!("Failed to deserialize project.json: {}", e))?;
+    if READABLE_VERSIONS.contains(&version.as_str()) {
+        Ok(())
+    } else {
+        Err(format!("This project was saved by a newer version of Lightningbeam (file format {version})"))
+    }
+}
 
 /// Default buffer size for audio processing (512 samples = ~10.7ms at 48kHz)
 pub const DEFAULT_BUFFER_SIZE: usize = 512;
@@ -748,6 +772,7 @@ pub fn save_beam(
         .map_err(|e| format!("JSON serialization failed: {}", e))?;
     txn.set_project_json(&json)?;
     txn.set_meta("version", BEAM_VERSION)?;
+    txn.set_meta("schema_version", &BeamArchive::SCHEMA_VERSION.to_string())?;
     txn.set_meta("created", &created)?;
     txn.set_meta("modified", &now)?;
     txn.commit()?;
@@ -804,15 +829,9 @@ fn load_beam_sqlite(path: &Path) -> Result<LoadedProject, String> {
     }
 
     let json = archive.get_project_json()?;
+    check_version(&json)?;
     let beam_project: BeamProject = serde_json::from_str(&json)
         .map_err(|e| format!("Failed to deserialize project.json: {}", e))?;
-
-    if beam_project.version != BEAM_VERSION {
-        return Err(format!(
-            "Unsupported file version: {} (expected {})",
-            beam_project.version, BEAM_VERSION
-        ));
-    }
 
     let mut document = beam_project.ui_state;
     document.tempo_map_mut().rebuild_seconds();
@@ -1038,17 +1057,10 @@ fn load_beam_zip_legacy(path: &Path) -> Result<LoadedProject, String> {
 
     // 3. Deserialize BeamProject
     let step3_start = std::time::Instant::now();
+    check_version(&json_data)?;
     let beam_project: BeamProject = serde_json::from_str(&json_data)
         .map_err(|e| format!("Failed to deserialize project.json: {}", e))?;
     eprintln!("📊 [LOAD_BEAM] Step 3: Deserialize BeamProject took {:.2}ms", step3_start.elapsed().as_secs_f64() * 1000.0);
-
-    // 4. Check version compatibility
-    if beam_project.version != BEAM_VERSION {
-        return Err(format!(
-            "Unsupported file version: {} (expected {})",
-            beam_project.version, BEAM_VERSION
-        ));
-    }
 
     // 5. Extract document and audio backend state
     let step5_start = std::time::Instant::now();
