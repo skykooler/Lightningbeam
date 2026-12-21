@@ -16,6 +16,8 @@ pub fn factory_presets_dir() -> Option<&'static Path> {
             Some(PathBuf::from("/usr/share/lightningbeam-editor/presets")),
             // Next to the binary (AppImage / portable / iOS)
             std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("presets"))),
+            // Where the app unpacks them (Android)
+            cfg!(target_os = "android").then(|| std::env::var_os("HOME").map(|home| Path::new(&home).join("presets"))).flatten(),
             // Development
             Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/assets/instruments")),
         ]

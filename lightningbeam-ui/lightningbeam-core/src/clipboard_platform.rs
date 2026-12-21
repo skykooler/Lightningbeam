@@ -393,8 +393,18 @@ mod platform_impl {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
 mod platform_impl {
-    pub fn set(_entries: &[(&str, &[u8])]) {}
-    pub fn get(_preferred: &[&str]) -> Option<(String, Vec<u8>)> {
-        None
+    use std::sync::Mutex;
+
+    /// Only for this app, so that copying and pasting works inside it
+    static COPIED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    pub fn set(entries: &[(&str, &[u8])]) {
+        let entries = entries.iter().map(|(mime, data)| (mime.to_string(), data.to_vec())).collect();
+        *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+    }
+
+    pub fn get(preferred: &[&str]) -> Option<(String, Vec<u8>)> {
+        let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+        preferred.iter().find_map(|mime| copied.iter().find(|(m, _)| m == mime).cloned())
     }
 }

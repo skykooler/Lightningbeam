@@ -130,8 +130,28 @@ fn lb_default_wgpu_setup() -> egui_wgpu::WgpuSetup {
                 ..Default::default()
             }
         }),
+        // The emulator's Vulkan driver crashes when anything is given a debug name
+        #[cfg(target_os = "android")]
+        instance_descriptor: wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        },
         ..Default::default()
     })
+}
+
+/// Android starts apps here rather than in `main`, on a thread of its own
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    system::android::set_app(app);
+    system::android::prepare_files();
+    if let Err(e) = main() {
+        eprintln!("❌ {e}");
+    }
+    // winit can only start once in a process, so opening the app again needs a new one
+    std::process::exit(0);
 }
 
 fn main() -> eframe::Result {
@@ -152,7 +172,7 @@ fn main() -> eframe::Result {
 
     // Parse command line arguments
     // Phones don't have a command line, but Xcode passes arguments of its own
-    let args = if cfg!(target_os = "ios") { Args::parse_from([""]) } else { Args::parse() };
+    let args = if cfg!(phone) { Args::parse_from([""]) } else { Args::parse() };
 
     if args.cpu_renderer {
         panes::stage::FORCE_CPU_RENDERER.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -273,6 +293,8 @@ fn main() -> eframe::Result {
             wgpu_setup,
             ..Default::default()
         },
+        #[cfg(target_os = "android")]
+        android_app: Some(system::android::app().clone()),
         ..Default::default()
     };
 

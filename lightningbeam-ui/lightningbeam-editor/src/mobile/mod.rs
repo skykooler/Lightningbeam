@@ -77,10 +77,10 @@ pub fn apply_touch_style(ctx: &egui::Context) {
     });
 }
 
-/// Whether to start with the mobile UI: always on iPhone, elsewhere if the `LB_MOBILE_UI` env var is
+/// Whether to start with the mobile UI: always on phones, elsewhere if the `LB_MOBILE_UI` env var is
 /// set to anything but "0".
 pub fn is_mobile() -> bool {
-    if cfg!(target_os = "ios") {
+    if cfg!(phone) {
         return true;
     }
     std::env::var("LB_MOBILE_UI")

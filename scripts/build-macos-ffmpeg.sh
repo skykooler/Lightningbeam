@@ -1,17 +1,18 @@
 #!/bin/bash
-# Build the static FFmpeg used by macOS and iOS builds, with every encoder the editor offers:
-# H.264/H.265 (VideoToolbox), VP8/VP9 (libvpx), Opus (libopus), MP3 (LAME) and WebP (libwebp).
+# Build the static FFmpeg used by macOS, iOS and Android builds, with every encoder the editor offers:
+# H.264/H.265 (VideoToolbox, or MediaCodec on Android), VP8/VP9 (libvpx), Opus (libopus), MP3 (LAME) and WebP (libwebp).
 #
-#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]
+#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]
 #
 # Then build the editor with FFMPEG_DIR=<install-prefix>. Used by CI (build.yml) and for local
 # development, so both link the same thing. Needs nasm, pkg-config and the Xcode command line tools,
-# or for iOS, the full Xcode (set DEVELOPER_DIR if xcode-select points elsewhere).
+# or for iOS, the full Xcode (set DEVELOPER_DIR if xcode-select points elsewhere), or for Android, the
+# NDK in ANDROID_NDK_HOME.
 # JOBS limits parallelism (default: all cores).
 set -euo pipefail
 
-ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]}
-PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim]}
+ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]}
+PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]}
 PLATFORM=${3:-macos}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 
@@ -31,6 +32,7 @@ case $ARCH in
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
+CC=cc CXX=c++
 # TARGET_FLAGS picks the platform and SDK, for both compiling and linking
 case $PLATFORM in
   macos)
@@ -43,6 +45,15 @@ case $PLATFORM in
     if [ "$PLATFORM" = ios ]; then SDK=iphoneos SUFFIX=; else SDK=iphonesimulator SUFFIX=-simulator; fi
     SDK_PATH=$(xcrun --sdk $SDK --show-sdk-path)
     TARGET_FLAGS="-target arm64-apple-ios$IOS_MIN$SUFFIX -isysroot $SDK_PATH"
+    ;;
+  android)
+    [ "$ARCH" = arm64 ] || { echo "Android builds are arm64 only" >&2; exit 1; }
+    : "${ANDROID_NDK_HOME:?set it to the Android NDK}"
+    NDK_BIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin
+    CC=$NDK_BIN/aarch64-linux-android29-clang CXX=$CC++ # 29 matches minSdk in packaging/android
+    export AR=$NDK_BIN/llvm-ar RANLIB=$NDK_BIN/llvm-ranlib NM=$NDK_BIN/llvm-nm STRIP=$NDK_BIN/llvm-strip
+    HOST=aarch64-linux-android
+    TARGET_FLAGS=
     ;;
   *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
 esac
@@ -68,7 +79,7 @@ echo "=== LAME $LAME_VERSION ($ARCH)"
 fetch "https://downloads.sourceforge.net/project/lame/lame/$LAME_VERSION/lame-$LAME_VERSION.tar.gz" $LAME_SHA
 cd "lame-$LAME_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
-  --disable-frontend --disable-decoder --disable-gtktest CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
+  --disable-frontend --disable-decoder --disable-gtktest CC="$CC" CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -77,7 +88,7 @@ echo "=== Opus $OPUS_VERSION ($ARCH)"
 fetch "https://downloads.xiph.org/releases/opus/opus-$OPUS_VERSION.tar.gz" $OPUS_SHA
 cd "opus-$OPUS_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared \
-  --disable-doc --disable-extra-programs CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
+  --disable-doc --disable-extra-programs CC="$CC" CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -93,6 +104,10 @@ case $PLATFORM in
     VPX_TARGET=generic-gnu
     VPX_ENV=(env CC=cc CXX=c++ LD=c++ AR=ar "CFLAGS=$FLAGS" "CXXFLAGS=$FLAGS" "LDFLAGS=$TARGET_FLAGS")
     ;;
+  android)
+    VPX_TARGET=arm64-android-gcc
+    VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$CC")
+    ;;
 esac
 run ${VPX_ENV[@]+"${VPX_ENV[@]}"} "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
   --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests
@@ -105,7 +120,7 @@ fetch "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/li
 cd "libwebp-$WEBP_VERSION"
 run ./configure --prefix="$DEPS" --host=$HOST --enable-static --disable-shared --enable-libwebpmux \
   --disable-png --disable-jpeg --disable-tiff --disable-gif --disable-gl --disable-sdl --disable-wic \
-  CC=cc CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
+  CC="$CC" CFLAGS="$FLAGS" LDFLAGS="$TARGET_FLAGS"
 run make -j"$JOBS"
 run make install
 cd "$WORK"
@@ -118,19 +133,30 @@ CROSS=()
 # Autodetect is off so nothing from the build machine (e.g. Homebrew) leaks in; PKG_CONFIG_LIBDIR
 # likewise limits pkg-config to the libraries built above.
 export PKG_CONFIG_LIBDIR=$DEPS/lib/pkgconfig
-run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$ARCH" --target-os=darwin \
-  --cc="cc $TARGET_FLAGS" --pkg-config=pkg-config --pkg-config-flags=--static \
+if [ "$PLATFORM" = android ]; then
+  TARGET_OS=android
+  SYSTEM=(--enable-jni --enable-mediacodec --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP")
+else
+  TARGET_OS=darwin
+  SYSTEM=(--enable-videotoolbox)
+fi
+run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$ARCH" --target-os=$TARGET_OS \
+  --cc="$CC${TARGET_FLAGS:+ $TARGET_FLAGS}" --pkg-config=pkg-config --pkg-config-flags=--static \
   --extra-cflags="-I$DEPS/include" --extra-ldflags="-L$DEPS/lib" \
   --enable-static --disable-shared --enable-pthreads --enable-pic \
   --disable-autodetect --disable-programs --disable-doc --disable-debug \
-  --enable-videotoolbox --enable-libmp3lame --enable-libopus --enable-libvpx --enable-libwebp
+  "${SYSTEM[@]}" --enable-libmp3lame --enable-libopus --enable-libvpx --enable-libwebp
 run make -j"$JOBS"
 run make install
 
 # ffmpeg-sys-next only links FFmpeg's own libraries when given FFMPEG_DIR, so fold the codec
 # libraries into libavcodec.a.
-libtool -static -no_warning_for_no_symbols -o "$WORK/libavcodec.a" "$PREFIX/lib/libavcodec.a" \
-  "$DEPS"/lib/lib{mp3lame,opus,vpx,webp,webpmux,sharpyuv}.a
+LIBS=("$PREFIX/lib/libavcodec.a" "$DEPS"/lib/lib{mp3lame,opus,vpx,webp,webpmux,sharpyuv}.a)
+if [ "$PLATFORM" = android ]; then
+  { echo "create $WORK/libavcodec.a"; printf 'addlib %s\n' "${LIBS[@]}"; echo save; echo end; } | "$AR" -M
+else
+  libtool -static -no_warning_for_no_symbols -o "$WORK/libavcodec.a" "${LIBS[@]}"
+fi
 mv "$WORK/libavcodec.a" "$PREFIX/lib/libavcodec.a"
 
 # Prove it links using only the installed files, and that every encoder is registered
@@ -138,7 +164,12 @@ cat > "$WORK/check.c" <<'C'
 #include <libavcodec/avcodec.h>
 #include <stdio.h>
 int main(void) {
-  const char *names[] = {"h264_videotoolbox", "hevc_videotoolbox", "libvpx", "libvpx-vp9", "libopus", "libmp3lame", "libwebp"};
+#ifdef __ANDROID__
+#define SYSTEM "mediacodec"
+#else
+#define SYSTEM "videotoolbox"
+#endif
+  const char *names[] = {"h264_" SYSTEM, "hevc_" SYSTEM, "libvpx", "libvpx-vp9", "libopus", "libmp3lame", "libwebp"};
   int missing = 0;
   for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
     int ok = avcodec_find_encoder_by_name(names[i]) != NULL;
@@ -148,14 +179,18 @@ int main(void) {
   return missing;
 }
 C
-# shellcheck disable=SC2086 # TARGET_FLAGS is several arguments
-cc $TARGET_FLAGS -I"$PREFIX/include" "$WORK/check.c" -L"$PREFIX/lib" -lavcodec -lswresample -lavutil -lc++ \
-  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation \
-  $([ "$PLATFORM" != macos ] || echo "-framework CoreServices") -o "$WORK/check"
+case $PLATFORM in
+  android) SYSTEM_LIBS="-static-libstdc++ -lc++abi -lmediandk -landroid -llog -lm" ;;
+  *) SYSTEM_LIBS="-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation" ;;
+esac
+[ "$PLATFORM" != macos ] || SYSTEM_LIBS="$SYSTEM_LIBS -framework CoreServices"
+# shellcheck disable=SC2086 # these are several arguments
+"$CC" $TARGET_FLAGS -I"$PREFIX/include" "$WORK/check.c" -L"$PREFIX/lib" -lavcodec -lswresample -lavutil -lc++ \
+  $SYSTEM_LIBS -o "$WORK/check"
 echo "=== Encoders"
 if [ "$PLATFORM" != macos ]; then
   cp "$WORK/check" "$PREFIX/check-encoders"
-  echo "  linked OK (run $PREFIX/check-encoders with simctl spawn, or on a device, to list them)"
+  echo "  linked OK (run $PREFIX/check-encoders with simctl spawn, adb shell, or on a device, to list them)"
 elif arch -"$ARCH" /usr/bin/true 2>/dev/null; then
   "$WORK/check"
 else

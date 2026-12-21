@@ -8,7 +8,6 @@ cpal = "0.17"
 symphonia = { version = "0.5", features = ["all"] }
 rtrb = "0.3"
 midly = "0.5"
-midir = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 ratatui = "0.26"
 crossterm = "0.27"
@@ -44,6 +43,10 @@ beamdsp = { path = "../lightningbeam-ui/beamdsp" }
 
 # Neural Amp Modeler FFI
 nam-ffi = { path = "../nam-ffi" }
+
+# It has no Android support
+[target.'cfg(not(target_os = "android"))'.dependencies]
+midir = "0.9"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-avf-audio = "0.3"

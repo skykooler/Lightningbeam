@@ -31,6 +31,13 @@ fn main() {
     if !cfg!(target_os = "windows") {
         cfg.generator("Unix Makefiles");
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        let ndk = env::var("ANDROID_NDK_HOME").expect("set ANDROID_NDK_HOME to the Android NDK");
+        cfg.define("CMAKE_TOOLCHAIN_FILE", Path::new(&ndk).join("build/cmake/android.toolchain.cmake"))
+            .define("ANDROID_ABI", "arm64-v8a")
+            .define("ANDROID_PLATFORM", "android-29") // minSdk in packaging/android
+            .define("ANDROID_STL", "c++_shared");
+    }
     let dst = cfg
         .define("CMAKE_BUILD_TYPE", "Release")
         .define("NEURALAUDIO_SOURCE_DIR", clean_canonicalize(&neural_audio_dir))
@@ -63,6 +70,7 @@ fn main() {
     match target_os.as_str() {
         "macos" | "ios" => println!("cargo:rustc-link-lib=c++"),
         "linux" => println!("cargo:rustc-link-lib=stdc++"),
+        "android" => println!("cargo:rustc-link-lib=c++_shared"),
         _ => {}
     }
 

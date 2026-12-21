@@ -1,0 +1,28 @@
+// Run by scripts/build-android.sh, which puts the native library, presets and icon in `staging`
+plugins { id 'com.android.application' version '9.5.3' }
+
+layout.buildDirectory = file("${staging}/gradle")
+
+android {
+    namespace 'com.lightningbeam.editor'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig {
+        applicationId 'com.lightningbeam.editor'
+        minSdk 29 // also in nam-ffi/build.rs and scripts/build-*.sh
+        targetSdk 36
+        versionCode appVersionCode.toInteger()
+        versionName appVersion
+    }
+    sourceSets.main {
+        jniLibs.srcDirs = ["${staging}/lib"]
+        assets.srcDirs = ["${staging}/assets"]
+        res.srcDirs += "${staging}/res"
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    // The version that the android-activity crate is made for
+    implementation 'androidx.games:games-activity:4.4.0'
+}

@@ -1,6 +1,8 @@
 //! What a phone's system tells an app: when the on-screen keyboard covers part of it, and when it's
 //! about to be suspended. Desktops have neither, so there it does nothing.
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
@@ -199,7 +201,9 @@ fn clipboard_text() -> Option<String> {
     #[cfg(target_os = "ios")]
     // SAFETY: a plain property read on the general pasteboard
     return unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().string() }.map(|text| text.to_string());
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    return None; // not connected yet
+    #[cfg(not(phone))]
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
@@ -259,6 +263,8 @@ pub struct KeyboardInset {
 
 impl KeyboardInset {
     pub fn apply(&mut self, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
+        android::read_insets(raw_input);
         self.apply_height(raw_input, f32::from_bits(KEYBOARD_HEIGHT.load(Relaxed)));
     }
 

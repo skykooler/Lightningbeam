@@ -56,7 +56,7 @@ claxon = "0.4" # For FLAC decoding
 rstar = "0.12"
 
 # System clipboard. Not on iOS, which uses UIPasteboard directly (below).
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 arboard = "3"
 
 # ── Temporary: platform-native custom MIME type clipboard ─────────────────────

@@ -552,7 +552,7 @@ pub struct ClipboardManager {
     /// Internal clipboard (preserves rich data without serialization loss).
     internal: Option<ClipboardContent>,
     /// System clipboard handle (lazy-initialized).
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     system: Option<arboard::Clipboard>,
 }
 
@@ -561,7 +561,7 @@ impl ClipboardManager {
     pub fn new() -> Self {
         Self {
             internal: None,
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             system: arboard::Clipboard::new().ok(),
         }
     }
@@ -626,9 +626,9 @@ impl ClipboardManager {
     ///
     /// `pixels` must be sRGB-encoded premultiplied RGBA (`w × h × 4` bytes).
     /// Converts to straight-alpha RGBA8 for arboard.  Silently ignores errors.
-    #[cfg_attr(target_os = "ios", allow(unused_variables))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
     pub fn try_set_raster_image(&mut self, pixels: &[u8], width: u32, height: u32) {
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let Some(system) = self.system.as_mut() else { return };
             let straight = premul_to_straight(pixels);
@@ -666,8 +666,12 @@ impl ClipboardManager {
             return Some((premul, width, height));
         }
 
+        // Not connected to the system's yet
+        #[cfg(target_os = "android")]
+        return None;
+
         // macOS / Windows: arboard handles image clipboard natively.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let img = self.system.as_mut()?.get_image().ok()?;
             let premul = straight_to_premul(&img.bytes);

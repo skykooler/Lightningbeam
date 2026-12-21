@@ -7,7 +7,7 @@
 /// and keyboard shortcut handlers from a single source.
 
 use eframe::egui;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(phone))]
 use muda::{
     accelerator::{Accelerator, Code, Modifiers},
     CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu,
@@ -159,7 +159,7 @@ impl Shortcut {
     }
 
     /// Convert to muda Accelerator
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(phone))]
     pub fn to_muda_accelerator(&self) -> Accelerator {
         let mut modifiers = Modifiers::empty();
         if self.ctrl {
@@ -636,11 +636,11 @@ impl MenuItemDef {
     }
 }
 
-/// iOS has no menu bar; the mobile UI offers the same commands itself
-#[cfg(target_os = "ios")]
+/// Phones have no menu bar; the mobile UI offers the same commands itself
+#[cfg(phone)]
 pub struct MenuSystem;
 
-#[cfg(target_os = "ios")]
+#[cfg(phone)]
 impl MenuSystem {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self)
@@ -651,7 +651,7 @@ impl MenuSystem {
 }
 
 /// Menu system that holds all menu items and can dispatch actions
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(phone))]
 pub struct MenuSystem {
     #[allow(dead_code)]
     menu: Menu,
@@ -669,7 +669,7 @@ pub struct MenuSystem {
     clicks: Option<std::sync::mpsc::Receiver<muda::MenuEvent>>,
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(phone))]
 impl MenuSystem {
     /// Create a new menu system with all menus and items
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -1200,7 +1200,7 @@ impl MenuSystem {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(phone))]
 impl MenuSystem {
     /// Update native menu accelerator labels to match the current keymap
     pub fn apply_keybindings(&self, keymap: &crate::keymap::KeymapManager) {

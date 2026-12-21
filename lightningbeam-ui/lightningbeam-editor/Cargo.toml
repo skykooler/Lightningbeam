@@ -63,9 +63,9 @@ memory-stats = "1.1"
 [dev-dependencies]
 regex = "1"
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
-# On iOS, "static" would link frameworks that only macOS has. FFmpeg is still linked statically
-# there, as that's all FFMPEG_DIR contains; build.rs links the frameworks it needs.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# On iOS, "static" would link frameworks that only macOS has. FFmpeg is still linked statically on
+# phones, as that's all FFMPEG_DIR contains; build.rs links the system libraries it needs.
 ffmpeg-next = { version = "8.0", features = ["static"] }
 # Native menus
 muda = { workspace = true }
@@ -92,12 +92,27 @@ objc2-photos = "0.3"
 objc2-ui-kit = { version = "0.3", features = ["objc2-uniform-type-identifiers", "UIPasteboard"] }
 objc2-uniform-type-identifiers = "0.3"
 
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-game-activity"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client   = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-backend  = { version = "0.3", features = ["client_system"] }
 wayland-sys      = { version = "0.31", features = ["client"] }
 x11rb            = { version = "0.13", features = ["xinput"] }
+
+[features]
+# Only for scripts/build-android.sh
+android = []
+
+# Android loads apps as a library. This is the same program as the binary: android.rs is a link to
+# main.rs. It's an "example" as those are the only libraries that Cargo can leave out of other builds.
+[[example]]
+name = "lightningbeam"
+path = "src/android.rs"
+crate-type = ["cdylib"]
+required-features = ["android"]
 
 [package.metadata.deb]
 name = "lightningbeam-editor"

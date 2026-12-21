@@ -133,6 +133,25 @@ command line tools, the scripts find `/Applications/Xcode.app` themselves.
 ```bash
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
+### Android
+
+Android support is unfinished: choosing and sharing files, typing, the microphone, the camera and MIDI
+devices don't work yet.
+
+Install Java 17 or newer, Gradle 9, and with Android's SDK manager, `platform-tools`, `platforms/android-36`,
+`build-tools/36.0.0` and an NDK (r29 is known to work). Set `ANDROID_HOME` to the SDK and
+`ANDROID_NDK_HOME` to the NDK. Then, on a Mac:
+
+```bash
+rustup target add aarch64-linux-android
+
+# FFmpeg (once)
+scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-android android
+
+# Build, and open it on the connected phone or emulator
+scripts/build-android.sh --run
+```
+
 # Build FFmpeg, once for each platform
 scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-ios-sim ios-sim
 scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-ios ios

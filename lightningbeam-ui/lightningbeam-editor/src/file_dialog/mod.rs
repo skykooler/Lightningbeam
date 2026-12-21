@@ -11,13 +11,22 @@ mod ios;
 #[cfg(target_os = "ios")]
 use ios as platform;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "android")]
+#[path = "android.rs"]
+mod platform;
+
+#[cfg(not(phone))]
 #[path = "desktop.rs"]
 mod platform;
 
+#[cfg(phone)]
+mod sandbox;
+#[cfg(not(phone))]
+use platform as sandbox;
+
 /// Whether the app can only write to its own folders. Then users name files rather than choose where
 /// they go, and imported media has to be stored in the project.
-pub const SANDBOXED: bool = cfg!(target_os = "ios");
+pub const SANDBOXED: bool = cfg!(phone);
 
 /// The answer to a picker, once there is one
 pub struct PendingFile {
@@ -90,7 +99,7 @@ impl<F> FileRequests<F> {
 }
 
 #[derive(Default)]
-#[cfg_attr(target_os = "ios", allow(dead_code))] // iOS pickers have no title or named filters
+#[cfg_attr(phone, allow(dead_code))] // phones' pickers have no title or named filters
 pub struct FileDialog {
     title: Option<String>,
     filters: Vec<(String, Vec<String>)>,
@@ -151,13 +160,13 @@ impl FileDialog {
 
 /// Where exports go unless the user can choose for each
 pub fn exports_dir() -> Option<PathBuf> {
-    platform::exports_dir()
+    sandbox::exports_dir()
 }
 
 /// Where to write an export that should go to `path`: there, or where there's no save dialog to ask
 /// about replacing a file, a name that isn't taken
 pub fn export_path(path: PathBuf) -> PathBuf {
-    platform::export_path(path)
+    sandbox::export_path(path)
 }
 
 /// A finished export is at `path`. Where apps are sandboxed, let the user put it somewhere else.
@@ -184,29 +193,29 @@ pub fn download(source: &str) -> Result<(u64, PendingFile), String> {
 
 /// Where recordings go until a project has its own copy, if not beside the project
 pub fn recordings_dir() -> Option<PathBuf> {
-    platform::recordings_dir()
+    sandbox::recordings_dir()
 }
 
 /// Where apps are sandboxed, what [`FileDialog::pick_file`] copies and what's recorded goes in a folder for
 /// this session from now on, as only its unsaved work needs those: projects have their own once saved. This
 /// deletes the folders of all other sessions but `needed`.
 pub fn start_session(id: &str, needed: &[String]) {
-    platform::start_session(id, needed);
+    sandbox::start_session(id, needed);
 }
 
 /// Delete a session's imports, once its work is saved or discarded
 pub fn delete_imports(session: &str) {
-    platform::delete_imports(session);
+    sandbox::delete_imports(session);
 }
 
 /// How much space a session's imports take, in bytes
 pub fn imports_size(session: &str) -> u64 {
-    platform::imports_size(session)
+    sandbox::imports_size(session)
 }
 
 /// Correct a saved path to a file that has moved along with the app's own folder
 pub fn relocate(path: PathBuf) -> PathBuf {
-    platform::relocate(path)
+    sandbox::relocate(path)
 }
 
 #[cfg(test)]

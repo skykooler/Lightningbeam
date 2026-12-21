@@ -17,7 +17,7 @@ ffmpeg-sys-next = "8.0"
 libc = "0.2"
 
 # "static" links macOS-only frameworks on iOS; see the editor's Cargo.toml
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 ffmpeg-sys-next = { version = "8.0", features = ["static"] }
 
 [dev-dependencies]

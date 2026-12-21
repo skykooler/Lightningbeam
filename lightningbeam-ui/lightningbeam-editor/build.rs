@@ -5,6 +5,12 @@ use std::path::PathBuf;
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
+    // `cfg(phone)`: a system where one app has the screen, and can only use its own files
+    println!("cargo:rustc-check-cfg=cfg(phone)");
+    if matches!(target_os.as_str(), "ios" | "android") {
+        println!("cargo:rustc-cfg=phone");
+    }
+
     // Copy factory instrument presets next to the binary (works on all platforms)
     bundle_factory_presets();
 
@@ -23,6 +29,15 @@ fn main() {
             println!("cargo:rerun-if-changed={}", file.display());
             println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__entitlements,{}", file.display());
         }
+    }
+
+    if target_os == "android" {
+        // What our static FFmpeg uses
+        for lib in ["android", "c++_shared", "camera2ndk", "log", "mediandk"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+        // Otherwise anything missing is only found when the app starts
+        println!("cargo:rustc-link-arg-examples=-Wl,-z,defs");
     }
 
     if target_os != "linux" {

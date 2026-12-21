@@ -34,8 +34,8 @@ fn stage_antialiasing(is_cpu_renderer: bool) -> vello::AaConfig {
         _ => {}
     }
     // On the CPU renderer Msaa16 runs the rasterizer 16× per frame. iPhone GPUs fault and stop
-    // responding when Vello draws vector shapes with MSAA.
-    if is_cpu_renderer || cfg!(target_os = "ios") {
+    // responding when Vello draws vector shapes with MSAA; Android's have yet to be tried.
+    if is_cpu_renderer || cfg!(phone) {
         vello::AaConfig::Area
     } else {
         vello::AaConfig::Msaa16

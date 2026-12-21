@@ -1,8 +1,8 @@
 //! Desktop notifications for export completion
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(phone))]
 use notify_rust::Notification;
-#[cfg(target_os = "ios")]
+#[cfg(phone)]
 use log_only::Notification;
 use std::path::Path;
 use std::sync::Mutex;
@@ -23,7 +23,7 @@ pub fn show_in_app(title: &str, body: &str) {
 
 /// Show a message in the app on phones, and as a notification elsewhere
 pub fn show(title: &'static str, body: &str) {
-    if cfg!(target_os = "ios") {
+    if cfg!(phone) {
         show_in_app(title, body);
     } else {
         notify_error(title, body);
@@ -108,7 +108,7 @@ pub fn notify_error(title: &'static str, error_message: &str) {
 
 /// Shows the message in the app instead, with the parts of `notify_rust`'s interface used above. iOS
 /// doesn't show an app's notifications while it's open anyway, unless it asks to.
-#[cfg(target_os = "ios")]
+#[cfg(phone)]
 mod log_only {
     #[derive(Default)]
     pub struct Notification {
