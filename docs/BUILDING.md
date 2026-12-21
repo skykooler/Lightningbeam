@@ -135,8 +135,8 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
 ### Android
 
-Android support is unfinished: the microphone, the camera, MIDI devices, and copying to and from other apps
-don't work yet.
+Android support is unfinished: it has mostly been tested in the emulator, and MIDI devices and the shortcuts of
+physical keyboards don't work yet.
 
 Install Java 17 or newer, Gradle 9, and with Android's SDK manager, `platform-tools`, `platforms/android-36`,
 `build-tools/36.0.0` and an NDK (r29 is known to work). Set `ANDROID_HOME` to the SDK and
@@ -151,6 +151,13 @@ scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-android android
 # Build, and open it on the connected phone or emulator
 scripts/build-android.sh --run
 ```
+
+To give the app to other people, add `--release`, which makes it smaller and much faster. Android only updates an
+app with one that's signed with the same key, so set `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD` and
+`ANDROID_KEY_ALIAS` to use one that you keep. Otherwise it's signed with this computer's debug key.
+
+Add `-audio none` when starting the emulator, or it can freeze when the app opens the microphone, waiting for
+macOS to allow it to use the Mac's. The app then records silence.
 
 # Build FFmpeg, once for each platform
 scripts/build-macos-ffmpeg.sh arm64 ~/.local/opt/ffmpeg-8.0-ios-sim ios-sim

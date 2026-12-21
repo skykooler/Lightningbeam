@@ -5,6 +5,8 @@
 #[path = "../../../daw-backend/src/print.rs"]
 mod print;
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod beat_time;
 pub mod tempo_map;
 pub mod gpu;
@@ -51,7 +53,7 @@ pub mod file_io;
 pub mod beam_archive;
 pub mod export;
 pub mod clipboard;
-pub(crate) mod clipboard_platform;
+pub mod clipboard_platform;
 pub mod region_select;
 pub mod dcel2;
 pub use dcel2 as dcel;

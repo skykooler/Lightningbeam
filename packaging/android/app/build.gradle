@@ -14,6 +14,18 @@ android {
         versionCode appVersionCode.toInteger()
         versionName appVersion
     }
+    // Android only updates an app with one that's signed with the same key. The debug key is made the first time
+    // that it's needed, and stays in ~/.android.
+    if (System.getenv('ANDROID_KEYSTORE')) {
+        signingConfigs.create('own') {
+            storeFile file(System.getenv('ANDROID_KEYSTORE'))
+            storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+            keyAlias System.getenv('ANDROID_KEY_ALIAS')
+            keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: System.getenv('ANDROID_KEYSTORE_PASSWORD')
+        }
+    }
+    buildTypes.release.signingConfig = signingConfigs.findByName('own') ?: signingConfigs.debug
+    lint.checkReleaseBuilds = false
     sourceSets.main {
         jniLibs.srcDirs = ["${staging}/lib"]
         assets.srcDirs = ["${staging}/assets"]
@@ -23,6 +35,7 @@ android {
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.browser:browser:1.8.0'
     // The version that the android-activity crate is made for
     implementation 'androidx.games:games-activity:4.4.0'
 }

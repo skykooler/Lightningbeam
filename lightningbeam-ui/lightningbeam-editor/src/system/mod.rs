@@ -85,14 +85,17 @@ pub fn take_audio_interrupted() -> bool {
 }
 
 /// Whether websites can be signed in to inside the app. Elsewhere the person's own browser does it.
-pub const SIGNS_IN_ON_THE_WEB: bool = cfg!(target_os = "ios");
+pub const SIGNS_IN_ON_THE_WEB: bool = cfg!(phone);
 
-/// Show a website's sign-in page over the app, on any thread. Sets `closed` if the person closes it.
+/// Show a website's sign-in page over the app, on any thread. Sets `closed` if the person closes it, where
+/// the system says so, or if it can't be shown.
 /// Only where [`SIGNS_IN_ON_THE_WEB`].
 pub fn show_sign_in_page(url: &str, closed: std::sync::Arc<AtomicBool>) {
     #[cfg(target_os = "ios")]
     ios_web::show(url.to_string(), closed);
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    android::show_page(url, closed);
+    #[cfg(not(phone))]
     let _ = (url, closed);
 }
 
@@ -100,6 +103,8 @@ pub fn show_sign_in_page(url: &str, closed: std::sync::Arc<AtomicBool>) {
 pub fn hide_sign_in_page() {
     #[cfg(target_os = "ios")]
     on_main_thread(ios_web::hide);
+    #[cfg(target_os = "android")]
+    android::hide_page();
 }
 
 #[cfg(target_os = "ios")]
@@ -111,7 +116,7 @@ fn on_main_thread(work: impl Fn() + Send + 'static) {
 
 /// Whether the app may record from the microphone
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))] // only iOS asks
+#[cfg_attr(not(phone), allow(dead_code))] // only phones ask
 pub enum MicrophoneAccess {
     Allowed,
     /// The user hasn't been asked yet
@@ -122,7 +127,9 @@ pub enum MicrophoneAccess {
 pub fn microphone_access() -> MicrophoneAccess {
     #[cfg(target_os = "ios")]
     return ios_audio::microphone_access();
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    return android::microphone_access();
+    #[cfg(not(phone))]
     MicrophoneAccess::Allowed
 }
 
@@ -130,6 +137,17 @@ pub fn microphone_access() -> MicrophoneAccess {
 pub fn ask_for_microphone() {
     #[cfg(target_os = "ios")]
     ios_audio::ask_for_microphone();
+    #[cfg(target_os = "android")]
+    android::ask_for_microphone();
+}
+
+/// Where the user can allow what they've refused, such as "Camera"
+pub fn permission_settings(kind: &str) -> String {
+    if cfg!(target_os = "android") {
+        return "Settings › Apps › Lightningbeam › Permissions".to_owned();
+    }
+    let settings = if cfg!(target_os = "macos") { "System Settings" } else { "Settings" };
+    format!("{settings} › Privacy & Security › {kind}")
 }
 
 /// Tell the user why recording didn't start, if the microphone isn't allowed, and ask if they haven't
@@ -142,9 +160,10 @@ pub fn check_microphone() -> bool {
             false
         }
         MicrophoneAccess::Denied => {
+            let place = permission_settings("Microphone");
             crate::notifications::show_in_app(
                 "Microphone access is off",
-                "To record, allow Lightningbeam to use the microphone in Settings › Privacy & Security › Microphone.",
+                &format!("To record, allow Lightningbeam to use the microphone in {place}."),
             );
             false
         }
@@ -206,7 +225,7 @@ fn clipboard_text() -> Option<String> {
     // SAFETY: a plain property read on the general pasteboard
     return unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().string() }.map(|text| text.to_string());
     #[cfg(target_os = "android")]
-    return None; // not connected yet
+    return android::clipboard_text();
     #[cfg(not(phone))]
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
@@ -225,7 +244,9 @@ pub fn clipboard_has_text() -> bool {
     #[cfg(target_os = "ios")]
     // SAFETY: a plain property read on the general pasteboard
     return unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().hasStrings() };
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    return lightningbeam_core::clipboard_platform::has_text();
+    #[cfg(not(phone))]
     clipboard_text().is_some_and(|text| !text.is_empty())
 }
 
@@ -248,7 +269,10 @@ pub fn hide_unwanted_keyboard(ctx: &egui::Context) {
         }
     }
     #[cfg(target_os = "android")]
-    android::update_keyboard(ctx);
+    {
+        android::update_keyboard(ctx);
+        android::run_commands(ctx);
+    }
     #[cfg(not(phone))]
     let _ = ctx;
 }

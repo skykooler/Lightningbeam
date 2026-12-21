@@ -1,16 +1,19 @@
 use super::text_bridge::{difference, replace_selection, Field};
-use super::{KEYBOARD_HEIGHT, SUSPENDING};
+use super::{MicrophoneAccess, KEYBOARD_HEIGHT, SUSPENDING};
 use eframe::egui;
+use lightningbeam_core::android::{with_activity, Access, Permission};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use winit::platform::android::activity::{AndroidApp, InsetType};
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 
 pub fn set_app(app: AndroidApp) {
+    // SAFETY: both are valid until the app ends
+    unsafe { lightningbeam_core::android::set_activity(app.vm_as_ptr(), app.activity_as_ptr()) };
     let _ = APP.set(app);
 }
 
@@ -235,4 +238,86 @@ pub fn update_keyboard(ctx: &egui::Context) {
     if !super::keyboard_open() && (is_new || ctx.input(|i| i.pointer.any_click())) {
         app().show_soft_input(false);
     }
+}
+
+pub fn microphone_access() -> MicrophoneAccess {
+    match lightningbeam_core::android::access(Permission::Microphone) {
+        Access::Allowed => MicrophoneAccess::Allowed,
+        Access::NotAsked => MicrophoneAccess::NotAsked,
+        Access::Denied => MicrophoneAccess::Denied,
+    }
+}
+
+pub fn ask_for_microphone() {
+    lightningbeam_core::android::ask(Permission::Microphone, super::request_repaint);
+}
+
+const TEXT: &str = "text/plain";
+
+pub fn clipboard_text() -> Option<String> {
+    let (_, text) = lightningbeam_core::clipboard_platform::get(&[TEXT])?;
+    String::from_utf8(text).ok()
+}
+
+/// egui has a clipboard of its own on Android, and can't open links. Do both here instead. Call at the end of
+/// a frame.
+pub fn run_commands(ctx: &egui::Context) {
+    ctx.output_mut(|o| {
+        o.commands.retain(|command| {
+            match command {
+                egui::OutputCommand::CopyText(text) => {
+                    lightningbeam_core::clipboard_platform::set(&[(TEXT, text.as_bytes())]);
+                }
+                egui::OutputCommand::OpenUrl(link) => open_link(&link.url),
+                _ => return true,
+            }
+            false
+        })
+    });
+}
+
+fn open_link(url: &str) {
+    let opened = with_activity(|env, activity| {
+        let url = env.new_string(url)?;
+        env.call_method(activity, "openLink", "(Ljava/lang/String;)V", &[(&url).into()])?;
+        Ok(())
+    });
+    if let Err(e) = opened {
+        eprintln!("Couldn't open {url}: {e}");
+    }
+}
+
+/// Set if the page can't be shown. We don't know when the person closes it, so there's a Cancel button too.
+static PAGE_CLOSED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Show a website over the app, in the person's own browser so that they're signed in to what they usually are
+pub fn show_page(url: &str, closed: Arc<AtomicBool>) {
+    *PAGE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(closed.clone());
+    let shown = with_activity(|env, activity| {
+        let url = env.new_string(url)?;
+        env.call_method(activity, "showPage", "(Ljava/lang/String;)V", &[(&url).into()])?;
+        Ok(())
+    });
+    if let Err(e) = shown {
+        eprintln!("Couldn't show the page: {e}");
+        closed.store(true, Relaxed);
+    }
+}
+
+pub fn hide_page() {
+    let hidden = with_activity(|env, activity| {
+        env.call_method(activity, "hidePage", "()V", &[])?;
+        Ok(())
+    });
+    if let Err(e) = hidden {
+        eprintln!("Couldn't hide the page: {e}");
+    }
+}
+
+#[no_mangle]
+extern "system" fn Java_com_lightningbeam_editor_MainActivity_pageFailed(_env: jni::JNIEnv, _: jni::objects::JClass) {
+    if let Some(closed) = PAGE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        closed.store(true, Relaxed);
+    }
+    super::request_repaint();
 }

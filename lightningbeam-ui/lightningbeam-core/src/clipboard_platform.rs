@@ -13,6 +13,7 @@
 //! - **macOS**: NSPasteboard via objc2.
 //! - **iOS**: UIPasteboard via objc2. Well-known MIME types are stored under their UTIs so other
 //!   apps can read them.
+//! - **Android**: a content provider in `ClipboardProvider.java`, as the clipboard itself only holds text.
 //! - **Windows**: `RegisterClipboardFormat` + `SetClipboardData`.
 //! - **Linux/Wayland**: `wl-clipboard-rs` — creates its own Wayland connection
 //!   and spawns a background thread to serve clipboard requests; no external
@@ -36,6 +37,19 @@ pub fn set(entries: &[(&str, &[u8])]) {
 #[cfg(target_os = "ios")]
 pub fn get_image_as_png() -> Option<Vec<u8>> {
     platform_impl::get_image_as_png()
+}
+
+/// An image another app copied: its premultiplied sRGB pixels, width and height. It can take a while, as that
+/// app may have to fetch it first.
+#[cfg(target_os = "android")]
+pub fn get_image() -> Option<(Vec<u8>, u32, u32)> {
+    platform_impl::get_image()
+}
+
+/// Whether there's text on the clipboard. Unlike reading it, this doesn't make Android tell the person.
+#[cfg(target_os = "android")]
+pub fn has_text() -> bool {
+    platform_impl::has_text()
 }
 
 /// Return the first available `(mime_type, data)` pair from the platform clipboard.
@@ -389,9 +403,63 @@ mod platform_impl {
     }
 }
 
+// ─────────────────────────────────── Android ────────────────────────────────
+
+/// `ClipboardProvider.java` does the work
+#[cfg(target_os = "android")]
+mod platform_impl {
+    use crate::android::with_activity;
+    use jni::objects::{JByteArray, JIntArray, JObject};
+
+    pub fn set(entries: &[(&str, &[u8])]) {
+        let copied = with_activity(|env, activity| {
+            let types = env.new_string(entries.iter().map(|(mime, _)| *mime).collect::<Vec<_>>().join(" "))?;
+            let datas = env.new_object_array(entries.len() as i32, "[B", JObject::null())?;
+            for (i, (_, data)) in entries.iter().enumerate() {
+                env.set_object_array_element(&datas, i as i32, env.byte_array_from_slice(data)?)?;
+            }
+            env.call_method(activity, "copy", "(Ljava/lang/String;[[B)V", &[(&types).into(), (&datas).into()])?;
+            Ok(())
+        });
+        if let Err(e) = copied {
+            eprintln!("[clipboard_platform] couldn't copy: {e}");
+        }
+    }
+
+    /// Only what this app copied, or text
+    pub fn get(preferred: &[&str]) -> Option<(String, Vec<u8>)> {
+        preferred.iter().find_map(|&mime| {
+            let data = with_activity(|env, activity| {
+                let mime = env.new_string(mime)?;
+                let data = env.call_method(activity, "copied", "(Ljava/lang/String;)[B", &[(&mime).into()])?.l()?;
+                if data.is_null() { Ok(None) } else { env.convert_byte_array(JByteArray::from(data)).map(Some) }
+            });
+            Some((mime.to_string(), data.ok()??))
+        })
+    }
+
+    pub fn has_text() -> bool {
+        with_activity(|env, activity| env.call_method(activity, "canPasteText", "()Z", &[])?.z()).unwrap_or(false)
+    }
+
+    pub fn get_image() -> Option<(Vec<u8>, u32, u32)> {
+        let image = with_activity(|env, activity| {
+            let size = env.new_int_array(2)?;
+            let pixels = env.call_method(activity, "copiedImage", "([I)[B", &[(&size).into()])?.l()?;
+            if pixels.is_null() {
+                return Ok(None);
+            }
+            let mut sides = [0; 2];
+            env.get_int_array_region(JIntArray::from(size), 0, &mut sides)?;
+            Ok(Some((env.convert_byte_array(JByteArray::from(pixels))?, sides[0] as u32, sides[1] as u32)))
+        });
+        image.ok()?
+    }
+}
+
 // ──────────────────────────── Fallback (other OS) ───────────────────────────
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 mod platform_impl {
     use std::sync::Mutex;
 

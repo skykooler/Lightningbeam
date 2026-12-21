@@ -1499,7 +1499,7 @@ struct EditorApp {
     /// A pasted image larger than the canvas, while asking whether to scale it
     oversized_paste: Option<PastedImage>,
     /// An image being read from the clipboard, and the layer to paste it on
-    #[cfg(target_os = "ios")]
+    #[cfg(phone)]
     incoming_image: Option<(Uuid, std::sync::mpsc::Receiver<Option<PastedImage>>)>,
     /// Set by MenuAction::Group when focus is Nodes — consumed by node graph pane next frame
     pending_node_group: bool,
@@ -1932,7 +1932,7 @@ impl EditorApp {
             preset_loader: preset_loader::PresetLoader::new(&cc.egui_ctx),
             commit_raster_floating_if_any: false,
             oversized_paste: None,
-            #[cfg(target_os = "ios")]
+            #[cfg(phone)]
             incoming_image: None,
             pending_node_group: false,
             pending_node_ungroup: false,
@@ -3500,11 +3500,11 @@ impl EditorApp {
             .map_or(false, |l| matches!(l, AnyLayer::Raster(_)));
 
         let content = self.clipboard_manager.paste();
-        #[cfg(target_os = "ios")]
+        #[cfg(phone)]
         if content.is_none() && active_is_raster {
             self.start_reading_image();
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(phone))]
         let content = content.or_else(|| {
             if active_is_raster {
                 self.clipboard_manager.try_get_raster_image()
@@ -3642,7 +3642,7 @@ impl EditorApp {
 
     /// Read an image that another app copied, to paste once it arrives. iOS first asks the person to
     /// allow it, and the app has to keep drawing meanwhile.
-    #[cfg(target_os = "ios")]
+    #[cfg(phone)]
     fn start_reading_image(&mut self) {
         let Some(layer_id) = self.active_layer_id else { return };
         if self.incoming_image.is_some() {
@@ -3658,7 +3658,7 @@ impl EditorApp {
     }
 
     /// Paste the image from `start_reading_image` once it's here, unless its layer isn't active any more.
-    #[cfg(target_os = "ios")]
+    #[cfg(phone)]
     fn finish_reading_image(&mut self) {
         use std::sync::mpsc::TryRecvError;
         let Some((layer_id, rx)) = &self.incoming_image else { return };
@@ -5277,11 +5277,8 @@ impl EditorApp {
                 CameraAccess::NotAsked => webcam::ask_for_camera(system::request_repaint),
                 CameraAccess::Denied => {
                     self.camera_failed = true;
-                    let settings = if cfg!(target_os = "macos") { "System Settings" } else { "Settings" };
-                    notifications::show_in_app(
-                        "Camera access is off",
-                        &format!("To use it, allow Lightningbeam in {settings} › Privacy & Security › Camera."),
-                    );
+                    let place = system::permission_settings("Camera");
+                    notifications::show_in_app("Camera access is off", &format!("To use it, allow Lightningbeam in {place}."));
                 }
                 CameraAccess::Allowed => {
                     self.cameras = webcam::list_cameras();
@@ -6955,12 +6952,11 @@ impl eframe::App for EditorApp {
         }
         // Offer to restore a previous session's unsaved work (if a recovery file was left behind).
         self.render_recovery_prompt(ctx);
-        #[cfg(target_os = "ios")]
+        #[cfg(phone)]
         self.finish_reading_image();
         self.render_oversized_paste_prompt(ctx);
         // Prompt to save unsaved changes before switching files (New / Open / Open Recent).
         self.render_unsaved_prompt(ctx);
-        file_dialog::show_prompts(ctx);
 
         // === Raster fault-in (Phase 3 paging) ===
         // The canvas records raster keyframe ids whose `raw_pixels` weren't resident
@@ -8591,6 +8587,7 @@ impl eframe::App for EditorApp {
             mobile::banner::show(ctx, &self.theme, &self.transfers_on_stage());
             mobile::text_menu::show(ctx);
         }
+        file_dialog::show_prompts(ctx); // after the text menu, which its text field uses
 
         // Render start screen or editor based on app mode
         if self.app_mode == AppMode::StartScreen {

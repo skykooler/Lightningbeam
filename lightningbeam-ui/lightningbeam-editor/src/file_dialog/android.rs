@@ -3,10 +3,10 @@
 
 use super::sandbox::{imports_dir, unused_path};
 use super::{prompts, FileDialog, PendingFile};
-use crate::system::android::app;
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
-use jni::{JNIEnv, JavaVM};
+use jni::JNIEnv;
+use lightningbeam_core::android::with_activity;
 use lightningbeam_core::file_types::{get_file_type, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -60,20 +60,6 @@ fn add_request(purpose: Purpose, answer: Option<Sender<Option<PathBuf>>>) -> i32
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 0xffff + 1;
     requests().push(Request { id, purpose, answer, copying: None, cancelled: false });
     id
-}
-
-/// Call something on our `MainActivity`
-fn with_activity(work: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<()>) -> Result<(), String> {
-    // SAFETY: both stay valid while the app runs
-    let (vm, activity) =
-        unsafe { (JavaVM::from_raw(app().vm_as_ptr().cast()), JObject::from_raw(app().activity_as_ptr().cast())) };
-    let vm = vm.map_err(|e| e.to_string())?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    work(&mut env, &activity).map_err(|e| {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
-        e.to_string()
-    })
 }
 
 fn failed(error: &str) {

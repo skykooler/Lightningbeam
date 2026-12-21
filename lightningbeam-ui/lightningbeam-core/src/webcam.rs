@@ -4,6 +4,7 @@
 //! - Linux: ffmpeg libavdevice, v4l2
 //! - Windows: ffmpeg libavdevice, dshow
 //! - macOS and iOS: AVFoundation, in `apple`
+//! - Android: camera2, in `android` and CameraFeed.java
 //!
 //! Capture runs on a dedicated thread. Frames are sent to the main thread
 //! via a bounded channel for live preview. Recording encodes directly to
@@ -16,17 +17,27 @@ use std::thread;
 
 use ffmpeg_next as ffmpeg;
 
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+mod live;
+#[cfg(any(target_os = "android", test))]
+mod yuv;
+#[cfg(target_os = "android")]
+use android as native;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use apple::capture_thread_main;
+use apple as native;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+use native::capture_thread_main;
 
 /// A camera device descriptor (platform-agnostic).
 #[derive(Debug, Clone)]
 pub struct CameraDevice {
     /// Human-readable name (e.g. "Integrated Webcam")
     pub name: String,
-    /// ffmpeg input format name: "v4l2", "dshow", or "avfoundation", which isn't ffmpeg's
+    /// ffmpeg input format name: "v4l2", "dshow", or "avfoundation" or "camera2", which aren't ffmpeg's
     pub format_name: String,
     /// Device path/identifier for ffmpeg: "/dev/video0", "video=...", or the system's ID for it
     pub path: String,
@@ -86,7 +97,7 @@ pub struct WebcamCapture {
     frame_rx: mpsc::Receiver<CaptureFrame>,
     latest_frame: Option<CaptureFrame>,
     recording: bool,
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(dead_code))]
     thread_handle: Option<thread::JoinHandle<()>>,
     /// Says whether the camera opened, if that isn't known yet
     opening: Option<mpsc::Receiver<Result<(), String>>>,
@@ -96,11 +107,11 @@ impl WebcamCapture {
     /// Open a webcam device and start the capture thread.
     ///
     /// The camera is opened once on the capture thread (not on the calling
-    /// thread) to avoid blocking the UI.  On macOS and iOS this doesn't wait for
+    /// thread) to avoid blocking the UI.  On macOS and phones this doesn't wait for
     /// it to open: see [`Self::take_error`].
     pub fn open(device: &CameraDevice) -> Result<Self, String> {
         ffmpeg::init().map_err(|e| format!("ffmpeg init failed: {e}"))?;
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         ffmpeg::device::register_all();
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<CaptureCommand>();
@@ -119,7 +130,7 @@ impl WebcamCapture {
             .map_err(|e| format!("Failed to spawn capture thread: {e}"))?;
 
         // Wait for the capture thread to open the camera
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         let opening = {
             info_rx
                 .recv()
@@ -128,7 +139,7 @@ impl WebcamCapture {
             None
         };
         // Cameras can take seconds, and may need the main thread, so never wait for them here
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
         let opening = Some(info_rx);
 
         Ok(Self {
@@ -204,9 +215,9 @@ impl WebcamCapture {
 impl Drop for WebcamCapture {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(CaptureCommand::Shutdown);
-        // Stopping a camera on macOS or iOS can wait for the main thread, so that mustn't wait for it.
+        // Stopping a camera on macOS or a phone can wait for the main thread, so that mustn't wait for it.
         // The thread finishes by itself.
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         if let Some(handle) = self.thread_handle.take() {
             let _ = handle.join();
         }
@@ -221,7 +232,7 @@ impl Drop for WebcamCapture {
 ///
 /// Uses the FFI `av_find_input_format()` directly, since `ffmpeg::device::input::video()`
 /// only iterates device-registered formats and may miss demuxers like v4l2.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 fn find_input_format(format_name: &str) -> Option<ffmpeg::format::format::Input> {
     // Log what the device iterator sees (for diagnostics)
     let device_formats: Vec<String> = ffmpeg::device::input::video()
@@ -243,13 +254,13 @@ fn find_input_format(format_name: &str) -> Option<ffmpeg::format::format::Input>
 }
 
 /// List available camera devices for the current platform.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 pub fn list_cameras() -> Vec<CameraDevice> {
-    apple::list()
+    native::list()
 }
 
 /// List available camera devices for the current platform.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 pub fn list_cameras() -> Vec<CameraDevice> {
     ffmpeg::init().ok();
     ffmpeg::device::register_all();
@@ -285,7 +296,7 @@ pub fn list_cameras() -> Vec<CameraDevice> {
 
 /// Whether [`list_cameras`] knows which cameras exist, so it's worth offering a choice. Elsewhere it
 /// guesses.
-pub const CAN_CHOOSE_CAMERA: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+pub const CAN_CHOOSE_CAMERA: bool = cfg!(any(target_os = "macos", target_os = "ios", target_os = "android"));
 
 /// Whether the app may use the camera
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,18 +308,18 @@ pub enum CameraAccess {
 }
 
 pub fn camera_access() -> CameraAccess {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    return apple::access();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    return native::access();
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     CameraAccess::Allowed
 }
 
 /// Ask the user to allow the camera, unless they've been asked already. Calls `answered` on any thread
 /// once they have.
 pub fn ask_for_camera(answered: fn()) {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    apple::ask(answered);
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    native::ask(answered);
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     let _ = answered;
 }
 
@@ -328,7 +339,7 @@ pub fn set_orientation(orientation: isize) {
 /// Requests 640x480 @ 30fps — universally supported by USB webcams and
 /// achievable over USB 2.0.  The driver may negotiate different values;
 /// the capture thread reads whatever the driver actually provides.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 fn open_camera(device: &CameraDevice) -> Result<ffmpeg::format::context::Input, String> {
     let input_format = find_input_format(&device.format_name)
         .ok_or_else(|| format!("Input format '{}' not found — is libavdevice enabled?", device.format_name))?;
@@ -352,7 +363,7 @@ fn open_camera(device: &CameraDevice) -> Result<ffmpeg::format::context::Input, 
 // Capture thread
 // ---------------------------------------------------------------------------
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 fn capture_thread_main(
     device: &CameraDevice,
     frame_tx: mpsc::SyncSender<CaptureFrame>,

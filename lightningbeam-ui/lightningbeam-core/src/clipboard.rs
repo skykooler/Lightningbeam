@@ -646,8 +646,8 @@ impl ClipboardManager {
     /// Returns sRGB-encoded premultiplied RGBA pixels on success, or `None` if
     /// no image is available.  Silently ignores errors.
     ///
-    /// Not on iOS, where reading can wait for the person: see [`read_raster_image`].
-    #[cfg(not(target_os = "ios"))]
+    /// Not on phones, where reading can take a while: see [`read_raster_image`].
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn try_get_raster_image(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         // On Linux arboard's get_image() does not reliably read clipboard images
         // set by other apps on Wayland.  Use clipboard_platform (wl-clipboard-rs /
@@ -666,12 +666,8 @@ impl ClipboardManager {
             return Some((premul, width, height));
         }
 
-        // Not connected to the system's yet
-        #[cfg(target_os = "android")]
-        return None;
-
         // macOS / Windows: arboard handles image clipboard natively.
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         {
             let img = self.system.as_mut()?.get_image().ok()?;
             let premul = straight_to_premul(&img.bytes);
@@ -686,7 +682,8 @@ impl ClipboardManager {
 }
 
 /// Like `ClipboardManager::try_get_raster_image`, for a thread other than the UI's: iOS asks the
-/// person to allow pasting from another app, and this waits for the answer.
+/// person to allow pasting from another app, and this waits for the answer. On Android the other app may
+/// have to fetch the image first.
 #[cfg(target_os = "ios")]
 pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
     // Whatever form the image was copied in, UIKit hands it over as PNG
@@ -694,6 +691,11 @@ pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(&png).ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Some((straight_to_premul(img.as_raw()), width, height))
+}
+
+#[cfg(target_os = "android")]
+pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
+    clipboard_platform::get_image()
 }
 
 #[cfg(test)]

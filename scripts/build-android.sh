@@ -3,8 +3,9 @@
 #
 #   scripts/build-android.sh [--release] [--run]
 #
-# The package goes to lightningbeam-ui/target/aarch64-linux-android/<profile>/Lightningbeam.apk, signed
-# with the debug key. --run installs and opens it on the connected device or emulator.
+# The package goes to lightningbeam-ui/target/aarch64-linux-android/<profile>/Lightningbeam.apk. It's signed
+# with the debug key, or for --release with the key named by ANDROID_KEYSTORE, ANDROID_KEYSTORE_PASSWORD,
+# ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD, if those are set. --run installs and opens it on the connected device or emulator.
 #
 # Needs the Rust target aarch64-linux-android, Gradle, Java, the Android SDK in ANDROID_HOME, its NDK in
 # ANDROID_NDK_HOME, and FFmpeg built by scripts/build-macos-ffmpeg.sh, in $FFMPEG_DIR or
@@ -57,8 +58,8 @@ cp -R "$OUT/presets" "$STAGING/assets/presets"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' lightningbeam-editor/Cargo.toml | head -1)
 IFS=. read -r major minor patch <<< "${VERSION%%-*}"
 (cd "$ROOT/packaging/android" && "${GRADLE:-gradle}" --no-daemon -q "-Pstaging=$STAGING" "-PappVersion=$VERSION" \
-  "-PappVersionCode=$((major * 10000 + minor * 100 + patch))" --project-cache-dir "$STAGING/gradle-cache" assembleDebug)
-cp "$STAGING/gradle/outputs/apk/debug/app-debug.apk" "$OUT/Lightningbeam.apk"
+  "-PappVersionCode=$((major * 10000 + minor * 100 + patch))" --project-cache-dir "$STAGING/gradle-cache" "assemble$PROFILE")
+cp "$STAGING/gradle/outputs/apk/$PROFILE/app-$PROFILE.apk" "$OUT/Lightningbeam.apk"
 echo "Built $OUT/Lightningbeam.apk"
 
 if [ -n "$RUN" ]; then

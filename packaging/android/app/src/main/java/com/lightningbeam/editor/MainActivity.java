@@ -1,19 +1,23 @@
 package com.lightningbeam.editor;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
+import android.hardware.camera2.CameraAccessException;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.SparseArray;
 import androidx.activity.OnBackPressedCallback;
+import androidx.browser.customtabs.CustomTabsIntent;
 import com.google.androidgamesdk.GameActivity;
 import com.google.androidgamesdk.gametextinput.State;
 import java.io.File;
@@ -24,8 +28,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * Almost everything is in the native library, which starts at android_main in main.rs. This shows Android's
- * file screens for file_dialog/android.rs, and copies files between other apps and ours.
+ * Almost everything is in the native library, which starts at android_main in main.rs. This is what it needs
+ * Android's Java libraries for: other apps' screens, files and clipboards, permissions and the camera.
  */
 public class MainActivity extends GameActivity {
     static {
@@ -34,6 +38,7 @@ public class MainActivity extends GameActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        camera = new CameraFeed(this); // before the native library starts
         super.onCreate(state);
         // Otherwise the whole app gets lighter when a real keyboard is used
         mSurfaceView.setDefaultFocusHighlightEnabled(false);
@@ -242,5 +247,121 @@ public class MainActivity extends GameActivity {
                 throw new IOException("The photo couldn't be converted.");
             }
         }
+    }
+
+    // Permissions, for android.rs in lightningbeam-core
+
+    private static final String[] PERMISSIONS = {Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA};
+    private static native void answered(int permission, boolean refused);
+
+    boolean allowed(int permission) {
+        return checkSelfPermission(PERMISSIONS[permission]) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    void ask(int permission) {
+        runOnUiThread(() -> requestPermissions(new String[] {PERMISSIONS[permission]}, permission));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int permission, String[] names, int[] results) {
+        super.onRequestPermissionsResult(permission, names, results);
+        if (permission >= 0 && permission < PERMISSIONS.length) {
+            // Nothing if the question was interrupted
+            answered(permission, results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED);
+        }
+    }
+
+    // The clipboard, for clipboard_platform.rs in lightningbeam-core
+
+    void copy(String types, byte[][] datas) throws IOException {
+        ClipboardProvider.copy(this, types, datas);
+    }
+
+    byte[] copied(String type) throws IOException {
+        return ClipboardProvider.copied(this, type);
+    }
+
+    boolean canPasteText() {
+        return ClipboardProvider.hasText(this);
+    }
+
+    byte[] copiedImage(int[] size) throws IOException {
+        return ClipboardProvider.copiedImage(this, size);
+    }
+
+    // The camera, for webcam/android.rs in lightningbeam-core
+
+    private CameraFeed camera;
+
+    String cameras() throws CameraAccessException {
+        return camera.list();
+    }
+
+    void openCamera(String id) {
+        camera.open(id);
+    }
+
+    void closeCamera() {
+        camera.close();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        camera.setOnScreen(true);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        camera.setOnScreen(false);
+    }
+
+    // Websites, for system/android.rs
+
+    void openLink(String url) {
+        runOnUiThread(() -> {
+            try {
+                openInBrowser(url);
+            } catch (ActivityNotFoundException e) {
+                // There's no browser
+            }
+        });
+    }
+
+    /** Over the app, if the person's browser can do that */
+    private void openInBrowser(String url) {
+        new CustomTabsIntent.Builder().build().launchUrl(this, Uri.parse(url));
+    }
+
+    // For signing in, showPage and hidePage
+
+    /** The page can't be shown */
+    private static native void pageFailed();
+
+    /** It may have been closed or minimized since, which Android doesn't tell us */
+    private boolean pageOpen;
+
+    void showPage(String url) {
+        runOnUiThread(() -> {
+            pageOpen = true;
+            try {
+                openInBrowser(url);
+            } catch (ActivityNotFoundException e) {
+                pageOpen = false;
+                pageFailed();
+            }
+        });
+    }
+
+    void hidePage() {
+        runOnUiThread(() -> {
+            if (pageOpen) {
+                pageOpen = false;
+                // Closes what's on top of us, and brings the app back if it's somewhere else
+                startActivity(new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            }
+        });
     }
 }
