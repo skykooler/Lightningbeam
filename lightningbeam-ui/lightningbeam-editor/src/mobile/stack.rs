@@ -205,6 +205,12 @@ fn live_weights3(k: usize, b_unclamped: f32) -> [f32; 3] {
 const MIN_FRAC: f32 = 0.05;
 /// Duration (seconds) of the ease into a snapped divider position.
 const SNAP_ANIM_SECS: f64 = 0.10;
+/// Duration (seconds) of the slide when a button switches to other panes. Longer than a snap, as nothing
+/// else shows where the new pane came from.
+const SLIDE_ANIM_SECS: f64 = 0.25;
+/// The most an animation advances in one frame, so that a pane that's slow to draw the first time doesn't
+/// skip it.
+const MAX_ANIM_STEP_SECS: f64 = 1.0 / 30.0;
 
 fn ease_out(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
@@ -456,14 +462,18 @@ pub fn render(ui: &mut egui::Ui, rect: egui::Rect, rc: &mut RenderContext, state
                 })
                 .unwrap_or_else(|| rest_bands.clone()),
         }
-    } else if let Some(a) = state.anim {
-        let p = (((now - a.start) / SNAP_ANIM_SECS) as f32).clamp(0.0, 1.0);
+    } else if let Some(a) = &mut state.anim {
+        let frame_secs = ui.input(|i| i.unstable_dt) as f64;
+        a.start = (a.start + (frame_secs - MAX_ANIM_STEP_SECS).max(0.0)).min(now);
+        let a = *a;
+        let p = (((now - a.start) / a.secs) as f32).clamp(0.0, 1.0);
         if p >= 1.0 {
             state.anim = None;
             rest_bands.clone()
         } else {
             ui.ctx().request_repaint();
-            let e = ease_out(p);
+            // A snap carries on from the finger's movement, but a slide starts from rest
+            let e = if a.secs > SNAP_ANIM_SECS { egui::emath::easing::cubic_in_out(p) } else { ease_out(p) };
             let from = config_rects(a.from_top, a.from_count, content_area, &nweights(&a.from_w, a.from_count));
             let to = config_rects(a.to_top, a.to_count, content_area, &nweights(&a.to_w, a.to_count));
             interp_layout(&from, &to, a.from_top, a.to_top, e, content_area)
@@ -852,7 +862,19 @@ fn begin_anim(
         to_count,
         to_w,
         start: now - start_p as f64 * SNAP_ANIM_SECS,
+        secs: SNAP_ANIM_SECS,
     });
+}
+
+/// Switch to other panes from a button elsewhere in the UI, sliding them in so it's clear where they are in
+/// the stack.
+pub fn slide_to(ctx: &egui::Context, state: &mut MobileState, top: usize, count: usize) {
+    state.drag = None;
+    set_window(state, top, count, ctx.input(|i| i.time));
+    if let Some(anim) = &mut state.anim {
+        anim.secs = SLIDE_ANIM_SECS;
+    }
+    ctx.request_repaint();
 }
 
 /// Switch the visible window and reset to even pane sizing, easing the transition.

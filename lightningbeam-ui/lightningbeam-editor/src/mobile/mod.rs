@@ -191,6 +191,8 @@ pub struct LayoutAnim {
     pub to_w: [f32; 3],
     /// egui time (seconds) when the animation started (may be back-dated to continue a drag).
     pub start: f64,
+    /// Duration in seconds
+    pub secs: f64,
 }
 
 /// Persistent mobile-shell state, cached on `EditorApp`.
@@ -403,14 +405,16 @@ pub fn render_mobile_shell(
     // *committed* (snapped) window weights — so the keyboard↔roll transition lands on a stack snap
     // rather than at an arbitrary mid-drag height. Roll shows once the pane is past the smallest snap.
     rc.shared.instrument_show_roll = {
-        let idx = 4i32 - state.window_top as i32;
-        if idx >= 0 && (idx as usize) < state.window_count {
-            let sum: f32 = state.weights[..state.window_count].iter().map(|w| w.max(0.0)).sum();
-            let w = if sum > 0.0 { state.weights[idx as usize].max(0.0) / sum } else { 0.0 };
-            w > 0.30 // 0.25 preset ⇒ keyboard only; 0.33/0.5/0.75 ⇒ keyboard + roll
-        } else {
-            true
-        }
+        let shows_roll = |top: usize, count: usize, weights: &[f32; 3]| {
+            let idx = 4usize.checked_sub(top).filter(|idx| *idx < count)?;
+            let sum: f32 = weights[..count].iter().map(|w| w.max(0.0)).sum();
+            let w = if sum > 0.0 { weights[idx].max(0.0) / sum } else { 0.0 };
+            Some(w > 0.30) // 0.25 preset ⇒ keyboard only; 0.33/0.5/0.75 ⇒ keyboard + roll
+        };
+        shows_roll(state.window_top, state.window_count, &state.weights)
+            // While it's sliding out, keep it as it was
+            .or_else(|| state.anim.and_then(|a| shows_roll(a.from_top, a.from_count, &a.from_w)))
+            .unwrap_or(true)
     };
 
     stack::render(ui, stack_rect, rc, state, &pal);
@@ -432,10 +436,8 @@ pub fn render_mobile_shell(
     if *rc.shared.open_instrument_browser {
         *rc.shared.open_instrument_browser = false;
         state.show_instruments = true;
-        state.window_top = 5; // Node/Instrument band (PresetBrowser when show_instruments)
-        state.window_count = 1;
-        state.weights = [1.0, 1.0, 1.0];
-        state.anim = None;
+        // Node/Instrument band (PresetBrowser when show_instruments)
+        stack::slide_to(ui.ctx(), state, 5, 1);
     }
 
     // Top bar (filename + ⌕ palette + ⋯ commands). Its menus overlay the whole shell, so it's last.

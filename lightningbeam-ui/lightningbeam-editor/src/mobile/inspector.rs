@@ -157,10 +157,7 @@ pub fn render(
         *rc.shared.focus = FocusSelection::None;
     }
     if let Some((top, count)) = jump {
-        state.window_top = top;
-        state.window_count = count;
-        state.weights = [1.0, 1.0, 1.0];
-        state.anim = None;
+        super::stack::slide_to(ui.ctx(), state, top, count);
     }
 
     // Properties content — reuse the Infopanel full-bleed.
