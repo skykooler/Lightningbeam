@@ -25,7 +25,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 /// File format version. Raise it, and `BeamArchive::SCHEMA_VERSION`, for any change that older builds can't
 /// read, and keep reading the older versions.
 ///
-/// - 1.0.0: up to 1.0.11-alpha
+/// - 1.0.0: up to 1.0.10-alpha
 /// - 1.1.0: animation curves are a list rather than a map (as some 1.0.0 files have too), and factory
 ///   samples are referred to as `factory:<path>` rather than embedded or by absolute path. Both are
 ///   converted while they're read, by `animation::curves_as_seq` and `node_graph::factory`.

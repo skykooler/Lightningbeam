@@ -22,6 +22,7 @@ Changes:
 - macOS: the native menu bar, MIDI devices plugged in after launch are picked up, and a build with the FFmpeg libraries bundled
 - Windows: low-latency audio output
 - Linux ARM builds work again, and the start screen now fits small windows
+- New project file format (1.1). Projects from earlier versions open and are converted as they load, but projects saved by this version can't be opened by older ones: they say the project came from a newer version instead of failing in a confusing way
 
 Bugfixes:
 - A vector layer at 50% opacity rendered at 25% (and 12.5% in software rendering): its opacity was applied more than once
@@ -29,6 +30,7 @@ Bugfixes:
 - Ctrl+O and the other file shortcuts (Ctrl+N, Ctrl+Q, Settings) did nothing on the start screen
 - Long amp model names overflowed the model list; they are now cut off with an ellipsis and the full name shows on hover
 - Video export is fixed, and encoders that were missing from the list are back
+- Some of a built-in instrument's keys could go silent in a saved project, because large samples were saved by file path, which breaks when the app moves (as at every launch of the AppImage). Built-in samples are now saved by name, large samples without a file (such as ones from the asset library) are saved inside the project, and samples that can't be found are kept rather than dropped the next time you save
 
 # 1.0.10-alpha:
 Changes:
