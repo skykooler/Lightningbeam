@@ -16,7 +16,8 @@ use crate::RenderContext;
 
 const FAB_R: f32 = 26.0;
 const IR: f32 = 20.0;
-const SETTINGS_R: f32 = 22.0;
+/// The tool settings button, a pill
+const SETTINGS_SIZE: egui::Vec2 = egui::vec2(76.0, 42.0);
 const PRIMARY: [Tool; 14] = [
     Tool::Select,
     Tool::Draw,
@@ -113,20 +114,22 @@ fn fab_center(area: egui::Rect) -> egui::Pos2 {
     area.max - egui::Vec2::splat(18.0 + FAB_R)
 }
 
-fn settings_center(area: egui::Rect) -> egui::Pos2 {
-    let distance = FAB_R + 14.0 + SETTINGS_R;
-    // Next to the omnibutton if there's little height, as in landscape
-    if area.height() < 260.0 {
-        fab_center(area) - egui::vec2(distance, 0.0)
+fn settings_rect(area: egui::Rect) -> egui::Rect {
+    let fab = egui::Rect::from_center_size(fab_center(area), egui::Vec2::splat(FAB_R * 2.0));
+    // Next to the omnibutton if there's little height, as in landscape. Otherwise above it, with the right
+    // edges in line.
+    let right_bottom = if area.height() < 260.0 {
+        egui::pos2(fab.left() - 14.0, fab.center().y + SETTINGS_SIZE.y / 2.0)
     } else {
-        fab_center(area) - egui::vec2(0.0, distance)
-    }
+        egui::pos2(fab.right(), fab.top() - 14.0)
+    };
+    egui::Rect::from_min_max(right_bottom - SETTINGS_SIZE, right_bottom)
 }
 
 /// Where the omnibutton and the tool settings button are
 pub fn buttons_rect(area: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(fab_center(area), egui::Vec2::splat(FAB_R * 2.0))
-        .union(egui::Rect::from_center_size(settings_center(area), egui::Vec2::splat(SETTINGS_R * 2.0)))
+        .union(settings_rect(area))
 }
 
 /// `area` is what's left of `region` next to a sheet, if one is open
@@ -261,7 +264,7 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, area: egui::Rect, rc: &mut 
 
     let open = state.omni_open || state.omni_grid_open || state.omni_create_open;
     if stage_visible && !open && crate::panes::infopanel::has_tool_settings(&rc.shared) {
-        settings_button(ui, settings_center(area), rc, state, pal);
+        settings_button(ui, settings_rect(area), rc, state, pal);
     }
 
     // The FAB itself (on top). Closed → current tool icon; open → ✕.
@@ -294,24 +297,25 @@ pub fn render(ui: &mut egui::Ui, region: egui::Rect, area: egui::Rect, rc: &mut 
 }
 
 /// Opens the tool's settings. Shows the colors it draws with.
-fn settings_button(ui: &mut egui::Ui, center: egui::Pos2, rc: &RenderContext, state: &mut MobileState, pal: &Palette) {
-    let rect = egui::Rect::from_center_size(center, egui::Vec2::splat(SETTINGS_R * 2.0));
+fn settings_button(ui: &mut egui::Ui, rect: egui::Rect, rc: &RenderContext, state: &mut MobileState, pal: &Palette) {
     // (senses drags too, or the stage behind it would get them)
     let resp = ui.interact(rect, ui.id().with("mobile_tool_settings"), egui::Sense::click_and_drag());
     let (bg, fg) = if state.tool_settings_open { (pal.accent, pal.on_accent) } else { (petal_bg(&resp, pal), pal.text) };
-    ui.painter().circle_filled(center, SETTINGS_R, bg);
-    ui.painter().circle_stroke(center, SETTINGS_R, egui::Stroke::new(1.0, pal.line));
-    let mut icon_at = center;
+    let radius = rect.height() / 2.0;
+    ui.painter().rect_filled(rect, radius, bg);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+    let mut icon_at = rect.center();
     if crate::panes::infopanel::tool_has_colors(&rc.shared) {
-        icon_at.y -= 5.0;
-        // Fill behind stroke
-        for (x, color) in [(5.0, *rc.shared.fill_color), (-5.0, *rc.shared.stroke_color)] {
-            let dot = center + egui::vec2(x, 11.0);
-            ui.painter().circle_filled(dot, 7.0, pal.text);
-            ui.painter().circle_filled(dot, 5.5, color.to_opaque());
+        icon_at.x = rect.left() + 22.0;
+        // Fill behind stroke, overlapping diagonally
+        let center = egui::pos2(rect.right() - 26.0, rect.center().y);
+        for (offset, color) in [(4.5, *rc.shared.fill_color), (-4.5, *rc.shared.stroke_color)] {
+            let swatch = egui::Rect::from_center_size(center + egui::Vec2::splat(offset), egui::Vec2::splat(17.0));
+            ui.painter().rect_filled(swatch, 3.0, pal.text);
+            ui.painter().rect_filled(swatch.shrink(1.5), 2.0, color.to_opaque());
         }
     }
-    ui.painter().text(icon_at, egui::Align2::CENTER_CENTER, icons::SLIDERS, icons::font(18.0), fg);
+    ui.painter().text(icon_at, egui::Align2::CENTER_CENTER, icons::SLIDERS, icons::font(20.0), fg);
     if resp.clicked() {
         state.tool_settings_open = !state.tool_settings_open;
     }
