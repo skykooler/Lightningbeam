@@ -564,7 +564,7 @@ pub fn run_tui(
                     AudioEvent::TrackCreated(track_id, _, name) => {
                         app.add_track(track_id, name);
                     }
-                    AudioEvent::RecordingStopped(clip_id, _pool_index, _waveform) => {
+                    AudioEvent::RecordingStopped(clip_id, _pool_index, _waveform, _duration) => {
                         // Update status
                         app.set_status(format!("Recording stopped - Clip {}", clip_id));
                     }

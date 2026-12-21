@@ -3579,6 +3579,7 @@ impl Engine {
 
                     // Add to pool using the in-memory audio data (no file loading needed!)
                     // Recorded audio is always WAV format
+                    let duration = Seconds(audio_data.len() as f64 / channels as f64 / sample_rate as f64);
                     let pool_file = crate::audio::pool::AudioFile::with_format(
                         temp_file_path.clone(),
                         audio_data,
@@ -3604,7 +3605,7 @@ impl Engine {
                     // Send event with the incrementally-generated waveform
                     eprintln!("[STOP_RECORDING] Pushing RecordingStopped event for clip_id={}, pool_index={}, waveform_peaks={}",
                               clip_id, pool_index, waveform.len());
-                    let _ = self.event_tx.push(AudioEvent::RecordingStopped(clip_id, pool_index, waveform));
+                    let _ = self.event_tx.push(AudioEvent::RecordingStopped(clip_id, pool_index, waveform, duration));
                     eprintln!("[STOP_RECORDING] RecordingStopped event pushed successfully");
                 }
                 Err(e) => {

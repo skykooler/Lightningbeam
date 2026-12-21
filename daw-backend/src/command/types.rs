@@ -320,8 +320,8 @@ pub enum AudioEvent {
     RecordingStarted(TrackId, ClipId, u32, u32),
     /// Recording progress update (clip_id, current_duration)
     RecordingProgress(ClipId, Seconds),
-    /// Recording stopped (clip_id, pool_index, waveform)
-    RecordingStopped(ClipId, usize, Vec<WaveformPeak>),
+    /// Recording stopped (clip_id, pool_index, waveform, duration)
+    RecordingStopped(ClipId, usize, Vec<WaveformPeak>, Seconds),
     /// A MIDI recording that wrapped the cycle region at least once, in SEPARATE TAKES mode.
     ///
     /// One MIDI clip per pass, in recording order. (Merge mode emits the ordinary
