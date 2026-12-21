@@ -12,8 +12,17 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// A preset that a layer is waiting for
+#[derive(Clone)]
+pub struct LoadingPreset {
+    number: u64,
+    /// Identifies the preset in the browser
+    pub id: String,
+    pub name: String,
+}
+
 /// The last preset asked for, for each layer that's waiting for one
-type Pending = Arc<Mutex<HashMap<Uuid, (u64, String)>>>;
+type Pending = Arc<Mutex<HashMap<Uuid, LoadingPreset>>>;
 
 struct Request {
     number: u64,
@@ -49,7 +58,7 @@ impl PresetLoader {
         std::thread::spawn(move || {
             for Request { number, layer_id, preset_id, path, sample_rate } in request_rx {
                 // Skip those already replaced by another choice
-                if latest.lock().unwrap().get(&layer_id).is_none_or(|(latest, _)| *latest != number) {
+                if latest.lock().unwrap().get(&layer_id).is_none_or(|latest| latest.number != number) {
                     continue;
                 }
                 let result = TrackGraph::load_preset(&path, preset_id.clone(), sample_rate);
@@ -63,16 +72,16 @@ impl PresetLoader {
     }
 
     /// Load a preset into a layer's track, instead of any it's still waiting for
-    pub fn load(&mut self, layer_id: Uuid, preset_id: String, path: PathBuf, sample_rate: u32) {
+    pub fn load(&mut self, layer_id: Uuid, preset_id: String, name: String, path: PathBuf, sample_rate: u32) {
         self.error = None;
         self.last_number += 1;
-        self.pending.lock().unwrap().insert(layer_id, (self.last_number, preset_id.clone()));
+        self.pending.lock().unwrap().insert(layer_id, LoadingPreset { number: self.last_number, id: preset_id.clone(), name });
         let _ = self.requests.send(Request { number: self.last_number, layer_id, preset_id, path, sample_rate });
     }
 
     /// The preset a layer is waiting for
-    pub fn loading(&self, layer_id: &Uuid) -> Option<String> {
-        self.pending.lock().unwrap().get(layer_id).map(|(_, preset_id)| preset_id.clone())
+    pub fn loading(&self, layer_id: &Uuid) -> Option<LoadingPreset> {
+        self.pending.lock().unwrap().get(layer_id).cloned()
     }
 
     /// The actions that put presets that have finished loading in their tracks. Call every frame.
@@ -80,7 +89,7 @@ impl PresetLoader {
         let mut actions = Vec::new();
         while let Ok(Loaded { number, layer_id, preset_id, result }) = self.loaded.try_recv() {
             let mut pending = self.pending.lock().unwrap();
-            if pending.get(&layer_id).is_none_or(|(latest, _)| *latest != number) {
+            if pending.get(&layer_id).is_none_or(|latest| latest.number != number) {
                 continue;
             }
             pending.remove(&layer_id);
@@ -185,13 +194,13 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src/assets/instruments");
         let mut loader = PresetLoader::new(&egui::Context::default());
         let layer = Uuid::new_v4();
-        loader.load(layer, "organ".into(), dir.join("keyboards/organ.json"), 48000);
-        loader.load(layer, "bass".into(), dir.join("synthesizers/bass.json"), 48000);
-        assert_eq!(loader.loading(&layer).as_deref(), Some("bass"));
+        loader.load(layer, "organ".into(), "Organ".into(), dir.join("keyboards/organ.json"), 48000);
+        loader.load(layer, "bass".into(), "Deep Bass".into(), dir.join("synthesizers/bass.json"), 48000);
+        assert_eq!(loader.loading(&layer).map(|preset| preset.id).as_deref(), Some("bass"));
         let actions = wait(&mut loader, &layer);
         assert_eq!(actions.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Deep Bass"]);
 
-        loader.load(layer, "missing".into(), dir.join("missing.json"), 48000);
+        loader.load(layer, "missing".into(), "Missing".into(), dir.join("missing.json"), 48000);
         assert!(wait(&mut loader, &layer).is_empty());
         assert_eq!(loader.error.as_ref().map(|(id, _)| id.as_str()), Some("missing"));
     }

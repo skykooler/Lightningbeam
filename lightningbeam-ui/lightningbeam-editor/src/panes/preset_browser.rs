@@ -226,7 +226,7 @@ impl PresetBrowserPane {
         let preset = &self.presets[preset_index];
         if let (Some(layer_id), Some(controller)) = (*shared.active_layer_id, shared.audio_controller) {
             let sample_rate = controller.lock().unwrap().sample_rate();
-            shared.preset_loader.load(layer_id, preset.id.clone(), preset.path.clone(), sample_rate);
+            shared.preset_loader.load(layer_id, preset.id.clone(), preset.name.clone(), preset.path.clone(), sample_rate);
         }
     }
 
@@ -481,7 +481,7 @@ impl PaneRenderer for PresetBrowserPane {
         self.update_current(shared);
         let has_track = shared.active_layer_id.is_some_and(|id| shared.layer_to_track_map.contains_key(&id));
         let loading = shared.active_layer_id.and_then(|id| shared.preset_loader.loading(&id));
-        let current = loading.as_ref().or(self.current.as_ref()).filter(|_| has_track);
+        let current = loading.as_ref().map(|preset| &preset.id).or(self.current.as_ref()).filter(|_| has_track);
         if !has_track {
             ui.label(egui::RichText::new("Select an audio or MIDI layer to load presets into").color(text_secondary));
         }

@@ -985,18 +985,27 @@ impl PianoRollPane {
             Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
         );
 
-        let name = shared
-            .active_layer_id
-            .and_then(|id| shared.action_executor.document().get_layer(&id))
-            .map(|l| l.name().to_string())
-            .unwrap_or_else(|| "No instrument".to_string());
-        painter.text(
+        use lightningbeam_core::layer::LayerTrait;
+        let layer = shared.active_layer_id.and_then(|id| shared.action_executor.document().get_layer(&id));
+        let loading = layer.and_then(|l| shared.preset_loader.loading(&l.id()));
+        // The layer will be named after the preset, unless the user has named it
+        let name = match (&loading, layer) {
+            (Some(preset), Some(l)) if !l.has_custom_name() => preset.name.clone(),
+            (_, Some(l)) => l.name().to_string(),
+            (_, None) => "No instrument".to_string(),
+        };
+        let name_color = if loading.is_some() { "text-secondary" } else { "control-text" };
+        let name_rect = painter.text(
             pos2(rect.left() + 12.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(14.0),
-            crate::theme::color(ui.ctx(), "control-text"),
+            crate::theme::color(ui.ctx(), name_color),
         );
+        if loading.is_some() {
+            let center = pos2(name_rect.right() + 16.0, name_rect.center().y);
+            egui::Spinner::new().paint_at(ui, Rect::from_center_size(center, egui::Vec2::splat(16.0)));
+        }
 
         // REC (rightmost).
         let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
