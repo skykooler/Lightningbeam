@@ -4917,6 +4917,9 @@ impl EditorApp {
         if self.current_layout_index < self.layouts.len() {
             document.ui_layout_base = Some(self.layouts[self.current_layout_index].name.clone());
         }
+        if self.mobile_active() {
+            document.mobile_layout = Some(self.mobile_state.to_saved(self.active_layer_id));
+        }
         let waveform_blobs: std::collections::HashMap<usize, Vec<u8>> = self
             .waveform_pyramid_blobs
             .iter()
@@ -5906,6 +5909,14 @@ impl EditorApp {
         // Set active layer
         if let Some(first) = self.action_executor.document().root.children.first() {
             self.active_layer_id = Some(first.id());
+        }
+        let document = self.action_executor.document();
+        let mobile_layout = document.mobile_layout.as_ref();
+        self.mobile_state.open_panes(mobile_layout, self.current_layout_index);
+        if self.mobile_active() {
+            if let Some(id) = mobile_layout.and_then(|layout| layout.active_layer).filter(|id| document.get_layer(id).is_some()) {
+                self.active_layer_id = Some(id);
+            }
         }
 
         eprintln!("📊 [APPLY] ✅ Total apply_loaded_project() time: {:.2}ms", apply_start.elapsed().as_secs_f64() * 1000.0);

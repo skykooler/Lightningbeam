@@ -10,6 +10,21 @@ pub struct LayoutDefinition {
     pub custom: Option<bool>,
 }
 
+/// The panes on screen in the mobile UI
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MobileLayout {
+    /// From top to bottom
+    pub panes: Vec<String>,
+    /// Their relative heights
+    pub weights: Vec<f32>,
+    /// Whether the presets are shown in place of the node editor
+    #[serde(default)]
+    pub show_instruments: bool,
+    /// The selected layer, which panes such as the piano are for
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layer: Option<uuid::Uuid>,
+}
+
 /// Recursive layout tree node
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]

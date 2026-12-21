@@ -264,6 +264,10 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_layout_base: Option<String>,
 
+    /// The mobile UI's layout when last saved there
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_layout: Option<crate::layout::MobileLayout>,
+
     /// Current playback time in seconds
     #[serde(skip)]
     pub current_time: f64,
@@ -310,6 +314,7 @@ impl Default for Document {
             timeline_mode: TimelineMode::Seconds,
             ui_layout: None,
             ui_layout_base: None,
+            mobile_layout: None,
             current_time: 0.0,
             layer_to_clip_map: HashMap::new(),
         }

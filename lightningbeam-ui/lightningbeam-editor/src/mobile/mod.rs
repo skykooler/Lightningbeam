@@ -11,6 +11,7 @@
 //! `surface.rs`). Per the wireframe, the Toolbar becomes the omnibutton and the Infopanel becomes
 //! the selection inspector (later phases), so neither is in the stack.
 
+use lightningbeam_core::layout::MobileLayout;
 use eframe::egui;
 use lightningbeam_core::pane::PaneType;
 
@@ -137,6 +138,19 @@ impl StackPane {
                 }
             }
             StackPane::ScriptEditor => PaneType::ScriptEditor,
+        }
+    }
+
+    /// Identifies it in saved projects, so don't change these
+    fn id(self) -> &'static str {
+        match self {
+            StackPane::Outliner => "outliner",
+            StackPane::AssetLibrary => "assets",
+            StackPane::Stage => "stage",
+            StackPane::Timeline => "timeline",
+            StackPane::PianoRoll => "instrument",
+            StackPane::NodeInstrument => "nodes",
+            StackPane::ScriptEditor => "script",
         }
     }
 
@@ -279,6 +293,52 @@ impl Default for MobileState {
             drag: None,
             layout_history: Vec::new(),
             anim: None,
+        }
+    }
+}
+
+impl StackLayout {
+    fn from_saved(saved: &MobileLayout) -> Option<Self> {
+        let count = saved.panes.len();
+        let top = STACK.iter().position(|pane| Some(pane.id()) == saved.panes.first().map(String::as_str))?;
+        let in_order = STACK.get(top..top + count)?.iter().zip(&saved.panes).all(|(pane, id)| pane.id() == id);
+        if count > 3 || !in_order {
+            return None;
+        }
+        let mut weights = [1.0; 3];
+        if saved.weights.len() == count && saved.weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+            weights[..count].copy_from_slice(&saved.weights);
+        }
+        Some(Self { top, count, weights, show_instruments: saved.show_instruments })
+    }
+}
+
+impl MobileState {
+    /// Show these panes, for a project that was just opened, with nothing over them
+    pub fn set_panes(&mut self, layout: StackLayout) {
+        *self = Self {
+            window_top: layout.top,
+            window_count: layout.count,
+            weights: layout.weights,
+            show_instruments: layout.show_instruments,
+            inspector_frac: self.inspector_frac,
+            inspector_width_frac: self.inspector_width_frac,
+            was_landscape: self.was_landscape,
+            ..Self::default()
+        };
+    }
+
+    /// Show the panes from when the project was last saved on mobile, or else those for its focus
+    pub fn open_panes(&mut self, saved: Option<&MobileLayout>, focus: usize) {
+        self.set_panes(saved.and_then(StackLayout::from_saved).unwrap_or_else(|| intent::starting_panes(focus)));
+    }
+
+    pub fn to_saved(&self, active_layer: Option<uuid::Uuid>) -> MobileLayout {
+        MobileLayout {
+            panes: STACK[self.window_top..self.window_top + self.window_count].iter().map(|pane| pane.id().to_string()).collect(),
+            weights: self.weights[..self.window_count].to_vec(),
+            show_instruments: self.show_instruments,
+            active_layer,
         }
     }
 }
@@ -536,5 +596,47 @@ fn render_context_menu(ui: &mut egui::Ui, available: egui::Rect, rc: &mut Render
     }
     if dismiss {
         *rc.shared.mobile_context_menu = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panes(state: &MobileState) -> (usize, usize, [f32; 3], bool) {
+        (state.window_top, state.window_count, state.weights, state.show_instruments)
+    }
+
+    #[test]
+    fn panes_come_back_as_saved() {
+        let mut state = MobileState::default();
+        state.set_panes(StackLayout { top: 4, count: 2, weights: [0.5, 1.5, 1.0], show_instruments: true });
+        let json = serde_json::to_string(&state.to_saved(None)).unwrap();
+        let mut opened = MobileState { overflow_open: true, ..Default::default() };
+        opened.open_panes(Some(&serde_json::from_str(&json).unwrap()), 0);
+        assert_eq!(panes(&opened), panes(&state));
+        assert!(!opened.overflow_open);
+    }
+
+    #[test]
+    fn unusable_saved_panes_fall_back_to_the_focus() {
+        let saved = |panes: &[&str]| MobileLayout {
+            panes: panes.iter().map(|pane| pane.to_string()).collect(),
+            weights: vec![0.0],
+            show_instruments: false,
+            active_layer: None,
+        };
+        let music = (3, 2, [0.4, 1.6, 1.0], false);
+        for panes_saved in [&[][..], &["unknown"], &["stage", "nodes"], &["script", "stage"], &["outliner", "assets", "stage", "timeline"]] {
+            let mut state = MobileState::default();
+            state.open_panes(Some(&saved(panes_saved)), 2);
+            assert_eq!(panes(&state), music, "{panes_saved:?}");
+        }
+        let mut state = MobileState::default();
+        state.open_panes(None, 2);
+        assert_eq!(panes(&state), music);
+        // Only its heights are wrong
+        state.open_panes(Some(&saved(&["stage"])), 2);
+        assert_eq!(panes(&state), (2, 1, [1.0; 3], false));
     }
 }

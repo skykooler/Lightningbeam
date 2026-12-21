@@ -7,7 +7,7 @@
 
 use eframe::egui;
 
-use super::{icons, Palette};
+use super::{icons, Palette, StackLayout};
 use crate::EditorApp;
 
 /// One intent card.
@@ -19,26 +19,30 @@ struct Intent {
     focus: usize,
     /// Music focus only: start with an audio track to record onto instead of a MIDI track.
     for_recording: bool,
-    /// Initial mobile stack window: (window_top, window_count).
-    window: (usize, usize),
-    /// Initial pane weights (relative heights) for the window.
-    weights: [f32; 3],
+}
+
+/// The panes to start with for a focus (see `Intent::focus`)
+pub fn starting_panes(focus: usize) -> StackLayout {
+    // Stage indices (see super::STACK): Stage=2, Timeline=3, PianoRoll=4.
+    let (top, count, weights) = match focus {
+        5 => (2, 1, [1.0; 3]),
+        // Compressed Timeline ribbon on top; the tall Piano Roll (which now hosts the instrument
+        // header + keyboard as one surface) fills the rest.
+        2 => (3, 2, [0.4, 1.6, 1.0]),
+        _ => (2, 2, [1.0; 3]),
+    };
+    StackLayout { top, count, weights, show_instruments: false }
 }
 
 fn intents(pal: &Palette) -> [Intent; 6] {
     let [coral, cyan, amber, pink, violet] = pal.accents;
-    let even = [1.0, 1.0, 1.0];
-    // Compose/Record: compressed Timeline ribbon on top; the tall Piano Roll (which now hosts the
-    // instrument header + keyboard as one surface) fills the rest.
-    let music = [0.4, 1.6, 1.0];
     [
-        // Stage indices (see super::STACK): Stage=2, Timeline=3, PianoRoll=4, VirtualPiano=5.
-        Intent { label: "Draw", icon: icons::BRUSH, accent: coral, focus: 5, for_recording: false, window: (2, 1), weights: even },
-        Intent { label: "Animate", icon: icons::FILM, accent: cyan, focus: 0, for_recording: false, window: (2, 2), weights: even },
-        Intent { label: "Compose", icon: icons::MUSIC, accent: amber, focus: 2, for_recording: false, window: (3, 2), weights: music },
-        Intent { label: "Record", icon: icons::MIC, accent: pink, focus: 2, for_recording: true, window: (3, 2), weights: music },
-        Intent { label: "Edit video", icon: icons::CLAPPERBOARD, accent: violet, focus: 1, for_recording: false, window: (2, 2), weights: even },
-        Intent { label: "Blank", icon: icons::SQUARE_DASHED, accent: pal.text_dim, focus: 0, for_recording: false, window: (2, 2), weights: even },
+        Intent { label: "Draw", icon: icons::BRUSH, accent: coral, focus: 5, for_recording: false },
+        Intent { label: "Animate", icon: icons::FILM, accent: cyan, focus: 0, for_recording: false },
+        Intent { label: "Compose", icon: icons::MUSIC, accent: amber, focus: 2, for_recording: false },
+        Intent { label: "Record", icon: icons::MIC, accent: pink, focus: 2, for_recording: true },
+        Intent { label: "Edit video", icon: icons::CLAPPERBOARD, accent: violet, focus: 1, for_recording: false },
+        Intent { label: "Blank", icon: icons::SQUARE_DASHED, accent: pal.text_dim, focus: 0, for_recording: false },
     ]
 }
 
@@ -115,10 +119,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
 
                 if resp.clicked() {
                     app.create_new_project(intent.focus, intent.for_recording);
-                    app.mobile_state.window_top = intent.window.0;
-                    app.mobile_state.window_count = intent.window.1;
-                    app.mobile_state.layout_history.clear();
-                    app.mobile_state.weights = intent.weights;
+                    app.mobile_state.set_panes(starting_panes(intent.focus));
                 }
             }
 
