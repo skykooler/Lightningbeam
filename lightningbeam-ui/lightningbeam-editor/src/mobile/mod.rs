@@ -318,6 +318,10 @@ pub fn render_mobile_shell(
     // Background (device color; bands paint over most of it).
     paint_background(ui.ctx(), &pal);
 
+    // In landscape the keyboard leaves so little room that the playback bar and the stack's footer would take
+    // all of it, so leave them out
+    let compact = landscape && crate::system::keyboard_open();
+
     // In landscape the top bar is folded into the top pane header (no separate band), reclaiming its
     // height for the stack.
     let topbar_h = if landscape { 0.0 } else { TOPBAR_H };
@@ -326,7 +330,7 @@ pub fn render_mobile_shell(
         egui::pos2(available_rect.right(), available_rect.top() + topbar_h),
     );
     let transport_rect = egui::Rect::from_min_max(
-        egui::pos2(available_rect.left(), available_rect.bottom() - TRANSPORT_H),
+        egui::pos2(available_rect.left(), available_rect.bottom() - if compact { 0.0 } else { TRANSPORT_H }),
         available_rect.max,
     );
     // Region between the top bar and the transport, shared between the stack and (when something is
@@ -430,7 +434,7 @@ pub fn render_mobile_shell(
             .unwrap_or(true)
     };
 
-    stack::render(ui, stack_rect, rc, state, &pal);
+    stack::render(ui, stack_rect, rc, state, &pal, !compact);
 
     if inspector_shown {
         inspector::render(ui, inspector_rect, region, rc, state, &pal, landscape);
@@ -439,7 +443,9 @@ pub fn render_mobile_shell(
     }
 
     // Transport floor: drawn last = always on top, the persistent spine.
-    transport::render(ui, transport_rect, &mut rc.shared, &pal);
+    if !compact {
+        transport::render(ui, transport_rect, &mut rc.shared, &pal);
+    }
 
     // Omnibutton FAB (radial tool menu) — drawn above the stack region, on top of everything else.
     let sheet = (inspector_shown || state.tool_settings_open).then_some(inspector_rect);

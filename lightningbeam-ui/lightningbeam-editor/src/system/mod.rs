@@ -221,11 +221,16 @@ pub fn clipboard_has_text() -> bool {
     clipboard_text().is_some_and(|text| !text.is_empty())
 }
 
+/// Whether the on-screen keyboard covers part of the window
+pub fn keyboard_open() -> bool {
+    f32::from_bits(KEYBOARD_HEIGHT.load(Relaxed)) > 0.0
+}
+
 /// Hide the on-screen keyboard if there's nothing to type into. iOS can bring it back by itself, such as
 /// when a picker closes that was opened from a text field. Call at the end of a frame.
 pub fn hide_unwanted_keyboard(ctx: &egui::Context) {
     #[cfg(target_os = "ios")]
-    if f32::from_bits(KEYBOARD_HEIGHT.load(Relaxed)) > 0.0 && ctx.output(|o| o.ime.is_none()) {
+    if keyboard_open() && ctx.output(|o| o.ime.is_none()) {
         let Some(mtm) = objc2::MainThreadMarker::new() else { return };
         if ios::covered(mtm) {
             // It may belong to what's covering us, so look again later

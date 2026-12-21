@@ -353,7 +353,16 @@ fn interp_layout(
 /// The interaction (drag) target for a band's boundary is its full-width header bar. Bands are
 /// laid out in the area above a reserved bottom footer (the BottomEdge handle). Band 0's header is
 /// the TopEdge handle; band i's header (i≥1) is the divider above it; the footer is the BottomEdge.
-pub fn render(ui: &mut egui::Ui, rect: egui::Rect, rc: &mut RenderContext, state: &mut MobileState, pal: &Palette) {
+///
+/// `show_footer` is false when there's too little height for one.
+pub fn render(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    rc: &mut RenderContext,
+    state: &mut MobileState,
+    pal: &Palette,
+    show_footer: bool,
+) {
     let top = state.window_top;
     let count = state.window_count;
     // Landscape caps the window at 2 panes; portrait allows 3.
@@ -362,7 +371,7 @@ pub fn render(ui: &mut egui::Ui, rect: egui::Rect, rc: &mut RenderContext, state
 
     // Reserve a footer bar at the very bottom for the BottomEdge handle.
     let footer_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.bottom() - FOOTER_H),
+        egui::pos2(rect.left(), rect.bottom() - if show_footer { FOOTER_H } else { 0.0 }),
         rect.max,
     );
     let content_area = egui::Rect::from_min_max(
@@ -514,7 +523,9 @@ pub fn render(ui: &mut egui::Ui, rect: egui::Rect, rc: &mut RenderContext, state
         );
         draw_header(ui, hr, STACK[*slot], state.show_instruments, fullscreen, pal);
     }
-    draw_footer(ui, footer_rect, top + count >= N, pal);
+    if show_footer {
+        draw_footer(ui, footer_rect, top + count >= N, pal);
+    }
 
     // 3) Interactions on the resting header/footer rects (added last → they win the press).
     handle_interactions(ui, &rest_bands, content_area, footer_rect, trigger, now, state, max_panes, header_h);
@@ -668,7 +679,9 @@ fn handle_interactions(
         let handle = if i == 0 { Handle::TopEdge } else { Handle::Divider(i - 1) };
         handles.push((handle, hr, Some(*slot)));
     }
-    handles.push((Handle::BottomEdge, footer_rect, None));
+    if footer_rect.height() > 0.0 {
+        handles.push((Handle::BottomEdge, footer_rect, None));
+    }
 
     for (handle, hrect, slot_opt) in handles {
         let id = ui.id().with(("mobile_stack_handle", handle_key(handle)));
