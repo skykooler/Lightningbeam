@@ -1113,6 +1113,22 @@ impl PaneRenderer for VirtualPianoPane {
             self.render_key_labels(ui, rect, shared, visible_start, visible_end, white_key_width, offset_x);
         }
 
+        // Which octave the keys are in
+        if shared.is_mobile && rect.height() > 60.0 {
+            let layout = super::keyboard_layout::KeyboardLayout::from_width(
+                rect.min.x, rect.width(), self.octave_offset, *shared.keyboard_pan_x,
+            );
+            for note in layout.visible_notes().filter(|note| note % 12 == 0) {
+                ui.painter_at(rect).text(
+                    egui::pos2(layout.note_center_x(note), rect.max.y - 6.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("C{}", note as i32 / 12 - 1),
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_gray(90),
+                );
+            }
+        }
+
         // Publish the octave so the portrait Piano Roll aligns to these keys.
         if shared.is_mobile {
             *shared.keyboard_octave = self.octave_offset;
