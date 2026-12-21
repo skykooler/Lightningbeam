@@ -77,26 +77,8 @@ impl PresetBrowserPane {
         self.presets.clear();
         self.categories.clear();
 
-        // Factory presets: check installed location first, fall back to dev source tree
-        let factory_dirs = [
-            // Installed location (Linux packages / AppImage)
-            PathBuf::from("/usr/share/lightningbeam-editor/presets"),
-            // Next to the binary (AppImage / portable)
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("presets")))
-                .unwrap_or_default(),
-            // Development: relative to CARGO_MANIFEST_DIR
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src/assets/instruments"),
-        ];
-
-        for dir in &factory_dirs {
-            if let Ok(factory_dir) = dir.canonicalize() {
-                if factory_dir.is_dir() {
-                    self.scan_directory(&factory_dir, &factory_dir, true);
-                    break;
-                }
-            }
+        if let Some(factory_dir) = daw_backend::audio::node_graph::factory_presets_dir() {
+            self.scan_directory(factory_dir, factory_dir, true);
         }
 
         // User presets

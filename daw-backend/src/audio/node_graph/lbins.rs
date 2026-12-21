@@ -109,8 +109,8 @@ pub fn save_lbins(path: &Path, preset: &GraphPreset, asset_base: Option<&Path>) 
 
         if !asset_map.contains_key(orig_path) {
             // Resolve to an absolute filesystem path
-            let fs_path = if Path::new(orig_path).is_absolute() {
-                std::path::PathBuf::from(orig_path)
+            let fs_path = if Path::new(orig_path).is_absolute() || super::factory::is_factory_sample(orig_path) {
+                std::path::PathBuf::from(super::factory::find_sample(orig_path))
             } else if let Some(base) = asset_base {
                 base.join(orig_path)
             } else {

@@ -142,8 +142,9 @@ pub struct BeamArchive {
 }
 
 impl BeamArchive {
-    /// Schema version stored in `meta` under `"schema_version"`.
-    pub const SCHEMA_VERSION: i64 = 1;
+    /// Schema version stored in `meta` under `"schema_version"`. Older builds refuse files with a higher
+    /// one, so raise it along with `BEAM_VERSION`.
+    pub const SCHEMA_VERSION: i64 = 2;
 
     /// Create a new (empty) archive at `path`, replacing any existing file.
     pub fn create(path: &Path) -> Result<Self, String> {
@@ -236,11 +237,7 @@ impl BeamArchive {
         let v: Option<String> = self.get_meta("schema_version")?;
         match v.as_deref().and_then(|s| s.parse::<i64>().ok()) {
             Some(n) if n <= Self::SCHEMA_VERSION => Ok(()),
-            Some(n) => Err(format!(
-                "Unsupported .beam schema version {} (this build supports up to {})",
-                n,
-                Self::SCHEMA_VERSION
-            )),
+            Some(_) => Err("This project was saved by a newer version of Lightningbeam".to_string()),
             None => Err("Not a valid .beam archive (missing schema_version)".to_string()),
         }
     }
