@@ -53,6 +53,12 @@ pub fn show_in_scene(cc: &eframe::CreationContext) {
     match scenes.iter().find_map(|scene| scene.downcast::<UIWindowScene>().ok()) {
         Some(scene) => {
             window.setWindowScene(Some(&scene));
+            // The controller was set before there was a scene. Unless it's set again, the safe area stays as it
+            // is now when the phone is turned, so the notch covers things.
+            if let Some(controller) = window.rootViewController() {
+                window.setRootViewController(None);
+                window.setRootViewController(Some(&controller));
+            }
             window.makeKeyAndVisible();
             start_touches_at_once(&window);
         }
