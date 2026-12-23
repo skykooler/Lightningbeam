@@ -608,8 +608,8 @@ pub struct TimelinePane {
     mobile: bool,
     /// Where a clip was long-pressed, while that finger stays down: moving it then moves the clip
     lifted: Option<egui::Pos2>,
-    /// Moving a long-pressed clip closes its menu
-    close_mobile_menu: bool,
+    /// The menu for a long press, shown when the finger lifts unless it moved first, to drag or pan
+    held_menu: Option<crate::panes::MobileContextMenu>,
 
     /// Clip drag state (None if not dragging)
     clip_drag_state: Option<ClipDragType>,
@@ -1066,7 +1066,7 @@ impl TimelinePane {
             lp_pos: egui::Pos2::ZERO,
             mobile: false,
             lifted: None,
-            close_mobile_menu: false,
+            held_menu: None,
             clip_drag_state: None,
             drag_offset: 0.0,
             drag_anchor_start: 0.0,
@@ -5656,7 +5656,6 @@ impl TimelinePane {
                 .filter(|moved| self.clip_drag_state.is_none() && dragging && moved.length() > 8.0);
             if lift_moved.is_some() {
                 self.mousedown_pos = lifted;
-                self.close_mobile_menu = true;
             }
             let begin = if self.mobile { lift_moved.is_some() } else { response.drag_started() };
             if begin {
@@ -7284,10 +7283,18 @@ impl PaneRenderer for TimelinePane {
                         items.push(("Add shape tween".into(), MenuAction::AddShapeTween));
                         items.push(("Paste".into(), MenuAction::Paste));
                     }
-            *shared.mobile_context_menu = Some(crate::panes::MobileContextMenu { pos, items });
+            self.held_menu = Some(crate::panes::MobileContextMenu { pos, items });
         }
-        if std::mem::take(&mut self.close_mobile_menu) {
-            *shared.mobile_context_menu = None;
+        if let Some(menu) = &self.held_menu {
+            let moved = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| (p - menu.pos).length() > 8.0);
+            if moved {
+                self.held_menu = None;
+            } else if ui.input(|i| i.pointer.any_released()) {
+                // Next frame: egui may count this as a click, and a click outside the menu closes it
+                ui.ctx().request_repaint();
+            } else if !ui.input(|i| i.pointer.any_down()) {
+                *shared.mobile_context_menu = self.held_menu.take();
+            }
         }
 
         // Render context menu
