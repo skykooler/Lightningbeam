@@ -13798,6 +13798,7 @@ impl PaneRenderer for StagePane {
             let viewport_center = viewport_size / 2.0;
             self.pan_offset = viewport_center - canvas_center;
         }
+        *shared.visible_canvas = Some(egui::Rect::from_min_size((-self.pan_offset / self.zoom).to_pos2(), rect.size() / self.zoom));
 
         // Check for completed raster stroke readbacks and create undo actions
         if let Ok(mut results) = RASTER_READBACK_RESULTS

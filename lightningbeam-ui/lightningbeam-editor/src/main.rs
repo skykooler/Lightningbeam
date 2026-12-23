@@ -1460,7 +1460,7 @@ struct EditorApp {
     brush_preview_pixels: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32, Vec<u8>)>>>,
     // Audio engine integration
     #[allow(dead_code)] // Must be kept alive to maintain audio output
-    audio_stream: Option<daw_backend::OutputStream>,
+    audio_stream: Option<Arc<daw_backend::OutputStream>>,
     audio_controller: Option<std::sync::Arc<std::sync::Mutex<daw_backend::EngineController>>>,
     /// Holds `input_tx` and device info needed to open the microphone stream on
     /// demand (when the user selects an audio input track).
@@ -1507,6 +1507,8 @@ struct EditorApp {
     switch_camera: bool,
     /// Pending webcam recording command (set by timeline, processed in update)
     webcam_record_command: Option<panes::WebcamRecordCommand>,
+    /// The part of the document that the stage last showed
+    visible_canvas: Option<egui::Rect>,
     // Track ID mapping (Document layer UUIDs <-> daw-backend TrackIds)
     layer_to_track_map: HashMap<Uuid, daw_backend::TrackId>,
     track_to_layer_map: HashMap<daw_backend::TrackId, Uuid>,
@@ -1709,6 +1711,32 @@ enum ImportFilter {
     Midi,
 }
 
+/// Where to put a pasted image: the top left corner of the canvas, or if that's out of view, the middle
+/// of what's in view
+fn visible_place(image: (u32, u32), canvas: (u32, u32), visible: Option<egui::Rect>) -> (i32, i32) {
+    let size = egui::vec2(image.0 as f32, image.1 as f32);
+    let Some(visible) = visible.filter(|v| !v.contains((size / 2.0).to_pos2())) else { return (0, 0) };
+    let place = visible.center() - size / 2.0;
+    let within = |at: f32, image: u32, canvas: u32| (at.round() as i32).clamp(0, canvas.saturating_sub(image) as i32);
+    (within(place.x, image.0, canvas.0), within(place.y, image.1, canvas.1))
+}
+
+#[cfg(test)]
+mod paste_place_tests {
+    use super::*;
+
+    #[test]
+    fn pasted_images_are_in_view() {
+        let view = |x, y, w, h| Some(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+        let place = |x, y| visible_place((200, 400), (1000, 800), view(x, y, 300.0, 500.0));
+        assert_eq!(visible_place((200, 400), (1000, 800), None), (0, 0));
+        assert_eq!(place(-50.0, -20.0), (0, 0), "the corner is in view");
+        assert_eq!(place(400.0, 100.0), (450, 150), "in the middle");
+        assert_eq!(place(900.0, 700.0), (800, 400), "but on the canvas");
+        assert_eq!(visible_place((2000, 400), (1000, 800), view(0.0, 600.0, 100.0, 100.0)), (0, 400), "too large");
+    }
+}
+
 impl EditorApp {
     /// Maximum number of raster keyframes whose `raw_pixels` stay resident in
     /// RAM. Older clean keyframes beyond this are evicted (re-page on revisit);
@@ -1810,13 +1838,15 @@ impl EditorApp {
                     // take_input_opener pulls out input_tx + sample_rate/channels into
                     // a self-contained struct that can open the stream on demand.
                     let input_opener = audio_system.take_input_opener();
-                    let stream = audio_system.stream;
+                    let stream = Arc::new(audio_system.stream);
                     let sample_rate = audio_system.sample_rate;
                     let channels = audio_system.channels;
                     let event_rx = audio_system.event_rx;
 
                     // Wrap controller in Arc<Mutex<>> for sharing with worker thread
                     let controller = std::sync::Arc::new(std::sync::Mutex::new(audio_system.controller));
+                    #[cfg(target_os = "android")]
+                    system::android::stop_sound_off_screen(controller.clone(), stream.clone());
 
                     // Spawn file operations worker
                     let file_command_tx = FileOperationsWorker::spawn(controller.clone());
@@ -1925,6 +1955,7 @@ impl EditorApp {
             cameras: Vec::new(),
             camera_failed: false,
             switch_camera: false,
+            visible_canvas: None,
             webcam_record_command: None,
             layer_to_track_map: HashMap::new(),
             track_to_layer_map: HashMap::new(),
@@ -3677,11 +3708,12 @@ impl EditorApp {
         let Some(kf) = rl.keyframe_at(self.playback_time) else { return };
         let canvas_before = kf.raw_pixels.clone();
 
-        let (x, y) = position.unwrap_or_else(|| {
-            self.selection.raster_selection.as_ref().map_or((0, 0), |s| {
-                let (x0, y0, _, _) = s.bounding_rect();
-                (x0, y0)
-            })
+        let selected = self.selection.raster_selection.as_ref().map(|s| {
+            let (x0, y0, _, _) = s.bounding_rect();
+            (x0, y0)
+        });
+        let (x, y) = position.or(selected).unwrap_or_else(|| {
+            visible_place((image.width, image.height), (kf.width, kf.height), self.visible_canvas)
         });
         let PastedImage { pixels, width, height } = image;
         self.selection.raster_floating = Some(RasterFloatingSelection {
@@ -5211,11 +5243,31 @@ impl EditorApp {
         if system::take_suspending() {
             self.autosave.last_time = None; // save now rather than when the interval is up
         }
-        if system::take_suspended() && self.is_playing {
-            self.is_playing = false;
-            if let Some(controller) = &self.audio_controller {
-                controller.lock().unwrap().pause();
+        if system::take_suspended() {
+            if self.is_playing {
+                self.is_playing = false;
+                if let Some(controller) = &self.audio_controller {
+                    controller.lock().unwrap().pause();
+                }
             }
+            // Android stops cameras and microphones, so a recording ended when we left the screen.
+            // The audio engine has already been told.
+            #[cfg(target_os = "android")]
+            if self.is_recording {
+                self.webcam_record_command = Some(panes::WebcamRecordCommand::Stop);
+            }
+        }
+        // Phones show when the microphone is on, so only have it on while recording
+        #[cfg(phone)]
+        if !self.is_recording && self.recording_layer_ids.is_empty() {
+            self.audio_input_stream = None;
+            #[cfg(target_os = "android")]
+            system::android::microphone().take();
+        }
+        // Kept where leaving the screen can close it
+        #[cfg(target_os = "android")]
+        if let Some(stream) = self.audio_input_stream.take() {
+            *system::android::microphone() = Some(stream);
         }
         if system::take_audio_interrupted() {
             if let Some(Err(e)) = self.audio_stream.as_ref().map(|stream| stream.restart()) {
@@ -9338,6 +9390,7 @@ impl EditorApp {
                     webcam_frame: self.webcam_frame.clone(),
                     camera_count: self.cameras.len(),
                     switch_camera: &mut self.switch_camera,
+                    visible_canvas: &mut self.visible_canvas,
                     webcam_record_command: &mut self.webcam_record_command,
                     target_format: self.target_format,
                     pending_menu_actions: &mut scratch.pending_menu_actions,

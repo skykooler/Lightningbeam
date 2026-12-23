@@ -346,6 +346,8 @@ pub struct SharedPaneState<'a> {
     pub camera_count: usize,
     /// Set to change to the next camera
     pub switch_camera: &'a mut bool,
+    /// The part of the document that the stage last showed, set by the stage
+    pub visible_canvas: &'a mut Option<egui::Rect>,
     /// Pending webcam recording commands (processed by main.rs after render)
     pub webcam_record_command: &'a mut Option<WebcamRecordCommand>,
     /// Surface texture format for GPU rendering (Rgba8Unorm or Bgra8Unorm depending on platform)

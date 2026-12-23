@@ -1556,8 +1556,12 @@ impl TimelinePane {
                     }
                     if let Some(&track_id) = shared.layer_to_track_map.get(&layer_id) {
                         // Open the input stream now if it hasn't been opened yet.
-                        if shared.audio_input_stream.is_none() {
-                            if let Some(opener) = shared.audio_input_opener.take() {
+                        #[cfg(target_os = "android")]
+                        let open = shared.audio_input_stream.is_some() || crate::system::android::microphone().is_some();
+                        #[cfg(not(target_os = "android"))]
+                        let open = shared.audio_input_stream.is_some();
+                        if !open {
+                            if let Some(opener) = shared.audio_input_opener.as_ref() {
                                 match opener.open(shared.audio_buffer_size) {
                                     Ok(stream) => *shared.audio_input_stream = Some(stream),
                                     Err(e) => eprintln!("⚠️  Could not open input stream: {e}"),
