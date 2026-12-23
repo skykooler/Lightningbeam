@@ -16,6 +16,7 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.SparseArray;
+import android.view.HapticFeedbackConstants;
 import androidx.activity.OnBackPressedCallback;
 import androidx.browser.customtabs.CustomTabsIntent;
 import com.google.androidgamesdk.GameActivity;
@@ -307,6 +308,11 @@ public class MainActivity extends GameActivity {
 
     /** In system/android.rs */
     private static native void onScreen(boolean shown);
+
+    /** A short vibration, as when a long press picks something up. Follows the system's touch vibration setting. */
+    void pickUpHaptic() {
+        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
+    }
 
     @Override
     protected void onStart() {

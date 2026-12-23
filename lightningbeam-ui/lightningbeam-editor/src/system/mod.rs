@@ -44,6 +44,14 @@ pub fn init(cc: &eframe::CreationContext) {
     android::set_up_keyboard();
 }
 
+/// A short tap from the vibration motor, for when a long press picks something up. Phones only.
+pub fn pick_up_haptic() {
+    #[cfg(target_os = "ios")]
+    ios::pick_up_haptic();
+    #[cfg(target_os = "android")]
+    android::pick_up_haptic();
+}
+
 /// Draw a frame even if egui is idle
 pub fn request_repaint() {
     if let Some(ctx) = CONTEXT.get() {

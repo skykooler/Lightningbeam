@@ -393,3 +393,12 @@ extern "system" fn Java_com_lightningbeam_editor_MainActivity_onScreen(
         }
     });
 }
+
+pub fn pick_up_haptic() {
+    if let Err(e) = with_activity(|env, activity| {
+        env.call_method(activity, "pickUpHaptic", "()V", &[])?;
+        Ok(())
+    }) {
+        eprintln!("Couldn't vibrate: {e}");
+    }
+}
