@@ -271,17 +271,31 @@ pub fn orientation() -> isize {
 }
 
 thread_local! {
-    static HAPTIC: std::cell::OnceCell<objc2::rc::Retained<objc2_ui_kit::UIImpactFeedbackGenerator>> = const { std::cell::OnceCell::new() };
+    static IMPACTS: std::cell::RefCell<Vec<(objc2_ui_kit::UIImpactFeedbackStyle, objc2::rc::Retained<objc2_ui_kit::UIImpactFeedbackGenerator>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TICKS: std::cell::OnceCell<objc2::rc::Retained<objc2_ui_kit::UISelectionFeedbackGenerator>> = const { std::cell::OnceCell::new() };
 }
 
-pub fn pick_up_haptic() {
+pub fn haptic(kind: super::Haptic) {
+    use objc2_ui_kit::{UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UISelectionFeedbackGenerator};
     let Some(mtm) = MainThreadMarker::new() else { return };
-    HAPTIC.with(|haptic| {
-        let generator = haptic.get_or_init(|| {
+    let style = match kind {
+        super::Haptic::Tick => {
+            // Kept, as UIKit expects, rather than made for each tick
+            TICKS.with(|t| t.get_or_init(|| UISelectionFeedbackGenerator::init(mtm.alloc())).selectionChanged());
+            return;
+        }
+        super::Haptic::PickUp => UIImpactFeedbackStyle::Medium,
+        super::Haptic::Limit => UIImpactFeedbackStyle::Light,
+    };
+    IMPACTS.with(|impacts| {
+        let mut impacts = impacts.borrow_mut();
+        if !impacts.iter().any(|(s, _)| *s == style) {
             // The newer way needs a view, and this is fine for a whole-window app
             #[allow(deprecated)]
-            objc2_ui_kit::UIImpactFeedbackGenerator::initWithStyle(mtm.alloc(), objc2_ui_kit::UIImpactFeedbackStyle::Medium)
-        });
-        generator.impactOccurred();
+            impacts.push((style, UIImpactFeedbackGenerator::initWithStyle(mtm.alloc(), style)));
+        }
+        if let Some((_, generator)) = impacts.iter().find(|(s, _)| *s == style) {
+            generator.impactOccurred();
+        }
     });
 }

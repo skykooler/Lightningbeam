@@ -3408,6 +3408,7 @@ pub struct StagePane {
     // Camera state
     pan_offset: egui::Vec2,
     zoom: f32,
+    zoom_limit: crate::system::LimitBump,
     // Whether the initial view has been centered (on first render with a known rect)
     needs_initial_center: bool,
     // Interaction state
@@ -4204,6 +4205,7 @@ impl StagePane {
         Self {
             pan_offset: egui::Vec2::ZERO,
             zoom: 1.0,
+            zoom_limit: Default::default(),
             needs_initial_center: true,
             is_panning: false,
             last_pan_pos: None,
@@ -13182,6 +13184,8 @@ impl StagePane {
                     .unwrap_or(mouse_canvas_pos);
                 self.apply_zoom_at_point(zoom_factor - 1.0, center);
             }
+            let (at_most, at_least) = (self.zoom >= 10.0, self.zoom <= 0.1);
+            self.zoom_limit.update(ui, (at_most && zoom_factor > 1.0) || (at_least && zoom_factor < 1.0), at_most || at_least);
 
             // Plain scrolling pans
             self.pan_offset += super::scroll_pan_delta(ui);

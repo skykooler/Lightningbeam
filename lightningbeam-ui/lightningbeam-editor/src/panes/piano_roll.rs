@@ -182,6 +182,9 @@ pub struct PianoRollPane {
     // Manual long-press detection for the vertical roll (works with mouse-hold and touch): time the
     // press started, and where. `None` = disarmed (no fresh press, or the press became a pan).
     lp_press_time: Option<f64>,
+    /// Where moved notes last snapped to, and how far in pitch, to tick when that changes
+    last_drag_tick: Option<(f64, i32)>,
+    zoom_limit: crate::system::LimitBump,
     lp_press_pos: egui::Pos2,
     // When the long-press landed on an existing note, we resize it instead of creating: its index in
     // the resolved-note list and its original duration (to compute the resize delta on commit).
@@ -227,6 +230,8 @@ impl PianoRollPane {
             snap_user_changed: false,
             keyboard: super::virtual_piano::VirtualPianoPane::new(),
             lp_press_time: None,
+            last_drag_tick: None,
+            zoom_limit: Default::default(),
             lp_press_pos: egui::Pos2::ZERO,
             editing_index: None,
             editing_orig_dur: 0.0,
@@ -256,6 +261,11 @@ impl PianoRollPane {
         let x = self.beat_to_x(start, grid_rect);
         let w = (self.beat_to_x(start + duration, grid_rect) - x).max(2.0);
         Rect::from_min_size(pos2(x, self.note_to_y(note, grid_rect)), vec2(w, self.note_height - 2.0))
+    }
+
+    fn bump_at_zoom_limit(&mut self, ui: &egui::Ui, zoom_factor: f32) {
+        let (at_most, at_least) = (self.pixels_per_second >= 2000.0, self.pixels_per_second <= 20.0);
+        self.zoom_limit.update(ui, (at_most && zoom_factor > 1.0) || (at_least && zoom_factor < 1.0), at_most || at_least);
     }
 
     fn apply_zoom_at_point(&mut self, zoom_delta: f32, mouse_x: f32, grid_rect: Rect) {
@@ -895,6 +905,7 @@ impl PianoRollPane {
                         self.lp_press_time = None; // became a pan → suppress for this press
                     } else if now - t0 >= LONG_PRESS_SECS {
                         self.lp_press_time = None;
+                        crate::system::haptic(crate::system::Haptic::PickUp);
                         let pos = self.lp_press_pos;
                         if let Some(clip_id) = self.selected_clip_id {
                             if let Some(&(_, timeline_start, trim_start, clip_dur, _)) =
@@ -1046,6 +1057,9 @@ impl PianoRollPane {
             ui.painter().rect_filled(r.shrink2(vec2(2.0, 4.0)), 6.0, crate::theme::color(ui.ctx(), bg));
             let color = if enabled { text } else { text.gamma_multiply(0.35) };
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon, icons::font(14.0), color);
+            if resp.clicked() && !enabled {
+                crate::system::haptic(crate::system::Haptic::Limit);
+            }
             if enabled && resp.clicked() {
                 *shared.keyboard_octave += step;
                 ui.ctx().request_repaint(); // the notes above were drawn for the old octave
@@ -1577,6 +1591,7 @@ impl PianoRollPane {
         // Scroll/zoom handling
         if let Some(hover_pos) = response.hover_pos() {
             let zoom_factor = super::scroll_zoom_factor(ui);
+            self.bump_at_zoom_limit(ui, zoom_factor);
             if zoom_factor != 1.0 {
                 self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, grid_rect);
                 self.user_scrolled_since_play = true;
@@ -1744,6 +1759,7 @@ impl PianoRollPane {
             self.selected_note_indices.insert(note_idx);
             self.update_focus(shared);
 
+            self.last_drag_tick = None;
             self.drag_mode = Some(DragMode::MoveNotes {
                 start_time_offset: 0.0,
                 start_note_offset: 0,
@@ -1837,6 +1853,12 @@ impl PianoRollPane {
                 let dt = beat - self.drag_start_beat;
                 let dn = note as i32 - self.drag_start_note as i32;
                 self.drag_note_offsets = Some((dt, dn));
+                // A tick for each semitone, and each grid step if snapping
+                let step = if self.snap_value == SnapValue::None { 0.0 } else { snap_to_value(dt, self.snap_value) };
+                if self.last_drag_tick.is_some_and(|last| last != (step, dn)) {
+                    crate::system::haptic(crate::system::Haptic::Tick);
+                }
+                self.last_drag_tick = Some((step, dn));
 
                 // Re-strike preview when pitch changes during drag
                 if let Some(base_note) = self.preview_base_note {
@@ -2605,6 +2627,7 @@ impl PianoRollPane {
         }
         if let Some(hover_pos) = response.hover_pos() {
             let zoom_factor = super::scroll_zoom_factor(ui);
+            self.bump_at_zoom_limit(ui, zoom_factor);
             if zoom_factor != 1.0 {
                 self.apply_zoom_at_point(zoom_factor - 1.0, hover_pos.x, view_rect);
                 self.user_scrolled_since_play = true;

@@ -277,6 +277,7 @@ impl NodeGraphPane {
                 Do::Ungroup(id) => self.ungroup(id, shared),
                 Do::EditScript(id) => *shared.script_to_edit = Some(id),
                 Do::Grab(tile) => {
+                    crate::system::haptic(crate::system::Haptic::PickUp);
                     let tile = &shown.tiles[tile];
                     self.let_go();
                     self.mobile.held = Some(Held {

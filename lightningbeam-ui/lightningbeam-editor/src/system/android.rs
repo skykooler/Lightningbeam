@@ -394,9 +394,15 @@ extern "system" fn Java_com_lightningbeam_editor_MainActivity_onScreen(
     });
 }
 
-pub fn pick_up_haptic() {
+pub fn haptic(kind: super::Haptic) {
+    // As MainActivity.haptic numbers them
+    let kind = match kind {
+        super::Haptic::PickUp => 0,
+        super::Haptic::Tick => 1,
+        super::Haptic::Limit => 2,
+    };
     if let Err(e) = with_activity(|env, activity| {
-        env.call_method(activity, "pickUpHaptic", "()V", &[])?;
+        env.call_method(activity, "haptic", "(I)V", &[kind.into()])?;
         Ok(())
     }) {
         eprintln!("Couldn't vibrate: {e}");

@@ -309,9 +309,15 @@ public class MainActivity extends GameActivity {
     /** In system/android.rs */
     private static native void onScreen(boolean shown);
 
-    /** A short vibration, as when a long press picks something up. Follows the system's touch vibration setting. */
-    void pickUpHaptic() {
-        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
+    /**
+     * A short vibration: 0 when a long press picks something up, 1 when a drag snaps to the next place,
+     * 2 when a gesture runs into a limit. Follows the system's touch vibration setting.
+     */
+    void haptic(int kind) {
+        int feedback = kind == 0 ? HapticFeedbackConstants.LONG_PRESS
+                : kind == 1 ? HapticFeedbackConstants.CLOCK_TICK
+                : HapticFeedbackConstants.CONTEXT_CLICK;
+        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(feedback));
     }
 
     @Override

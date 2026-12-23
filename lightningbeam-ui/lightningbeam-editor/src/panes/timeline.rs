@@ -608,6 +608,10 @@ pub struct TimelinePane {
     mobile: bool,
     /// Where a clip was long-pressed, while that finger stays down: moving it then moves the clip
     lifted: Option<egui::Pos2>,
+    /// Where a moved clip last snapped to, to tick when that changes
+    last_snap: Option<Beats>,
+    zoom_limit: crate::system::LimitBump,
+    start_limit: crate::system::LimitBump,
     /// The menu for a long press, shown when the finger lifts unless it moved first, to drag or pan
     held_menu: Option<crate::panes::MobileContextMenu>,
 
@@ -1067,6 +1071,9 @@ impl TimelinePane {
             mobile: false,
             lifted: None,
             held_menu: None,
+            last_snap: None,
+            zoom_limit: Default::default(),
+            start_limit: Default::default(),
             clip_drag_state: None,
             drag_offset: 0.0,
             drag_anchor_start: 0.0,
@@ -5752,6 +5759,18 @@ impl TimelinePane {
             if self.clip_drag_state.is_some() && dragging {
                 let time_delta = drag_delta.x / self.pixels_per_second;
                 self.drag_offset += time_delta as f64;
+                // A tick for each grid step a moved clip snaps to
+                if self.clip_drag_state == Some(ClipDragType::Move) {
+                    let tempo_map = document.tempo_map();
+                    let snaps = self.quantize_grid_size(tempo_map, &document.time_signature, document.framerate, SNAP_PX_FINE).is_some();
+                    let snap = self.snapped_move_offset(tempo_map, &document.time_signature, document.framerate);
+                    if snaps && self.last_snap.is_some_and(|last| last != snap) {
+                        crate::system::haptic(crate::system::Haptic::Tick);
+                    }
+                    self.last_snap = Some(snap);
+                }
+            } else if self.clip_drag_state.is_none() {
+                self.last_snap = None;
             }
 
             // End drag - create action based on drag type
@@ -6321,6 +6340,9 @@ impl TimelinePane {
                     .unwrap_or(mouse_x);
                 self.apply_zoom_at_point(zoom_factor - 1.0, center_x);
             }
+            let at_most = self.pixels_per_second >= MAX_PIXELS_PER_SECOND;
+            let at_least = self.pixels_per_second <= MIN_PIXELS_PER_SECOND;
+            self.zoom_limit.update(ui, (at_most && zoom_factor > 1.0) || (at_least && zoom_factor < 1.0), at_most || at_least);
         }
 
         // Plain scrolling pans
@@ -6344,7 +6366,9 @@ impl TimelinePane {
 
                     // Horizontal pan: timeline
                     let delta_time = delta.x / self.pixels_per_second;
-                    self.viewport_start_time = (self.viewport_start_time - delta_time as f64).max(0.0);
+                    let wanted = self.viewport_start_time - delta_time as f64;
+                    self.viewport_start_time = wanted.max(0.0);
+                    self.start_limit.update(ui, wanted < 0.0, self.viewport_start_time <= 0.0);
 
                     // Vertical pan: layers (clamped to content bounds)
                     self.viewport_scroll_y = (self.viewport_scroll_y - delta.y).clamp(0.0, max_scroll_y);
@@ -7256,7 +7280,7 @@ impl PaneRenderer for TimelinePane {
                 } else if now - t0 >= 0.4 {
                     self.lp_time = None;
                     long_press = Some(self.lp_pos);
-                    crate::system::pick_up_haptic();
+                    crate::system::haptic(crate::system::Haptic::PickUp);
                     // The clips were drawn before this was noticed, so draw them again picked up
                     ui.ctx().request_repaint();
                 } else {

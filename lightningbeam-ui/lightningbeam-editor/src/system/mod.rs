@@ -44,12 +44,37 @@ pub fn init(cc: &eframe::CreationContext) {
     android::set_up_keyboard();
 }
 
-/// A short tap from the vibration motor, for when a long press picks something up. Phones only.
-pub fn pick_up_haptic() {
+/// Kinds of short vibration. Phones only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Haptic {
+    /// A long press picked something up
+    PickUp,
+    /// Something being dragged moved to the next place it snaps to
+    Tick,
+    /// A gesture ran into a limit, so it does nothing more
+    Limit,
+}
+
+pub fn haptic(kind: Haptic) {
     #[cfg(target_os = "ios")]
-    ios::pick_up_haptic();
+    ios::haptic(kind);
     #[cfg(target_os = "android")]
-    android::pick_up_haptic();
+    android::haptic(kind);
+    let _ = kind;
+}
+
+/// Bumps once when a gesture pushes past a limit, and again only after it lets go or moves away
+#[derive(Default)]
+pub struct LimitBump(bool);
+
+impl LimitBump {
+    /// `pushed`: asked to go past the limit this frame. `at`: whether it's at the limit now.
+    pub fn update(&mut self, ui: &eframe::egui::Ui, pushed: bool, at: bool) {
+        if pushed && !self.0 {
+            haptic(Haptic::Limit);
+        }
+        self.0 = (self.0 || pushed) && at && ui.input(|i| i.pointer.any_down() || i.any_touches());
+    }
 }
 
 /// Draw a frame even if egui is idle
