@@ -1,8 +1,8 @@
 {
   "metadata": {
     "name": "Drum Kit",
-    "description": "Acoustic drum kit (Salamander) \u2014 GM-compatible MIDI mapping",
-    "author": "Salamander Drumkit (Public Domain)",
+    "description": "Acoustic drum kit (Salamander, with hand clap, tambourine and vibraslap from VCSL and a china cymbal from Big Rusty Drums) \u2014 GM-compatible MIDI mapping",
+    "author": "Salamander Drumkit, Versilian Community Sample Library, Karoryfer Big Rusty Drums (all public domain)",
     "version": 1,
     "tags": [
       "drums",
@@ -126,6 +126,14 @@
             "velocity_max": 127,
             "key_min": 38,
             "key_max": 38
+          },
+          {
+            "file_path": "samples/handClap_f.mp3",
+            "root_key": 39,
+            "velocity_min": 0,
+            "velocity_max": 127,
+            "key_min": 39,
+            "key_max": 39
           },
           {
             "file_path": "samples/snareOFF_p.mp3",
@@ -368,12 +376,52 @@
             "key_max": 51
           },
           {
+            "file_path": "samples/china_p.mp3",
+            "root_key": 52,
+            "velocity_min": 0,
+            "velocity_max": 41,
+            "key_min": 52,
+            "key_max": 52
+          },
+          {
+            "file_path": "samples/china_mp.mp3",
+            "root_key": 52,
+            "velocity_min": 42,
+            "velocity_max": 83,
+            "key_min": 52,
+            "key_max": 52
+          },
+          {
+            "file_path": "samples/china_ff.mp3",
+            "root_key": 52,
+            "velocity_min": 84,
+            "velocity_max": 127,
+            "key_min": 52,
+            "key_max": 52
+          },
+          {
             "file_path": "samples/ride1Bell_f.mp3",
             "root_key": 53,
             "velocity_min": 0,
             "velocity_max": 127,
             "key_min": 53,
             "key_max": 53
+          },
+          {
+            "file_path": "samples/tambourine_p.mp3",
+            "root_key": 54,
+            "velocity_min": 0,
+            "velocity_max": 63,
+            "key_min": 54,
+            "key_max": 54
+          },
+          {
+            "file_path": "samples/tambourine_f.mp3",
+            "root_key": 54,
+            "velocity_min": 64,
+            "velocity_max": 127,
+            "key_min": 54,
+            "key_max": 54
           },
           {
             "file_path": "samples/splash1_p.mp3",
@@ -430,6 +478,14 @@
             "velocity_max": 127,
             "key_min": 57,
             "key_max": 57
+          },
+          {
+            "file_path": "samples/vibraslap_f.mp3",
+            "root_key": 58,
+            "velocity_min": 0,
+            "velocity_max": 127,
+            "key_min": 58,
+            "key_max": 58
           },
           {
             "file_path": "samples/ride1_mp.mp3",
