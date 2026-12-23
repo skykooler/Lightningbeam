@@ -532,8 +532,9 @@ pub fn render(
 
     // Landscape: the instrument's Keys/Notes switch and octave buttons sit in its header, as the
     // pane has little height to spare. After the header's own interactions, so they win presses.
-    if !rc.shared.is_portrait && state.drag.is_none() {
-        for (slot, brect) in &rest_bands {
+    // Drawn where the header is drawn, so they move with it.
+    if !rc.shared.is_portrait {
+        for (slot, brect) in &draw_layout {
             if STACK[*slot] == StackPane::PianoRoll && brect.height() >= header_h {
                 let hr = egui::Rect::from_min_size(brect.min, egui::vec2(brect.width(), header_h));
                 piano_header_controls(ui, hr, rc);
@@ -750,8 +751,17 @@ fn handle_interactions(
                     d.offset += resp.drag_delta().y;
                 }
             }
+            // A tick each time letting go would land somewhere else
+            if let Some(d) = state.drag.filter(|d| d.handle == handle) {
+                let landing = landing(d, state, content_area, trigger, now, max);
+                if state.drag_landing.is_some_and(|last| last != landing) {
+                    crate::system::haptic(crate::system::Haptic::Tick);
+                }
+                state.drag_landing = Some(landing);
+            }
         }
         if resp.drag_stopped() {
+            state.drag_landing = None;
             if let Some(d) = state.drag.take() {
                 commit_drag(d, state, content_area, trigger, now, max);
             }
@@ -760,6 +770,20 @@ fn handle_interactions(
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
     }
+}
+
+/// Where letting go of a drag now would end up: tried, then undone
+fn landing(d: StackDrag, state: &mut MobileState, content_area: egui::Rect, trigger: f32, now: f64, max: usize) -> super::Landing {
+    let saved = (state.window_top, state.window_count, state.weights, state.anim, state.layout_history.clone(), state.show_instruments, state.drag);
+    commit_drag(d, state, content_area, trigger, now, max);
+    let (top, count, weights) = match state.anim {
+        Some(a) => (a.to_top, a.to_count, a.to_w),
+        None => (state.window_top, state.window_count, state.weights),
+    };
+    let total: f32 = weights[..count.min(3)].iter().sum::<f32>().max(f32::EPSILON);
+    let shares = std::array::from_fn(|i| if i < count { (weights[i] / total * 100.0).round() as i32 } else { 0 });
+    (state.window_top, state.window_count, state.weights, state.anim, state.layout_history, state.show_instruments, state.drag) = saved;
+    (top, count, shares)
 }
 
 fn commit_drag(d: StackDrag, state: &mut MobileState, content_area: egui::Rect, trigger: f32, now: f64, max: usize) {

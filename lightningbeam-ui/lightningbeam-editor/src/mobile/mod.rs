@@ -218,6 +218,9 @@ pub struct StackLayout {
     pub show_instruments: bool,
 }
 
+/// The panes a stack drag would end with: top, count, and their heights in hundredths
+pub type Landing = (usize, usize, [i32; 3]);
+
 /// Persistent mobile-shell state, cached on `EditorApp`.
 pub struct MobileState {
     /// Index into `STACK` of the topmost visible pane.
@@ -261,6 +264,8 @@ pub struct MobileState {
     pub palette_query: String,
     /// Active handle drag (transient).
     pub drag: Option<StackDrag>,
+    /// Where the active drag would land if let go, to tick when that changes
+    pub drag_landing: Option<Landing>,
     /// The layouts to go back to with a fullscreen pane's restore button, the last one first to be restored.
     /// Emptied when the user drags to other panes.
     pub layout_history: Vec<StackLayout>,
@@ -291,6 +296,7 @@ impl Default for MobileState {
             palette_open: false,
             palette_query: String::new(),
             drag: None,
+            drag_landing: None,
             layout_history: Vec::new(),
             anim: None,
         }
