@@ -30,6 +30,7 @@ pub use command::types::AutomationKeyframeData;
 pub use io::{load_midi_file, AudioFile, WaveformChunk, WaveformChunkKey, WaveformPeak, WavWriter};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::{Arc, Mutex};
 
 /// Trait for emitting audio events to external systems (UI, logging, etc.)
 /// This allows the DAW backend to remain framework-agnostic
@@ -73,6 +74,23 @@ impl OutputStream {
             .map_err(|e| format!("Failed to build output stream: {e:?}"))?;
         stream.play().map_err(|e| e.to_string())?;
         Ok(Self::Cpal(stream))
+    }
+
+    /// Stop asking for sound, which also keeps the audio engine from doing anything, until `resume`
+    pub fn pause(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.pause().map_err(|e| e.to_string()),
+            #[cfg(windows)]
+            Self::LowLatency(_) => Ok(()),
+        }
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.play().map_err(|e| e.to_string()),
+            #[cfg(windows)]
+            Self::LowLatency(_) => Ok(()),
+        }
     }
 
     /// Start again after the system stopped it, as iOS does during phone calls. On iOS,
@@ -347,7 +365,7 @@ impl AudioSystem {
     /// Returns `None` if called a second time.
     pub fn take_input_opener(&mut self) -> Option<InputStreamOpener> {
         self.input_tx.take().map(|tx| InputStreamOpener {
-            input_tx:    tx,
+            input_tx:    Arc::new(Mutex::new(Some(tx))),
             sample_rate: self.sample_rate,
             channels:    self.channels,
         })
@@ -375,9 +393,30 @@ impl AudioSystem {
 /// when the user selects an audio input track; store the returned
 /// `cpal::Stream` to keep it alive (dropping it stops the stream).
 pub struct InputStreamOpener {
-    input_tx:    rtrb::Producer<f32>,
+    /// `None` while a stream is open
+    input_tx:    Arc<Mutex<Option<rtrb::Producer<f32>>>>,
     sample_rate: u32,
     channels:    u32,
+}
+
+/// Lets an open stream send samples, and goes back to the opener when the stream is dropped
+struct LentInput {
+    tx:   Option<rtrb::Producer<f32>>,
+    home: Arc<Mutex<Option<rtrb::Producer<f32>>>>,
+}
+
+impl LentInput {
+    fn push(&mut self, sample: f32) {
+        if let Some(tx) = &mut self.tx {
+            let _ = tx.push(sample);
+        }
+    }
+}
+
+impl Drop for LentInput {
+    fn drop(&mut self) {
+        *self.home.lock().unwrap_or_else(|e| e.into_inner()) = self.tx.take();
+    }
 }
 
 impl InputStreamOpener {
@@ -386,7 +425,9 @@ impl InputStreamOpener {
     /// Uses the same `buffer_size` as the output stream so ALSA wakes up at
     /// the same rate (~187/s at 256 frames) rather than the ~750/s it defaults
     /// to with 64-frame buffers.
-    pub fn open(mut self, buffer_size: u32) -> Result<cpal::Stream, String> {
+    ///
+    /// Can be opened again once the stream is dropped.
+    pub fn open(&self, buffer_size: u32) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host.default_input_device()
             .ok_or("No input device available")?;
@@ -403,6 +444,8 @@ impl InputStreamOpener {
         let in_ch   = cfg.channels as u32;
         let out_rate = self.sample_rate;
         let out_ch   = self.channels;
+        let tx = self.input_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut input = LentInput { tx: Some(tx.ok_or("The input is already open")?), home: self.input_tx.clone() };
         let needs_resample = in_rate != out_rate || in_ch != out_ch;
 
         if needs_resample {
@@ -414,7 +457,7 @@ impl InputStreamOpener {
             &cfg,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 if !needs_resample {
-                    for &s in data { let _ = self.input_tx.push(s); }
+                    for &s in data { input.push(s); }
                 } else {
                     let ic  = in_ch as usize;
                     let oc  = out_ch as usize;
@@ -429,7 +472,7 @@ impl InputStreamOpener {
                             let ich = ch.min(ic - 1);
                             let s0 = data.get(si * ic + ich).copied().unwrap_or(0.0);
                             let s1 = data.get((si + 1) * ic + ich).copied().unwrap_or(s0);
-                            let _ = self.input_tx.push(s0 + f * (s1 - s0));
+                            input.push(s0 + f * (s1 - s0));
                         }
                     }
                 }

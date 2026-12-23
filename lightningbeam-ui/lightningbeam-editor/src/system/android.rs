@@ -1,5 +1,5 @@
 use super::text_bridge::{difference, replace_selection, Field};
-use super::{MicrophoneAccess, KEYBOARD_HEIGHT, SUSPENDING};
+use super::{MicrophoneAccess, KEYBOARD_HEIGHT, SUSPENDED, SUSPENDING, UNFINISHED_WORK};
 use eframe::egui;
 use lightningbeam_core::android::{with_activity, Access, Permission};
 use std::cell::{Cell, RefCell};
@@ -320,4 +320,76 @@ extern "system" fn Java_com_lightningbeam_editor_MainActivity_pageFailed(_env: j
         closed.store(true, Relaxed);
     }
     super::request_repaint();
+}
+
+struct Sound {
+    controller: Arc<Mutex<daw_backend::EngineController>>,
+    output: Arc<daw_backend::OutputStream>,
+}
+
+static SOUND: OnceLock<Sound> = OnceLock::new();
+static MICROPHONE: Mutex<Option<cpal::Stream>> = Mutex::new(None);
+
+/// The open microphone stream. It lives here rather than in the app, so it can be closed when we leave the
+/// screen: Android keeps showing that it's in use otherwise
+pub fn microphone() -> std::sync::MutexGuard<'static, Option<cpal::Stream>> {
+    MICROPHONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+static ON_SCREEN: Mutex<bool> = Mutex::new(true);
+
+fn on_screen() -> std::sync::MutexGuard<'static, bool> {
+    ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Android lets apps play on after they've left the screen, though we can't be controlled there. So stop
+/// playing and recording then.
+pub fn stop_sound_off_screen(
+    controller: Arc<Mutex<daw_backend::EngineController>>,
+    output: Arc<daw_backend::OutputStream>,
+) {
+    let _ = SOUND.set(Sound { controller, output });
+}
+
+fn leave_screen(sound: &Sound) {
+    {
+        let mut controller = sound.controller.lock().unwrap_or_else(|e| e.into_inner());
+        controller.stop_recording();
+        controller.pause();
+    }
+    microphone().take();
+    SUSPENDED.store(true, Relaxed);
+    // Saving needs the audio engine, which only works while there's an output
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if *on_screen() || UNFINISHED_WORK.load(Relaxed) == 0 {
+            return;
+        }
+    }
+}
+
+#[no_mangle]
+extern "system" fn Java_com_lightningbeam_editor_MainActivity_onScreen(
+    _env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    shown: jni::sys::jboolean,
+) {
+    let shown = shown != 0;
+    let was_shown = std::mem::replace(&mut *on_screen(), shown);
+    let Some(sound) = SOUND.get().filter(|_| was_shown != shown) else { return };
+    // Not on Android's UI thread, as this can wait for others
+    std::thread::spawn(move || {
+        if !shown {
+            leave_screen(sound);
+        }
+        // Held until it's done, so that leaving and coming back quickly ends up right
+        let now = on_screen();
+        let changed = match (shown, *now) {
+            (true, true) => sound.output.resume(),
+            (false, false) => sound.output.pause(),
+            _ => Ok(()),
+        };
+        if let Err(e) = changed {
+            eprintln!("Couldn't pause or resume the sound: {e}");
+        }
+    });
 }

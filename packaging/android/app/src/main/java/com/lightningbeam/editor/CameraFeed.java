@@ -27,7 +27,9 @@ final class CameraFeed {
 
     private final Activity activity;
     private final CameraManager manager;
-    // Everything below is only used on this thread
+    /** Pictures have their own thread, as they'd hold up stopping if they arrive faster than we can use them */
+    private final Handler pictures;
+    // Everything below is only used on this thread, but `send` reads some of it, so changing that needs the lock
     private final Handler handler;
     /** The camera to use while the app is on the screen, or null */
     private String wanted;
@@ -42,9 +44,14 @@ final class CameraFeed {
     CameraFeed(Activity activity) {
         this.activity = activity;
         manager = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
-        HandlerThread thread = new HandlerThread("camera");
+        handler = thread("camera");
+        pictures = thread("camera pictures");
+    }
+
+    private static Handler thread(String name) {
+        HandlerThread thread = new HandlerThread(name);
         thread.start();
-        handler = new Handler(thread.getLooper());
+        return new Handler(thread.getLooper());
     }
 
     /** The main camera on each side and any that are plugged in, front first, as lines of ID, tab and name */
@@ -100,9 +107,11 @@ final class CameraFeed {
             camera.close();
             camera = null;
         }
-        if (reader != null) {
-            reader.close();
-            reader = null;
+        synchronized (this) {
+            if (reader != null) {
+                reader.close();
+                reader = null;
+            }
         }
     }
 
@@ -122,8 +131,6 @@ final class CameraFeed {
             CameraCharacteristics about = manager.getCameraCharacteristics(wanted);
             Integer turn = about.get(CameraCharacteristics.SENSOR_ORIENTATION);
             Integer facing = about.get(CameraCharacteristics.LENS_FACING);
-            sensorTurn = turn == null ? 0 : turn;
-            front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
             Size size = null;
             for (Size s : about.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     .getOutputSizes(ImageFormat.YUV_420_888)) {
@@ -131,8 +138,12 @@ final class CameraFeed {
                     size = s;
                 }
             }
-            reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 3);
-            reader.setOnImageAvailableListener(this::send, handler);
+            synchronized (this) {
+                sensorTurn = turn == null ? 0 : turn;
+                front = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+                reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.YUV_420_888, 3);
+                reader.setOnImageAvailableListener(this::send, pictures);
+            }
             Surface surface = reader.getSurface();
             manager.openCamera(wanted, new CameraDevice.StateCallback() {
                 @Override
@@ -202,7 +213,7 @@ final class CameraFeed {
         }, handler);
     }
 
-    private void send(ImageReader from) {
+    private synchronized void send(ImageReader from) {
         if (from != reader) {
             return;
         }

@@ -72,7 +72,11 @@ pub fn run(
                     let rgba_data = Arc::new(rgba);
                     let _ = frame_tx.try_send(CaptureFrame { rgba_data: rgba_data.clone(), width, height, timestamp });
                     if let Some((recorder, w, h)) = &mut recorder {
-                        if (*w, *h) == (width, height) {
+                        // Android takes the camera away while the app is off the screen, which ends the recording
+                        let ended = cfg!(target_os = "android")
+                            && recorder.first_timestamp.is_some()
+                            && timestamp - recorder.last_timestamp > 1.0;
+                        if (*w, *h) == (width, height) && !ended {
                             if let Err(e) = recorder.encode_rgba(&rgba_data, width, height, timestamp) {
                                 eprintln!("[webcam] recording encode error: {e}");
                             }

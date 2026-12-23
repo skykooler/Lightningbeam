@@ -305,15 +305,20 @@ public class MainActivity extends GameActivity {
         camera.close();
     }
 
+    /** In system/android.rs */
+    private static native void onScreen(boolean shown);
+
     @Override
     protected void onStart() {
         super.onStart();
+        onScreen(true);
         camera.setOnScreen(true);
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        onScreen(false);
         camera.setOnScreen(false);
     }
 
