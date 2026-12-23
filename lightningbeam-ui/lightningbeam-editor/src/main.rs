@@ -1423,6 +1423,7 @@ struct EditorApp {
     keyboard_octave: i8,
     /// Shared horizontal keyboard pan (px) for the mobile keyboard + roll.
     keyboard_pan_x: f32,
+    piano_shows_keys: bool,
     /// Mobile: request to open the instrument Preset Browser (set by the music pane header).
     open_instrument_browser: bool,
     /// Mobile: request to toggle recording (set by the music pane REC button).
@@ -1902,6 +1903,7 @@ impl EditorApp {
             mobile_add: None,
             keyboard_octave: 0,
             keyboard_pan_x: 0.0,
+            piano_shows_keys: false,
             open_instrument_browser: false,
             pending_record_toggle: false,
             icon_cache: IconCache::new(),
@@ -9312,6 +9314,7 @@ impl EditorApp {
                     is_portrait: true, // set by the mobile shell from the available rect
                     keyboard_octave: &mut self.keyboard_octave,
                     keyboard_pan_x: &mut self.keyboard_pan_x,
+                    piano_shows_keys: &mut self.piano_shows_keys,
                     instrument_show_roll: false,
                     open_instrument_browser: &mut self.open_instrument_browser,
                     pending_record_toggle: &mut self.pending_record_toggle,

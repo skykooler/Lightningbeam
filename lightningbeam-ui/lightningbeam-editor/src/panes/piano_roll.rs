@@ -179,8 +179,6 @@ pub struct PianoRollPane {
     // Mobile portrait "Synthesia" mode: the playable keyboard is drawn as a strip at the bottom of
     // this pane (one unified surface), reusing the Virtual Piano's rendering + MIDI logic.
     keyboard: super::virtual_piano::VirtualPianoPane,
-    // Landscape mobile: the Keys/Notes toggle — true shows the full keyboard, false the roll.
-    landscape_keys: bool,
     // Manual long-press detection for the vertical roll (works with mouse-hold and touch): time the
     // press started, and where. `None` = disarmed (no fresh press, or the press became a pan).
     lp_press_time: Option<f64>,
@@ -228,7 +226,6 @@ impl PianoRollPane {
             last_snap_selection: HashSet::new(),
             snap_user_changed: false,
             keyboard: super::virtual_piano::VirtualPianoPane::new(),
-            landscape_keys: false,
             lp_press_time: None,
             lp_press_pos: egui::Pos2::ZERO,
             editing_index: None,
@@ -463,7 +460,7 @@ fn detect_snap(notes: &[&ResolvedNote]) -> SnapValue {
 }
 
 /// Width of the mobile octave buttons and the octave between them
-const OCTAVE_BUTTONS_W: f32 = 92.0;
+pub const OCTAVE_BUTTONS_W: f32 = 92.0;
 
 impl PianoRollPane {
 
@@ -474,18 +471,10 @@ impl PianoRollPane {
         path: &NodePath,
         shared: &mut SharedPaneState,
     ) {
-        // Landscape mobile: a Keys/Notes toggle bar switches this pane between the full keyboard and
-        // the conventional piano roll. (Portrait uses the keyboard-primary "Synthesia" view below.)
-        let mut rect = rect;
+        // Landscape mobile: the pane's header switches it between the full keyboard and the
+        // conventional piano roll. (Portrait uses the keyboard-primary "Synthesia" view below.)
         if shared.is_mobile && !shared.is_portrait {
-            // Clamp the bar height so a very short pane can't invert the remaining content rect.
-            let bar_h = 30.0_f32.min(rect.height());
-            let bar = Rect::from_min_max(rect.min, pos2(rect.right(), rect.min.y + bar_h));
-            rect = Rect::from_min_max(pos2(rect.left(), bar.bottom()), rect.max);
-            self.render_keys_notes_toggle(ui, bar, shared);
-            if self.landscape_keys {
-                let octave = Rect::from_min_max(pos2(bar.right() - 8.0 - OCTAVE_BUTTONS_W, bar.top()), pos2(bar.right() - 8.0, bar.bottom()));
-                self.render_octave_buttons(ui, octave, bar, shared);
+            if *shared.piano_shows_keys {
                 let kb_path: NodePath = Vec::new();
                 self.keyboard.render_content(ui, rect, &kb_path, shared);
                 return;
@@ -1006,7 +995,7 @@ impl PianoRollPane {
         let rec = Rect::from_min_max(pos2(rect.right() - 64.0, rect.top() + 4.0), pos2(rect.right() - 8.0, rect.bottom() - 4.0));
         let pre = Rect::from_min_max(pos2(rec.left() - 72.0, rect.top() + 4.0), pos2(rec.left() - 8.0, rect.bottom() - 4.0));
         let octave = Rect::from_min_max(pos2(pre.left() - 8.0 - OCTAVE_BUTTONS_W, rect.top()), pos2(pre.left() - 8.0, rect.bottom()));
-        self.render_octave_buttons(ui, octave, rect, shared);
+        Self::render_octave_buttons(ui, octave, rect, shared);
 
         let name_left = pos2(rect.left() + 12.0, rect.center().y);
         let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(14.0), crate::theme::color(ui.ctx(), name_color));
@@ -1040,7 +1029,7 @@ impl PianoRollPane {
     }
 
     /// Mobile: − and + around the octave in the middle of the keys, which are as wide as `keys`
-    fn render_octave_buttons(&mut self, ui: &mut egui::Ui, rect: Rect, keys: Rect, shared: &mut SharedPaneState) {
+    pub fn render_octave_buttons(ui: &mut egui::Ui, rect: Rect, keys: Rect, shared: &mut SharedPaneState) {
         use crate::mobile::icons;
         let layout = super::keyboard_layout::KeyboardLayout::from_width(
             keys.left(), keys.width(), *shared.keyboard_octave, *shared.keyboard_pan_x,
@@ -1065,31 +1054,34 @@ impl PianoRollPane {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("C{octave}"), egui::FontId::proportional(12.0), text);
     }
 
-    /// Landscape Keys/Notes segmented toggle drawn in `bar` (updates `self.landscape_keys`).
-    fn render_keys_notes_toggle(&mut self, ui: &mut egui::Ui, bar: Rect, shared: &mut SharedPaneState) {
-        let painter = ui.painter_at(bar);
-        let bg = shared.theme.bg_color(&[".pane-header"], ui.ctx(), Color32::from_rgb(24, 24, 28));
-        painter.rect_filled(bar, 0.0, bg);
-        painter.line_segment(
-            [pos2(bar.left(), bar.bottom()), pos2(bar.right(), bar.bottom())],
-            Stroke::new(1.0, crate::theme::color(ui.ctx(), "divider")),
-        );
+    /// Whether the pane shows notes for an instrument, rather than a recording's spectrogram
+    pub fn shows_instrument(shared: &SharedPaneState) -> bool {
+        let document = shared.action_executor.document();
+        matches!(
+            shared.active_layer_id.and_then(|id| document.get_layer(&id)),
+            Some(AnyLayer::Audio(audio)) if audio.audio_layer_type == AudioLayerType::Midi
+        )
+    }
 
-        let seg_w = 74.0;
-        let x0 = bar.center().x - seg_w;
-        let keys_rect = Rect::from_min_size(pos2(x0, bar.top() + 4.0), vec2(seg_w, bar.height() - 8.0));
-        let notes_rect = Rect::from_min_size(pos2(x0 + seg_w, bar.top() + 4.0), vec2(seg_w, bar.height() - 8.0));
+    /// Landscape phones: the Keys/Notes switch in the instrument pane's header
+    pub fn render_keys_notes_toggle(ui: &mut egui::Ui, rect: Rect, shared: &mut SharedPaneState) {
+        let painter = ui.painter();
+        let seg_w = rect.width() / 2.0;
+        let keys_rect = Rect::from_min_size(rect.min, vec2(seg_w, rect.height()));
+        let notes_rect = Rect::from_min_size(pos2(rect.left() + seg_w, rect.top()), vec2(seg_w, rect.height()));
+        let was = *shared.piano_shows_keys;
         if ui.interact(keys_rect, ui.id().with("pr_kn_keys"), egui::Sense::click()).clicked() {
-            self.landscape_keys = true;
+            *shared.piano_shows_keys = true;
         }
         if ui.interact(notes_rect, ui.id().with("pr_kn_notes"), egui::Sense::click()).clicked() {
-            self.landscape_keys = false;
+            *shared.piano_shows_keys = false;
+        }
+        let keys = *shared.piano_shows_keys;
+        if keys != was {
+            ui.ctx().request_repaint(); // the pane below was drawn the old way
         }
         let accent = Color32::from_rgb(0x4a, 0xa3, 0xff);
-        for (r, label, on) in [
-            (keys_rect, "Keys", self.landscape_keys),
-            (notes_rect, "Notes", !self.landscape_keys),
-        ] {
+        for (r, label, on) in [(keys_rect, "Keys", keys), (notes_rect, "Notes", !keys)] {
             painter.rect_filled(r, 6.0, if on { accent } else { crate::theme::color(ui.ctx(), "control-bg") });
             painter.text(
                 r.center(),

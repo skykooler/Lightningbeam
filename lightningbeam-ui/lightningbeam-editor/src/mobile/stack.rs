@@ -529,6 +529,36 @@ pub fn render(
 
     // 3) Interactions on the resting header/footer rects (added last → they win the press).
     handle_interactions(ui, &rest_bands, content_area, footer_rect, trigger, now, state, max_panes, header_h);
+
+    // Landscape: the instrument's Keys/Notes switch and octave buttons sit in its header, as the
+    // pane has little height to spare. After the header's own interactions, so they win presses.
+    if !rc.shared.is_portrait && state.drag.is_none() {
+        for (slot, brect) in &rest_bands {
+            if STACK[*slot] == StackPane::PianoRoll && brect.height() >= header_h {
+                let hr = egui::Rect::from_min_size(brect.min, egui::vec2(brect.width(), header_h));
+                piano_header_controls(ui, hr, rc);
+            }
+        }
+    }
+}
+
+fn piano_header_controls(ui: &mut egui::Ui, hr: egui::Rect, rc: &mut RenderContext) {
+    use crate::panes::piano_roll::{PianoRollPane, OCTAVE_BUTTONS_W};
+    let title = ui.painter().layout_no_wrap(StackPane::PianoRoll.label(false).to_string(), egui::FontId::proportional(15.0), egui::Color32::WHITE);
+    let toggle_left = hr.left() + 32.0 + title.size().x + 16.0;
+    let toggle = egui::Rect::from_min_size(egui::pos2(toggle_left, hr.top() + 4.0), egui::vec2(120.0, hr.height() - 8.0));
+    let octave = egui::Rect::from_min_max(
+        egui::pos2(hr.right() - BTN_W - 8.0 - OCTAVE_BUTTONS_W, hr.top()),
+        egui::pos2(hr.right() - BTN_W - 8.0, hr.bottom()),
+    );
+    if toggle.right() + 8.0 > hr.right() - BTN_W || !PianoRollPane::shows_instrument(&rc.shared) {
+        return; // too narrow, or a recording's spectrogram
+    }
+    PianoRollPane::render_keys_notes_toggle(ui, toggle, &mut rc.shared);
+    if *rc.shared.piano_shows_keys && octave.left() > toggle.right() + 8.0 {
+        // The keys fill the pane's width, which the header shares
+        PianoRollPane::render_octave_buttons(ui, octave, hr, &mut rc.shared);
+    }
 }
 
 fn draw_header(ui: &egui::Ui, hr: egui::Rect, sp: StackPane, show_instruments: bool, fullscreen: bool, pal: &Palette) {
