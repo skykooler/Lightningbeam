@@ -249,6 +249,9 @@ pub struct MobileState {
     pub inspector_dismissed: bool,
     /// Cheap signature of the current selection, to detect when it changes (re-show the inspector).
     pub inspector_sel_sig: u64,
+    /// Whether the press under way is the one that dismissed the inspector, so its release
+    /// doesn't bring it back
+    pub inspector_dismissing_press: bool,
     /// Whether the tool settings are open. They take the inspector's place.
     pub tool_settings_open: bool,
     /// Whether the omnibutton radial tool menu is open.
@@ -288,6 +291,7 @@ impl Default for MobileState {
             inspector_anchor_y: 0.0,
             inspector_dismissed: false,
             inspector_sel_sig: 0,
+            inspector_dismissing_press: false,
             tool_settings_open: false,
             omni_open: false,
             omni_grid_open: false,
@@ -417,6 +421,20 @@ pub fn render_mobile_shell(
         state.inspector_dismissed = false;
         state.inspector_sel_sig = sel_sig;
     }
+    // Bars and buttons that never select anything, so tapping them neither hides nor reopens it
+    let off_canvas = |p: egui::Pos2, inspector: Option<egui::Rect>| {
+        transport_rect.contains(p)
+            || topbar_rect.contains(p)
+            || omni::buttons_rect(omni::area(region, inspector, landscape)).contains(p)
+    };
+    // A later tap reopens a dismissed inspector while something is still selected, such as a tap on
+    // the selected clip itself, which doesn't change the selection
+    if ui.input(|i| i.pointer.any_released()) {
+        let tapped = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+        if !std::mem::take(&mut state.inspector_dismissing_press) && tapped.is_some_and(|p| !off_canvas(p, None)) {
+            state.inspector_dismissed = false;
+        }
+    }
     if !active {
         state.inspector_visible = false;
         state.inspector_dismissed = false;
@@ -460,10 +478,10 @@ pub fn render_mobile_shell(
         let dismiss = pressed.is_some_and(|p| {
             // Its menus and color pickers can reach outside it
             let in_popup = ui.ctx().layer_id_at(p).is_some_and(|layer| layer != ui.layer_id());
-            let on_buttons = omni::buttons_rect(omni::area(region, Some(inspector_rect), landscape)).contains(p);
-            !inspector_rect.contains(p) && !transport_rect.contains(p) && !topbar_rect.contains(p) && !in_popup && !on_buttons
+            !inspector_rect.contains(p) && !off_canvas(p, Some(inspector_rect)) && !in_popup
         });
         if dismiss {
+            state.inspector_dismissing_press = true;
             state.inspector_visible = false;
             state.inspector_dismissed = active;
             state.tool_settings_open = false;

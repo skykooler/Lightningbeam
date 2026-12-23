@@ -6148,6 +6148,12 @@ impl TimelinePane {
                             selection.clear_clip_instances();
                             *focus = lightningbeam_core::selection::FocusSelection::Layers(vec![layer_id]);
                         }
+                    } else if !shift_held && pos.x >= content_rect.min.x {
+                        // Blank space below the tracks deselects clips
+                        selection.clear_clip_instances();
+                        if matches!(focus, lightningbeam_core::selection::FocusSelection::ClipInstances(_)) {
+                            *focus = lightningbeam_core::selection::FocusSelection::None;
+                        }
                     }
                 }
             }
