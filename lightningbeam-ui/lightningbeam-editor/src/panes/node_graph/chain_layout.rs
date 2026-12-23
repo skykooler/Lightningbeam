@@ -81,6 +81,8 @@ struct Graph<'a> {
     dropped: HashSet<usize>,
     /// Whether nodes that nothing feeds go just above where they're needed, rather than at the top
     late_sources: bool,
+    /// Whether anything comes into each tile
+    fed: Vec<bool>,
 }
 
 /// Lay out tiles in at least `width`, or more if they don't fit.
@@ -150,11 +152,18 @@ impl<'a> Graph<'a> {
             next.push(vec![*to]);
         }
         let reach = reachable(&next);
-        Self { tiles, links, lanes, next, reach, dropped: HashSet::new(), late_sources }
+        let fed = (0..n).map(|i| links.iter().any(|l| l.to == i)).collect();
+        Self { tiles, links, lanes, next, reach, fed, dropped: HashSet::new(), late_sources }
     }
 
     fn is_lane(&self, item: usize) -> bool {
         item >= self.tiles.len()
+    }
+
+    /// Tiles with nothing coming in, such as a volume setting, have nothing to show beside a longer branch,
+    /// so they keep their height and sit at the bottom, by what they feed
+    fn keeps_height(&self, item: usize) -> bool {
+        !self.is_lane(item) && !self.fed[item]
     }
 
     /// Split into parts that aren't connected to each other, in left to right order
@@ -279,6 +288,7 @@ impl<'a> Graph<'a> {
     /// How much of its column's spare height a block takes: one part for each tile on its longest path
     fn stretch(&self, block: &Block, any: bool) -> f32 {
         match block {
+            Block::Item(i) if self.keeps_height(*i) => 0.0,
             Block::Item(i) => (self.is_lane(*i) || any || self.tiles[*i].stretches) as u8 as f32,
             Block::Series(blocks) => blocks.iter().map(|b| self.stretch(b, any)).sum(),
             Block::Parallel(blocks) => blocks.iter().map(|b| self.stretch(b, any)).fold(0.0, f32::max),
@@ -287,12 +297,17 @@ impl<'a> Graph<'a> {
 
     fn place(&self, block: &Block, rect: Rect, rects: &mut [Rect]) {
         match block {
+            Block::Item(i) if self.keeps_height(*i) => {
+                rects[*i] = Rect::from_min_max(pos2(rect.left(), rect.bottom() - self.tiles[*i].height), rect.max);
+            }
             Block::Item(i) => rects[*i] = rect,
             Block::Series(blocks) => {
                 let spare = (rect.height() - self.height(block)).max(0.0);
                 let any = self.stretch(block, false) == 0.0;
-                let total = self.stretch(block, any).max(1.0);
-                let mut y = rect.top();
+                let total = self.stretch(block, any);
+                // At the bottom if nothing stretches
+                let mut y = rect.top() + if total == 0.0 { spare } else { 0.0 };
+                let total = total.max(1.0);
                 for b in blocks {
                     let height = self.height(b) + spare * self.stretch(b, any) / total;
                     self.place(b, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), height)), rects);
@@ -465,6 +480,16 @@ mod tests {
         assert!(r[1].right() < r[3].left(), "branches follow port order");
         assert_eq!((r[2].bottom(), r[6].width()), (r[5].bottom(), 360.0));
         assert!(out.lines.is_empty(), "every connected pair touches");
+    }
+
+    /// Like a volume setting beside an instrument's sound
+    #[test]
+    fn settings_beside_a_branch_stay_small() {
+        let out = run(5, &[(0, 0, 1, 0), (1, 0, 2, 0), (2, 0, 3, 0), (4, 0, 3, 1)]);
+        let r = &out.tiles;
+        assert_eq!(r[4].height(), 44.0);
+        assert_eq!(r[4].bottom(), r[2].bottom());
+        assert!(r[4].left() > r[2].right() || r[4].right() < r[2].left());
     }
 
     #[test]

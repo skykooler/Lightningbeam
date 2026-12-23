@@ -604,6 +604,12 @@ pub struct TimelinePane {
     /// Manual long-press tracking for the mobile context menu: press start time + position.
     lp_time: Option<f64>,
     lp_pos: egui::Pos2,
+    /// Using the phone layout, where a finger dragging over clips pans and clips are moved after a long press
+    mobile: bool,
+    /// Where a clip was long-pressed, while that finger stays down: moving it then moves the clip
+    lifted: Option<egui::Pos2>,
+    /// Moving a long-pressed clip closes its menu
+    close_mobile_menu: bool,
 
     /// Clip drag state (None if not dragging)
     clip_drag_state: Option<ClipDragType>,
@@ -1058,6 +1064,9 @@ impl TimelinePane {
             last_pan_pos: None,
             lp_time: None,
             lp_pos: egui::Pos2::ZERO,
+            mobile: false,
+            lifted: None,
+            close_mobile_menu: false,
             clip_drag_state: None,
             drag_offset: 0.0,
             drag_anchor_start: 0.0,
@@ -5296,7 +5305,9 @@ impl TimelinePane {
 
         // Check if mouse is over either area
         let header_hovered = ui.rect_contains_pointer(header_rect);
-        let any_hovered = response.hovered() || header_hovered;
+        // A long-pressed clip's menu covers it, but moving the finger still moves the clip
+        let lifting = self.mobile && (self.lifted.is_some() || self.clip_drag_state.is_some());
+        let any_hovered = response.hovered() || header_hovered || lifting;
 
         // Only process input if mouse is over the timeline pane
         if !any_hovered {
@@ -5308,6 +5319,13 @@ impl TimelinePane {
 
         // Alt+drag or middle-drag pans, so neither may select, drag clips or scrub
         let pan_held = super::pan_drag_held(ui);
+        // On phones a finger dragging over the clips pans them, unless it long-pressed a clip first
+        let lifted = self.lifted.filter(|_| self.mobile);
+        let pan_held = pan_held
+            || (self.mobile
+                && lifted.is_none()
+                && response.dragged()
+                && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| content_rect.contains(p)));
         let shift_held = ui.input(|i| i.modifiers.shift);
 
         // Handle clip instance selection by clicking on clip rectangles
@@ -5625,7 +5643,23 @@ impl TimelinePane {
 
         // Handle clip dragging (only if not panning or scrubbing)
         if !pan_held && !self.is_scrubbing && !self.is_panning {
-            if response.drag_started() {
+            // A long-pressed clip follows the finger itself: egui doesn't count it as dragging, perhaps
+            // because the clip's menu opened under the finger
+            let (dragging, drag_delta, drag_stopped) = match lifted {
+                Some(_) => (primary_down, ui.input(|i| i.pointer.delta()), primary_released),
+                None => (response.dragged(), response.drag_delta(), response.drag_stopped()),
+            };
+            // How far a long-pressed clip has been moved
+            let lift_moved = lifted
+                .zip(ui.input(|i| i.pointer.latest_pos()))
+                .map(|(from, to)| to - from)
+                .filter(|moved| self.clip_drag_state.is_none() && dragging && moved.length() > 8.0);
+            if lift_moved.is_some() {
+                self.mousedown_pos = lifted;
+                self.close_mobile_menu = true;
+            }
+            let begin = if self.mobile { lift_moved.is_some() } else { response.drag_started() };
+            if begin {
                 // Use cached mousedown position for edge detection
                 if let Some(mousedown_pos) = self
                     .mousedown_pos
@@ -5700,16 +5734,20 @@ impl TimelinePane {
                 }
             }
 
+            // Catch up with the finger, less this frame's movement which is added below
+            if let Some(moved) = lift_moved.filter(|_| self.clip_drag_state.is_some()) {
+                self.drag_offset = ((moved.x - drag_delta.x) / self.pixels_per_second) as f64;
+            }
+
             // Update drag offset during drag
-            if self.clip_drag_state.is_some() && response.dragged() {
-                let drag_delta = response.drag_delta();
+            if self.clip_drag_state.is_some() && dragging {
                 let time_delta = drag_delta.x / self.pixels_per_second;
                 self.drag_offset += time_delta as f64;
             }
 
             // End drag - create action based on drag type
             if let Some(drag_type) = self.clip_drag_state {
-                if response.drag_stopped() {
+                if drag_stopped {
                 // Build layer_moves map for the action
                 use std::collections::HashMap;
                 let mut layer_moves: HashMap<uuid::Uuid, Vec<(uuid::Uuid, Beats, Beats)>> =
@@ -6310,6 +6348,10 @@ impl TimelinePane {
                 self.is_panning = false;
                 self.last_pan_pos = None;
             }
+        }
+
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.lifted = None;
         }
 
         // Double-tap / double-click on empty space → fit the whole project into view. (Gesture P5-2.)
@@ -7041,6 +7083,7 @@ impl PaneRenderer for TimelinePane {
         }
 
         // Handle input (use full rect including header column)
+        self.mobile = shared.is_mobile;
         self.handle_input(
             ui,
             rect,
@@ -7220,6 +7263,7 @@ impl PaneRenderer for TimelinePane {
                             shared.selection.select_only_clip_instance(clip_id);
                         }
                         *shared.focus = lightningbeam_core::selection::FocusSelection::ClipInstances(shared.selection.clip_instances().to_vec());
+                        self.lifted = Some(pos);
                         let layers = document.context_layers(shared.editing_clip_id.as_ref());
                         for (label, action) in placeholder_actions(&layers, shared.selection, &shared.video_manager.lock().unwrap()) {
                             items.push((label.into(), action));
@@ -7241,6 +7285,9 @@ impl PaneRenderer for TimelinePane {
                         items.push(("Paste".into(), MenuAction::Paste));
                     }
             *shared.mobile_context_menu = Some(crate::panes::MobileContextMenu { pos, items });
+        }
+        if std::mem::take(&mut self.close_mobile_menu) {
+            *shared.mobile_context_menu = None;
         }
 
         // Render context menu
