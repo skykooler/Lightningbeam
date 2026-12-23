@@ -2074,11 +2074,17 @@ impl PaneRenderer for InfopanelPane {
                     self.render_skinning_weights_section(ui, path, shared, active_id);
                 }
 
-                // Onion-skinning view settings — always available, regardless of selection.
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                self.render_onion_section(ui, path, shared);
+                // Onion-skinning view settings, for the layers the stage draws ghosts of: the active
+                // layer, if it's drawn frame by frame
+                let drawn = shared.active_layer_id.and_then(|id| shared.action_executor.document().get_layer(&id)).is_some_and(|layer| {
+                    matches!(layer, lightningbeam_core::layer::AnyLayer::Vector(_) | lightningbeam_core::layer::AnyLayer::Raster(_))
+                });
+                if drawn {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    self.render_onion_section(ui, path, shared);
+                }
             });
     }
 
