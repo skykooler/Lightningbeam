@@ -269,3 +269,19 @@ pub fn orientation() -> isize {
         .find_map(|scene| scene.downcast::<objc2_ui_kit::UIWindowScene>().ok())
         .map_or(0, |scene| scene.interfaceOrientation().0)
 }
+
+thread_local! {
+    static HAPTIC: std::cell::OnceCell<objc2::rc::Retained<objc2_ui_kit::UIImpactFeedbackGenerator>> = const { std::cell::OnceCell::new() };
+}
+
+pub fn pick_up_haptic() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    HAPTIC.with(|haptic| {
+        let generator = haptic.get_or_init(|| {
+            // The newer way needs a view, and this is fine for a whole-window app
+            #[allow(deprecated)]
+            objc2_ui_kit::UIImpactFeedbackGenerator::initWithStyle(mtm.alloc(), objc2_ui_kit::UIImpactFeedbackStyle::Medium)
+        });
+        generator.impactOccurred();
+    });
+}

@@ -4657,6 +4657,16 @@ impl TimelinePane {
                             egui::pos2(rect.min.x + visible_end_x, y + cy_max),
                         );
 
+                        // Picked up: long-pressed on a phone, or being dragged
+                        let picked_up = selection.contains_clip_instance(&clip_instance.id)
+                            && ((self.mobile && self.lifted.is_some()) || self.clip_drag_state == Some(ClipDragType::Move));
+                        if picked_up {
+                            // A glow in its own colour, as a dark shadow wouldn't show on the dark lanes
+                            let glow = egui::Color32::from_rgba_unmultiplied(clip_color.r(), clip_color.g(), clip_color.b(), 120);
+                            let shadow = egui::Shadow { offset: [0, 3], blur: 16, spread: 2, color: glow };
+                            painter.add(shadow.as_shape(clip_rect, 3.0));
+                        }
+
                         // Draw the clip instance background(s)
                         // For looping clips, draw each iteration as a separate rounded rect
                         // Use preview_clip_duration so trim drag previews don't show false loop iterations
@@ -7246,6 +7256,9 @@ impl PaneRenderer for TimelinePane {
                 } else if now - t0 >= 0.4 {
                     self.lp_time = None;
                     long_press = Some(self.lp_pos);
+                    crate::system::pick_up_haptic();
+                    // The clips were drawn before this was noticed, so draw them again picked up
+                    ui.ctx().request_repaint();
                 } else {
                     // Still counting down — request a repaint so the threshold is re-evaluated even if
                     // the finger is perfectly still and egui would otherwise go idle (no input events).
