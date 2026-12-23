@@ -413,6 +413,9 @@ pub struct SharedPaneState<'a> {
     pub keyboard_octave: &'a mut i8,
     /// Shared horizontal keyboard pan (px) for smooth left/right scroll of the mobile keyboard+roll.
     pub keyboard_pan_x: &'a mut f32,
+    /// Landscape phones: whether the instrument pane shows only the keys, rather than the piano roll.
+    /// Switched in the pane's header.
+    pub piano_shows_keys: &'a mut bool,
     /// Whether the mobile instrument pane should show the falling-notes roll above the keys. Driven
     /// by the shell from the *snapped* pane size-class so the reveal happens at a stack snap point.
     pub instrument_show_roll: bool,
