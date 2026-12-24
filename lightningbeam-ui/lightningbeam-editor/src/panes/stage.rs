@@ -1264,7 +1264,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 vm.set_preview(true);
             }
 
-            let composite_result = if shared.is_cpu_renderer {
+            let mut composite_result = if shared.is_cpu_renderer {
                 lightningbeam_core::renderer::render_document_for_compositing_cpu(
                     &self.ctx.document,
                     camera_transform,
@@ -1287,6 +1287,13 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     true, // Draw checkerboard for transparent backgrounds in the UI
                 )
             };
+            // With nothing that could be drawn on, there's no canvas, only its outline (drawn over the top)
+            if !self.ctx.document.has_visual_layers() {
+                composite_result.background = vello::Scene::new();
+                if let Some(pixmap) = &mut composite_result.background_cpu {
+                    pixmap.fill(tiny_skia::Color::TRANSPARENT);
+                }
+            }
 
             // Onion-skin ghost scenes for the active VECTOR layer (raster ghosts are
             // handled in the render loop). Built at each neighbouring keyframe's time
@@ -14712,6 +14719,28 @@ impl PaneRenderer for StagePane {
             let document = shared.action_executor.document();
             (document.width, document.height)
         };
+        if !shared.action_executor.document().has_visual_layers() {
+            // Where the canvas would be, and why it isn't
+            let canvas = egui::Rect::from_min_size(
+                rect.min + self.pan_offset,
+                egui::vec2(doc_width as f32, doc_height as f32) * self.zoom,
+            );
+            let painter = ui.painter_at(rect);
+            let color = ui.visuals().weak_text_color();
+            let stroke = egui::Stroke::new(1.5, color);
+            let corners = [canvas.left_top(), canvas.right_top(), canvas.right_bottom(), canvas.left_bottom(), canvas.left_top()];
+            for side in corners.windows(2) {
+                painter.extend(egui::Shape::dashed_line(side, stroke, 8.0, 6.0));
+            }
+            painter.text(
+                // In the middle of as much of it as is in view
+                Some(canvas.intersect(rect)).filter(|r| r.is_positive()).unwrap_or(rect).center(),
+                egui::Align2::CENTER_CENTER,
+                "No visual layers",
+                egui::FontId::proportional(16.0),
+                color,
+            );
+        }
         let axis = |doc_size: f64, pan: f32, visible: f32| {
             crate::widgets::ScrollAxis::with_margin((0.0, doc_size * self.zoom as f64), -pan as f64, visible as f64)
         };

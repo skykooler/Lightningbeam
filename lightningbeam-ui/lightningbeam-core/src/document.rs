@@ -562,6 +562,19 @@ impl Document {
         self.current_time = time.max(0.0).min(self.duration);
     }
 
+    /// Whether there's any layer that can show something on the stage, hidden or not: vector,
+    /// raster, video or text, alone or in a group. Audio and effect layers show nothing of their own.
+    pub fn has_visual_layers(&self) -> bool {
+        fn visual(layer: &AnyLayer) -> bool {
+            match layer {
+                AnyLayer::Vector(_) | AnyLayer::Raster(_) | AnyLayer::Video(_) | AnyLayer::Text(_) => true,
+                AnyLayer::Group(group) => group.children.iter().any(visual),
+                AnyLayer::Audio(_) | AnyLayer::Effect(_) => false,
+            }
+        }
+        self.root.children.iter().any(visual)
+    }
+
     /// Get visible layers from the root graphics object
     pub fn visible_layers(&self) -> impl Iterator<Item = &AnyLayer> {
         self.root
