@@ -3416,6 +3416,15 @@ pub struct StagePane {
     pan_offset: egui::Vec2,
     zoom: f32,
     zoom_limit: crate::system::LimitBump,
+    /// A second finger has turned the touch into a pinch: tools are off until every finger lifts,
+    /// and whatever the first finger had started is then undone
+    pinching: bool,
+    /// The frame the pinch began, when the first finger's stroke is told it ended
+    pinch_stop: bool,
+    /// The action count when the touch began, to tell whether its stroke left anything to undo
+    press_epoch: u64,
+    /// When the pinch's fingers all lifted
+    pinch_lifted: Option<f64>,
     // Whether the initial view has been centered (on first render with a known rect)
     needs_initial_center: bool,
     // Interaction state
@@ -4213,6 +4222,10 @@ impl StagePane {
             pan_offset: egui::Vec2::ZERO,
             zoom: 1.0,
             zoom_limit: Default::default(),
+            pinching: false,
+            pinch_stop: false,
+            press_epoch: 0,
+            pinch_lifted: None,
             needs_initial_center: true,
             is_panning: false,
             last_pan_pos: None,
@@ -4272,6 +4285,7 @@ impl StagePane {
 
     /// Check if a drag started, respecting replay override
     fn rsp_drag_started(&self, response: &egui::Response) -> bool {
+        if self.pinch_stop { return false; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.drag_started; }
         response.drag_started()
@@ -4279,6 +4293,7 @@ impl StagePane {
 
     /// Check if dragging, respecting replay override
     fn rsp_dragged(&self, response: &egui::Response) -> bool {
+        if self.pinch_stop { return false; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.dragged; }
         response.dragged()
@@ -4286,6 +4301,7 @@ impl StagePane {
 
     /// Check if drag stopped, respecting replay override
     fn rsp_drag_stopped(&self, response: &egui::Response) -> bool {
+        if self.pinch_stop { return true; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.drag_stopped; }
         response.drag_stopped()
@@ -4294,6 +4310,7 @@ impl StagePane {
     /// Check if clicked (a click is a drag_started + drag_stopped in the same spot),
     /// respecting replay override
     fn rsp_clicked(&self, response: &egui::Response) -> bool {
+        if self.pinch_stop { return false; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.drag_started; }
         response.clicked()
@@ -4302,6 +4319,7 @@ impl StagePane {
     /// Check if primary mouse button was just pressed this frame,
     /// respecting replay override
     fn rsp_primary_pressed(&self, ui: &egui::Ui) -> bool {
+        if self.pinch_stop { return false; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.drag_started; }
         ui.input(|i| i.pointer.primary_pressed())
@@ -4310,6 +4328,7 @@ impl StagePane {
     /// Check if any pointer button was released this frame,
     /// respecting replay override (returns the synthetic drag_stopped during replay)
     fn rsp_any_released(&self, ui: &egui::Ui) -> bool {
+        if self.pinch_stop { return true; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.drag_stopped; }
         ui.input(|i| i.pointer.any_released())
@@ -4318,6 +4337,7 @@ impl StagePane {
     /// Check if primary pointer button is currently held down,
     /// respecting replay override
     fn rsp_primary_down(&self, ui: &egui::Ui) -> bool {
+        if self.pinch_stop { return false; }
         #[cfg(debug_assertions)]
         if let Some(ref o) = self.replay_override { return o.dragged || o.drag_started; }
         ui.input(|i| i.pointer.primary_down())
@@ -12761,6 +12781,34 @@ impl StagePane {
             shared.raster_settings.source_pick = SourcePick::Off;
         }
 
+        // Two fingers zoom rather than draw. The first finger lands a moment before the second, so
+        // its stroke has begun: end it now, and undo it once the fingers are off and it's stored.
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.press_epoch = shared.action_executor.epoch();
+        }
+        self.pinch_stop = false;
+        if !self.pinching && ui.input(|i| i.multi_touch().is_some()) {
+            self.pinching = true;
+            self.pinch_stop = response.dragged();
+        }
+        if self.pinching && !self.pinch_stop {
+            let now = ui.input(|i| i.time);
+            if ui.input(|i| i.pointer.any_down() || i.any_touches()) {
+                self.pinch_lifted = None;
+            } else {
+                let lifted = *self.pinch_lifted.get_or_insert(now);
+                // A painted stroke is stored once the GPU hands it back, a frame or two later
+                if self.pending_undo_before.is_none() || now - lifted > 0.5 {
+                    self.pinching = false;
+                    self.pinch_lifted = None;
+                    if shared.action_executor.epoch() != self.press_epoch {
+                        shared.pending_menu_actions.push(crate::menu::MenuAction::Undo);
+                    }
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         if !response.hovered() && !has_synthetic {
             self.is_panning = false;
             self.last_pan_pos = None;
@@ -13047,7 +13095,9 @@ impl StagePane {
         // tip is still down while panning, so without this the brush would paint as you pan.
         let pen_panning = crate::tablet::active_button_action()
             == Some(crate::config::TabletButtonAction::Pan);
-        if !alt_held && !picking_source && !pen_panning && !self.marquee_gesture_active && !self.menu_took_press {
+        if !alt_held && !picking_source && !pen_panning && !self.marquee_gesture_active && !self.menu_took_press
+            && (!self.pinching || self.pinch_stop)
+        {
             use lightningbeam_core::tool::Tool;
 
             // On a shape-tween in-between frame the active vector layer's geometry is an
