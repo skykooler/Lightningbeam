@@ -586,9 +586,68 @@ jobs:
           path: Lightningbeam_Editor-*-Android-arm64.apk
           if-no-files-found: error
 
+  ios:
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Clone egui fork
+        run: git clone --depth 1 -b ibus-wayland-fix https://git.skyler.io/skyler/egui.git ../egui-fork
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './lightningbeam-ui -> target'
+          key: ios-v1-${{ hashFiles('scripts/build-macos-ffmpeg.sh') }}
+
+      - name: Install dependencies
+        run: brew install nasm cmake pkgconf
+
+      - name: FFmpeg cache
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-ios
+          key: ffmpeg-ios-${{ hashFiles('scripts/build-macos-ffmpeg.sh') }}
+
+      - name: Build FFmpeg (iOS)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: scripts/build-macos-ffmpeg.sh arm64 "$RUNNER_TEMP/ffmpeg-ios" ios
+
+      # Unsigned: sideloading apps such as AltStore and Sideloadly sign it with the user's own Apple ID
+      - name: Build the .ipa
+        shell: bash
+        env:
+          FFMPEG_DIR: ${{ runner.temp }}/ffmpeg-ios
+        run: |
+          scripts/build-ios.sh device --release
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' lightningbeam-ui/lightningbeam-editor/Cargo.toml | head -1)
+          mkdir -p ipa/Payload
+          cp -R lightningbeam-ui/target/aarch64-apple-ios/release/Lightningbeam.app ipa/Payload/
+          (cd ipa && zip -qry "../Lightningbeam_Editor-${VERSION}-iOS-unsigned.ipa" Payload)
+
+      - name: Upload .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: Lightningbeam_Editor-*-iOS-unsigned.ipa
+          if-no-files-found: error
+
   release:
     if: github.ref == 'refs/heads/release'
-    needs: [build, android]
+    needs: [build, android, ios]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
