@@ -492,9 +492,103 @@ jobs:
           if-no-files-found: error
 
   # Manual runs on other branches only build and upload the packages
+  android:
+    permissions:
+      contents: read
+    # The FFmpeg script is written for macOS, as for the iPhone and Mac builds
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Clone egui fork
+        run: git clone --depth 1 -b ibus-wayland-fix https://git.skyler.io/skyler/egui.git ../egui-fork
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './lightningbeam-ui -> target'
+          key: android-v1-${{ hashFiles('scripts/build-macos-ffmpeg.sh') }}
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.4'
+
+      # The versions packaging/android and the build scripts are made for
+      - name: Install Android SDK parts
+        shell: bash
+        run: |
+          brew install nasm cmake pkgconf
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: FFmpeg cache
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-android
+          key: ffmpeg-android-${{ hashFiles('scripts/build-macos-ffmpeg.sh') }}
+
+      - name: Build FFmpeg (Android)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: scripts/build-macos-ffmpeg.sh arm64 "$RUNNER_TEMP/ffmpeg-android" android
+
+      - name: Build the APK
+        shell: bash
+        env:
+          FFMPEG_DIR: ${{ runner.temp }}/ffmpeg-android
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          # Without the key, Gradle signs with a throwaway one, and phones won't take that as an update
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ]; then
+            echo "::error::The ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS secrets are needed to sign the APK."
+            exit 1
+          fi
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE"
+          trap 'rm -f "$ANDROID_KEYSTORE"' EXIT
+          scripts/build-android.sh --release
+
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' lightningbeam-ui/lightningbeam-editor/Cargo.toml | head -1)
+          cp lightningbeam-ui/target/aarch64-linux-android/release/Lightningbeam.apk \
+            "Lightningbeam_Editor-${VERSION}-Android-arm64.apk"
+
+      - name: Check the APK's signature
+        shell: bash
+        run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs Lightningbeam_Editor-*-Android-arm64.apk \
+            | grep -E 'certificate (DN|SHA-256)'
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: Lightningbeam_Editor-*-Android-arm64.apk
+          if-no-files-found: error
+
   release:
     if: github.ref == 'refs/heads/release'
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
