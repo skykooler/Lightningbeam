@@ -6732,6 +6732,17 @@ impl StagePane {
                         }
                     };
 
+                    // A stroke that ends about where it began is a shape to fill, if they're filled
+                    let ends_meet = points.len() > 2
+                        && points.first().zip(points.last()).is_some_and(|(a, b)| {
+                            a.distance(*b) < (*shared.stroke_width * 2.0).max(16.0 / self.zoom as f64)
+                        });
+                    let closed = *shared.fill_enabled && ends_meet;
+                    let mut path = path;
+                    if closed {
+                        path.close_path();
+                    }
+
                     // Only create shape if path is not empty
                     if !path.is_empty() {
                         use lightningbeam_core::shape::StrokeStyle;
@@ -6750,7 +6761,7 @@ impl StagePane {
                             Some(StrokeStyle { width: *shared.stroke_width, ..Default::default() }),
                             Some(ShapeColor::from_egui(*shared.stroke_color)),
                             fill_color,
-                            false, // drawn paths are open strokes
+                            closed,
                         ).with_description("Draw path");
                         let _ = shared.action_executor.execute(Box::new(action));
                     }

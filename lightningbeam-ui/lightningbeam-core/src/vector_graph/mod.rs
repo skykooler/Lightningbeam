@@ -793,32 +793,52 @@ impl VectorGraph {
         // Check cross-segment intersections within the stroke itself
         let mut i = 0;
         while i < expanded_segments.len() {
+            let mut split_i = false;
             let mut j = i + 2; // skip adjacent (they share an endpoint)
             while j < expanded_segments.len() {
                 let ints = find_curve_intersections(&expanded_segments[i], &expanded_segments[j]);
                 if let Some(ix) = ints.first() {
                     let ti = ix.t1;
                     let tj = ix.t2.unwrap_or(0.5);
+                    let inner = |t: f64| t > ENDPOINT_T_MARGIN && t < 1.0 - ENDPOINT_T_MARGIN;
+                    let end = |c: &CubicBez, t: f64| if t < 0.5 { c.p0 } else { c.p3 };
+                    // Each piece ends exactly where the crossing is: the two curves place it a little
+                    // differently, and pieces further apart than the snap distance wouldn't be joined
+                    let at = if !inner(ti) {
+                        end(&expanded_segments[i], ti)
+                    } else if !inner(tj) {
+                        end(&expanded_segments[j], tj)
+                    } else {
+                        ix.point
+                    };
 
                     // Split segment j first (higher index, won't shift i)
-                    if tj > ENDPOINT_T_MARGIN && tj < 1.0 - ENDPOINT_T_MARGIN {
-                        let (jl, jr) = subdivide_cubic(expanded_segments[j], tj);
+                    if inner(tj) {
+                        let (mut jl, mut jr) = subdivide_cubic(expanded_segments[j], tj);
+                        jl.p3 = at;
+                        jr.p0 = at;
                         expanded_segments[j] = jl;
                         expanded_segments.insert(j + 1, jr);
                     }
 
                     // Split segment i
-                    if ti > ENDPOINT_T_MARGIN && ti < 1.0 - ENDPOINT_T_MARGIN {
-                        let (il, ir) = subdivide_cubic(expanded_segments[i], ti);
+                    if inner(ti) {
+                        let (mut il, mut ir) = subdivide_cubic(expanded_segments[i], ti);
+                        il.p3 = at;
+                        ir.p0 = at;
                         expanded_segments[i] = il;
                         expanded_segments.insert(i + 1, ir);
-                        // Don't increment j — indices shifted, restart from i
+                        // Indices shifted: check the piece now at i against the rest again, or the
+                        // stroke's other crossings with it go unnoticed
+                        split_i = true;
                         break;
                     }
                 }
                 j += 1;
             }
-            i += 1;
+            if !split_i {
+                i += 1;
+            }
         }
 
         let mut all_new_edges = Vec::new();
@@ -1303,7 +1323,9 @@ impl VectorGraph {
             // Collapse degenerate "spikes" — a sequence that runs out to a point and back
             // (e.g. across near-coincident duplicate tiny edges from a dense freehand path).
             self.collapse_boundary_spikes(&mut face);
-            if face.len() < 3 {
+            // Two edges can enclose a region, such as the cap a straight cut takes off a curve;
+            // ones enclosing nothing are left out by their area below
+            if face.len() < 2 {
                 continue;
             }
             // Only bounded (counter-clockwise, positive-area) faces are real regions; the
@@ -1432,7 +1454,8 @@ impl VectorGraph {
                     }
                     d = next;
                 }
-                if face.len() >= 3 {
+                // Two edges can enclose a region (an arc and the chord cutting it off)
+                if face.len() >= 2 {
                     faces.push(face);
                 }
             }
@@ -1578,8 +1601,9 @@ impl VectorGraph {
             for &dir in &[Direction::Forward, Direction::Backward] {
                 if let Some(boundary) = self.trace_boundary_walk(*eid, dir, gap_tolerance) {
                     let path = self.boundary_to_bezpath(&boundary);
-                    let winding = kurbo::Shape::winding(&path, point);
-                    if winding != 0 {
+                    // Walks round enclosed regions go one way, and the walk round the outside of a
+                    // drawing the other, so only the first can be filled
+                    if kurbo::Shape::area(&path) < 0.0 && kurbo::Shape::winding(&path, point) != 0 {
                         candidates.push(boundary);
                     }
                 }
@@ -1726,6 +1750,18 @@ impl VectorGraph {
 
         let mut bridges: Vec<(Point, Point, EdgeId, f64, EdgeId, f64)> = Vec::new();
 
+        // Each curve lies within its control points, so edges whose control points are further apart
+        // than the gap can't come close; finding the closest approach is slow, so rule those out first
+        let reach: Vec<kurbo::Rect> = edge_data
+            .iter()
+            .map(|(_, c, _, _)| {
+                kurbo::Rect::from_points(c.p0, c.p1)
+                    .union_pt(c.p2)
+                    .union_pt(c.p3)
+                    .inflate(gap_tolerance, gap_tolerance)
+            })
+            .collect();
+
         for i in 0..edge_data.len() {
             for j in (i + 1)..edge_data.len() {
                 let (eid_i, curve_i, vi0, vi1) = &edge_data[i];
@@ -1733,6 +1769,9 @@ impl VectorGraph {
 
                 // Skip if edges share a vertex (connected geometry)
                 if vi0 == vj0 || vi0 == vj1 || vi1 == vj0 || vi1 == vj1 {
+                    continue;
+                }
+                if !reach[i].overlaps(reach[j]) {
                     continue;
                 }
 
@@ -1772,6 +1811,14 @@ impl VectorGraph {
                 mid
             };
 
+            // Already joined, as around the short pieces where strokes cross: a bridge would add nothing
+            let joined = v_i == v_j
+                || self.edges.iter().any(|e| {
+                    !e.deleted && (e.vertices == [v_i, v_j] || e.vertices == [v_j, v_i])
+                });
+            if joined {
+                continue;
+            }
             let pa = self.vertices[v_i.idx()].position;
             let pb = self.vertices[v_j.idx()].position;
             let bridge_curve = line_cubic(pa, pb);
@@ -1888,18 +1935,20 @@ impl VectorGraph {
             if let Some((next_edge, next_dir, _delta)) = best_next {
                 current_edge = next_edge;
                 current_dir = next_dir;
-            } else if gap_tolerance > 0.0 {
-                // Dead end — try gap bridging
-                if let Some((bridge_edge, bridge_dir)) =
-                    self.try_gap_bridge(arrival_vertex, current_edge, gap_tolerance)
-                {
-                    current_edge = bridge_edge;
-                    current_dir = bridge_dir;
-                } else {
-                    return None;
-                }
+            } else if let Some((bridge_edge, bridge_dir)) = (gap_tolerance > 0.0)
+                .then(|| self.try_gap_bridge(arrival_vertex, current_edge, gap_tolerance))
+                .flatten()
+            {
+                // Dead end, near enough to something else to jump the gap
+                current_edge = bridge_edge;
+                current_dir = bridge_dir;
             } else {
-                return None; // Dead end with no gap tolerance
+                // The loose end of a stroke inside the region: go round it and back, as the region's
+                // edge does
+                current_dir = match current_dir {
+                    Direction::Forward => Direction::Backward,
+                    Direction::Backward => Direction::Forward,
+                };
             }
 
             // Check if we've returned to the start
@@ -2508,3 +2557,4 @@ pub fn bezpath_to_cubic_segments(path: &kurbo::BezPath) -> Vec<Vec<CubicBez>> {
     }
     result
 }
+

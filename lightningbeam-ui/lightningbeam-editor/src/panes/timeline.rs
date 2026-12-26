@@ -612,6 +612,8 @@ pub struct TimelinePane {
     last_snap: Option<Beats>,
     zoom_limit: crate::system::LimitBump,
     start_limit: crate::system::LimitBump,
+    /// Scrolled by hand since playback started, so the view stops following the playhead
+    scrolled_while_playing: bool,
     /// The menu for a long press, shown when the finger lifts unless it moved first, to drag or pan
     held_menu: Option<crate::panes::MobileContextMenu>,
 
@@ -1074,6 +1076,7 @@ impl TimelinePane {
             last_snap: None,
             zoom_limit: Default::default(),
             start_limit: Default::default(),
+            scrolled_while_playing: false,
             clip_drag_state: None,
             drag_offset: 0.0,
             drag_anchor_start: 0.0,
@@ -6358,6 +6361,7 @@ impl TimelinePane {
                 // Horizontal scroll: pan timeline (inverted: positive delta scrolls left/earlier in time)
                 let delta_time = scroll_delta.x / self.pixels_per_second;
                 self.viewport_start_time = (self.viewport_start_time - delta_time as f64).max(0.0);
+                self.scrolled_while_playing |= scroll_delta.x != 0.0;
 
                 // Vertical scroll: scroll layers vertically (clamped to content bounds)
                 self.viewport_scroll_y = (self.viewport_scroll_y - scroll_delta.y).clamp(0.0, max_scroll_y);
@@ -6374,6 +6378,7 @@ impl TimelinePane {
                     let delta_time = delta.x / self.pixels_per_second;
                     let wanted = self.viewport_start_time - delta_time as f64;
                     self.viewport_start_time = wanted.max(0.0);
+                    self.scrolled_while_playing |= delta.x != 0.0;
                     self.start_limit.update(ui, wanted < 0.0, self.viewport_start_time <= 0.0);
 
                     // Vertical pan: layers (clamped to content bounds)
@@ -6900,6 +6905,16 @@ impl PaneRenderer for TimelinePane {
             egui::vec2(timeline_rect.width(), timeline_rect.height() - RULER_HEIGHT),
         );
 
+        // While playing, keep the playhead in the middle of the view, as the piano roll does, until
+        // it's scrolled by hand or scrubbed
+        if !*shared.is_playing {
+            self.scrolled_while_playing = false;
+        } else if !self.scrolled_while_playing && !self.is_scrubbing {
+            let half_view = (content_rect.width() * 0.5 / self.pixels_per_second) as f64;
+            self.viewport_start_time = (*shared.playback_time - half_view).max(0.0);
+            ui.ctx().request_repaint();
+        }
+
         // Split header column into ruler area (top) and layer headers (bottom)
         let header_ruler_spacer = egui::Rect::from_min_size(
             header_column_rect.min,
@@ -7232,6 +7247,7 @@ impl PaneRenderer for TimelinePane {
         );
         if let Some(time) = new_time {
             self.viewport_start_time = time;
+            self.scrolled_while_playing = true;
         }
         if let Some(y) = new_y {
             self.viewport_scroll_y = y as f32;
