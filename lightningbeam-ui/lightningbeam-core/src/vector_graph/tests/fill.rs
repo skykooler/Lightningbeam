@@ -397,3 +397,87 @@ fn deleting_dividing_edge_merges_fills() {
     let live_fills_after = g.fills.iter().filter(|f| !f.deleted).count();
     assert_eq!(live_fills_after, 1, "deleting the dividing edge should merge the two fills");
 }
+
+
+// ── Regions with loose stroke ends ───────────────────────────────────────
+
+#[test]
+fn paint_bucket_fills_around_loose_stroke_ends() {
+    let mut g = make_rect(0.0, 0.0, 100.0, 100.0);
+    let (style, color) = black_stroke();
+    // From outside, across the left side, ending inside
+    g.insert_stroke(&[line(Point::new(-20.0, 50.0), Point::new(40.0, 50.0))], style.clone(), color, 0.5);
+    assert!(
+        g.clone().paint_bucket(Point::new(70.0, 50.0), ShapeColor::rgb(255, 0, 0), FillRule::NonZero, 0.0).is_some(),
+        "a stroke ending inside the square shouldn't stop it filling",
+    );
+    // A stroke wholly inside, touching nothing
+    g.insert_stroke(&[line(Point::new(60.0, 20.0), Point::new(80.0, 30.0))], style, color, 0.5);
+    assert!(g.clone().paint_bucket(Point::new(70.0, 80.0), ShapeColor::rgb(255, 0, 0), FillRule::NonZero, 0.0).is_some());
+    // Still nothing to fill outside it
+    assert!(g.paint_bucket(Point::new(150.0, 50.0), ShapeColor::rgb(255, 0, 0), FillRule::NonZero, 0.0).is_none());
+}
+
+#[test]
+fn cutting_a_filled_shape_keeps_both_halves_filled() {
+    // A filled circle, as the shape tools make it, cut by a line sticking out on both sides
+    let mut g = VectorGraph::new();
+    let (style, color) = black_stroke();
+    let circle = kurbo::Circle::new((50.0, 50.0), 40.0);
+    let mut path = kurbo::BezPath::from_vec(kurbo::Shape::path_elements(&circle, 0.1).collect());
+    path.close_path();
+    for segs in crate::dcel::bezpath_to_cubic_segments(&path) {
+        g.insert_stroke(&segs, style.clone(), color, 0.5);
+    }
+    let red = ShapeColor::rgb(255, 0, 0);
+    assert!(g.paint_bucket(Point::new(50.0, 50.0), red, FillRule::NonZero, 0.0).is_some());
+    g.insert_stroke(&[line(Point::new(0.0, 0.0), Point::new(100.0, 100.0))], style, color, 0.5);
+
+    let filled_at = |p: Point| {
+        g.fills.iter().filter(|f| !f.deleted && f.color == Some(red)).any(|f| {
+            let mut path = kurbo::BezPath::new();
+            for (i, &(eid, dir)) in f.boundary.iter().enumerate() {
+                if eid.is_none() { continue; }
+                let c = g.edges[eid.idx()].curve;
+                let (a, c1, c2, b) = match dir { Direction::Forward => (c.p0, c.p1, c.p2, c.p3), Direction::Backward => (c.p3, c.p2, c.p1, c.p0) };
+                if i == 0 { path.move_to(a); }
+                path.curve_to(c1, c2, b);
+            }
+            kurbo::Shape::winding(&path, p) != 0
+        })
+    };
+    assert!(filled_at(Point::new(70.0, 30.0)), "the upper right half lost its fill");
+    assert!(filled_at(Point::new(30.0, 70.0)), "the lower left half lost its fill");
+}
+
+#[test]
+#[ignore = "known bug: a region cut off by a new stroke can lose its fill"]
+fn cutting_the_cap_off_a_drawn_loop_keeps_both_parts_filled() {
+    // A loop and a line as the brush fits them; the cut leaves a cap bounded by only two edges
+    use crate::path_fitting::{fit_bezier_curves, SchneiderConfig};
+    let fit = |pts: &[Point]| fit_bezier_curves(pts, SchneiderConfig { max_error: 30.0 });
+    let mut g = VectorGraph::new();
+    let (style, color) = black_stroke();
+    let loop_pts: Vec<Point> = (0..26)
+        .map(|a| {
+            let t = a as f64 / 24.0 * std::f64::consts::TAU;
+            Point::new(3.0 * (250.0 + 70.0 * t.cos()), 3.0 * (330.0 + 70.0 * t.sin()))
+        })
+        .collect();
+    let mut path = fit(&loop_pts);
+    path.close_path();
+    for segs in crate::dcel::bezpath_to_cubic_segments(&path) {
+        g.insert_stroke(&segs, style.clone(), color, 0.5);
+    }
+    let red = ShapeColor::rgb(255, 0, 0);
+    assert!(g.paint_bucket(Point::new(750.0, 990.0), red, FillRule::NonZero, 0.0).is_some());
+    let line_pts: Vec<Point> = [(120.0, 250.0), (150.0, 280.0), (190.0, 320.0), (230.0, 360.0), (270.0, 400.0), (310.0, 440.0)]
+        .iter()
+        .map(|&(x, y)| Point::new(3.0 * x, 3.0 * y))
+        .collect();
+    for segs in crate::dcel::bezpath_to_cubic_segments(&fit(&line_pts)) {
+        g.insert_stroke(&segs, style.clone(), color, 0.5);
+    }
+    let fills = g.fills.iter().filter(|f| !f.deleted && f.color == Some(red)).count();
+    assert_eq!(fills, 2, "one part of the cut shape lost its fill");
+}

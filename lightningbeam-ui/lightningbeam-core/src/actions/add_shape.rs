@@ -130,12 +130,8 @@ impl Action for AddShapeAction {
 
             // Apply fill if this is a closed shape with a colour and/or image fill.
             if self.is_closed && (self.fill_color.is_some() || self.image_fill.is_some()) {
-                // Compute centroid of the path's bounding box and paint-bucket fill.
-                let bbox = self.path.bounding_box();
-                let centroid = kurbo::Point::new(
-                    (bbox.x0 + bbox.x1) / 2.0,
-                    (bbox.y0 + bbox.y1) / 2.0,
-                );
+                // Paint-bucket fill from a point inside it
+                let centroid = interior_point(&self.path);
                 // paint_bucket needs a colour; an image-only fill uses a placeholder
                 // that the image overrides (cleared below).
                 let color = self.fill_color.clone().unwrap_or_else(|| ShapeColor::rgba(255, 255, 255, 255));
@@ -175,5 +171,55 @@ impl Action for AddShapeAction {
 
     fn description(&self) -> String {
         self.description_text.clone()
+    }
+}
+
+/// A point inside a closed path: the middle of the first span a horizontal line through the middle
+/// of it crosses, which for a drawn loop isn't always the middle of its bounds
+fn interior_point(path: &kurbo::BezPath) -> kurbo::Point {
+    let bbox = kurbo::Shape::bounding_box(path);
+    let y = (bbox.y0 + bbox.y1) / 2.0;
+    let mut crossings = Vec::new();
+    let mut start = None;
+    let mut last = kurbo::Point::ZERO;
+    let mut cross = |a: kurbo::Point, b: kurbo::Point| {
+        if (a.y <= y) != (b.y <= y) {
+            crossings.push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
+        }
+    };
+    kurbo::flatten(path.iter(), 0.25, |el| match el {
+        kurbo::PathEl::MoveTo(p) => {
+            if let Some(s) = start { cross(last, s); }
+            start = Some(p);
+            last = p;
+        }
+        kurbo::PathEl::LineTo(p) => { cross(last, p); last = p; }
+        kurbo::PathEl::ClosePath => { if let Some(s) = start.take() { cross(last, s); last = s; } }
+        _ => {}
+    });
+    if let Some(s) = start { cross(last, s); }
+    crossings.sort_by(f64::total_cmp);
+    match crossings.as_slice() {
+        [a, b, ..] if b - a > 1e-6 => kurbo::Point::new((a + b) / 2.0, y),
+        _ => bbox.center(),
+    }
+}
+
+#[cfg(test)]
+mod interior_tests {
+    use super::interior_point;
+    use kurbo::{BezPath, Point};
+
+    #[test]
+    fn inside_a_c_shape() {
+        // A C opening to the right: the middle of its bounds is in the opening
+        let mut c = BezPath::new();
+        for (i, p) in [(0.0, 0.0), (100.0, 0.0), (100.0, 20.0), (20.0, 20.0), (20.0, 80.0), (100.0, 80.0), (100.0, 100.0), (0.0, 100.0)].into_iter().enumerate() {
+            if i == 0 { c.move_to(p) } else { c.line_to(p) }
+        }
+        c.close_path();
+        let p = interior_point(&c);
+        assert!(p.x > 0.0 && p.x < 20.0, "{p:?}");
+        assert_eq!(p, Point::new(10.0, 50.0));
     }
 }

@@ -2443,6 +2443,10 @@ impl EditorApp {
         self.selection = lightningbeam_core::selection::Selection::new();
         self.focus = lightningbeam_core::selection::FocusSelection::None;
         self.active_layer_id = Some(layer_id);
+        // Painting starts with the brush, so it can be drawn on straight away
+        if layout_index == 5 {
+            self.selected_tool = lightningbeam_core::tool::Tool::Draw;
+        }
 
         // For Music focus, sync the audio or MIDI layer with daw-backend
         if layout_index == 2 {
