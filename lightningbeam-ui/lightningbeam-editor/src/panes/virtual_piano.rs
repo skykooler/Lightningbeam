@@ -1040,6 +1040,8 @@ impl PaneRenderer for VirtualPianoPane {
     ) {
         // On mobile, the octave is shared with the Piano Roll so they stay aligned.
         if shared.is_mobile {
+            // Playing notes leaves the inspector as it is
+            crate::mobile::inspector::ignore_taps_in(ui.ctx(), rect);
             let shift = (*shared.keyboard_octave as i32 - self.octave_offset as i32) * 12;
             if shift != 0 {
                 for (&id, &note) in &self.touch_notes {
