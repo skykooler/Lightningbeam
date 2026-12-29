@@ -338,6 +338,10 @@ impl super::Queue {
                         .private_caps
                         .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
                         || dst_target != glow::ELEMENT_ARRAY_BUFFER;
+                    // On libhybris (Adreno), shaders that run after a clear copied from the zero
+                    // buffer can still see the buffer's old contents, so Vello's allocation counters
+                    // carried over between renders and it stopped drawing. Uploading zeroes works.
+                    let can_use_zero_buffer = can_use_zero_buffer && !super::is_libhybris();
 
                     if can_use_zero_buffer {
                         unsafe { gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer)) };
@@ -1239,6 +1243,11 @@ impl super::Queue {
                     flags |= glow::COMMAND_BARRIER_BIT;
                     unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(raw)) };
                 }
+                // Copies and clears (glCopyBufferSubData) read and write buffers as buffer updates,
+                // which see earlier shader writes only after this barrier bit
+                if usage.intersects(wgt::BufferUses::COPY_SRC | wgt::BufferUses::COPY_DST) {
+                    flags |= glow::BUFFER_UPDATE_BARRIER_BIT;
+                }
                 if usage.contains(wgt::BufferUses::COPY_SRC) {
                     flags |= glow::PIXEL_BUFFER_BARRIER_BIT;
                     unsafe { gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(raw)) };
@@ -1271,6 +1280,10 @@ impl super::Queue {
                 }
                 if usage.contains(wgt::TextureUses::COPY_DST) {
                     flags |= glow::TEXTURE_UPDATE_BARRIER_BIT;
+                }
+                // A copy reads the texture as a texture update, or through a framebuffer
+                if usage.contains(wgt::TextureUses::COPY_SRC) {
+                    flags |= glow::TEXTURE_UPDATE_BARRIER_BIT | glow::FRAMEBUFFER_BARRIER_BIT;
                 }
                 if usage.intersects(
                     wgt::TextureUses::COLOR_TARGET

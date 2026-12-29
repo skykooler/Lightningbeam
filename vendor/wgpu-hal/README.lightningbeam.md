@@ -20,6 +20,13 @@ works with libhybris, the layer Sailfish OS uses to run Android's GPU drivers. A
   Vello. On libhybris the compute limit is used (`adapter.rs`).
 - **`i32::MIN`.** Naga writes it as `-2147483648`, which Adreno's compiler rejects as out of
   range, so on libhybris it becomes `(-2147483647 - 1)` before compiling (`device.rs`).
+- **Barriers** (all platforms; bugs in wgpu itself). After a pass writes a texture as storage, the
+  GL backend added a memory barrier only if it was read-write storage, not write-only, as Vello's
+  output and the stage's compute passes are (`command.rs`). Copies and clears after shader writes
+  had no barrier bit of their own (`BUFFER_UPDATE`, `TEXTURE_UPDATE`, `queue.rs`).
+- **Buffer clears.** On libhybris, a clear copied from the zero buffer wasn't reliably seen by the
+  shaders after it, so Vello's allocation counters carried over between renders and every render
+  after the first drew nothing. Clears upload zeroes there instead (`queue.rs`).
 - **Context lock.** Linking one of Vello's shaders can take Adreno longer than a second while
   another thread waits for the GL context, so on libhybris wgpu waits 30 seconds, not one, before
   deciding it's a deadlock (`egl.rs`).

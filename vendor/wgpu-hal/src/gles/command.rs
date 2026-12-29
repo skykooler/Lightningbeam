@@ -310,11 +310,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let mut combined_usage = wgt::TextureUses::empty();
         for bar in barriers {
-            // GLES only synchronizes storage -> anything explicitly
+            // GLES only synchronizes storage -> anything explicitly. Write-only storage needs it
+            // as much as read-write: without it, what a compute pass wrote isn't seen by the next.
             if !bar
                 .usage
                 .from
-                .contains(wgt::TextureUses::STORAGE_READ_WRITE)
+                .intersects(wgt::TextureUses::STORAGE_WRITE_ONLY | wgt::TextureUses::STORAGE_READ_WRITE)
             {
                 continue;
             }

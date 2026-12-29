@@ -20,7 +20,9 @@ fn main() {
         indirect.count_x = 0u;
     } else {
         let lines = atomicLoad(&bump.lines);
-        indirect.count_x = (lines + (WG_SIZE - 1u)) / WG_SIZE;
+        // At least one workgroup (it finds nothing to do): Adreno's GLES driver mishandles an
+        // indirect dispatch of zero workgroups, and the frame's fine stage then draws nothing.
+        indirect.count_x = max((lines + (WG_SIZE - 1u)) / WG_SIZE, 1u);
     }
     indirect.count_y = 1u;
     indirect.count_z = 1u;

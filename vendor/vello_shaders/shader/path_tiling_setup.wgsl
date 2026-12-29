@@ -25,7 +25,9 @@ fn main() {
         ptcl[0] = ~0u;
     } else {
         let segments = atomicLoad(&bump.seg_counts);
-        indirect.count_x = (segments + (WG_SIZE - 1u)) / WG_SIZE;
+        // At least one workgroup (it finds nothing to do): Adreno's GLES driver mishandles an
+        // indirect dispatch of zero workgroups, and the frame's fine stage then draws nothing.
+        indirect.count_x = max((segments + (WG_SIZE - 1u)) / WG_SIZE, 1u);
     }
     indirect.count_y = 1u;
     indirect.count_z = 1u;
