@@ -74,11 +74,12 @@ if [ "$PLATFORM" = sailfish ]; then
   # Cortex-A7 is ARMv7-A with NEON and VFPv4, which every Sailfish armv7 phone has.
   mkdir "$WORK/bin"
   # -march is dropped: -mcpu sets the architecture, and Zig reads "-march=armv7-a" as a CPU name.
-  for tool in cc c++; do
-    cat >"$WORK/bin/zig-$tool" <<SH
+  # zig-as is the compiler with -c, as libvpx assembles without it.
+  for tool in cc:cc c++:c++ as:"cc -c"; do
+    cat >"$WORK/bin/zig-${tool%%:*}" <<SH
 #!/bin/sh
 for arg; do shift; case \$arg in -march=*) ;; *) set -- "\$@" "\$arg" ;; esac; done
-exec zig $tool -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 "\$@"
+exec zig ${tool#*:} -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 "\$@"
 SH
   done
   for tool in ar ranlib; do printf '#!/bin/sh\nexec zig %s "$@"\n' $tool >"$WORK/bin/zig-$tool"; done
@@ -134,7 +135,7 @@ case $PLATFORM in
     VPX_TARGET=arm64-android-gcc
     VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$CC")
     ;;
-  sailfish) VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$CC" AR="$AR" STRIP=true) ;;
+  sailfish) VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$WORK/bin/zig-as" AR="$AR" STRIP=true) ;;
 esac
 run ${VPX_ENV[@]+"${VPX_ENV[@]}"} "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
   --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests
@@ -179,6 +180,11 @@ run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$FFMPEG_ARC
   --enable-static --disable-shared --enable-pthreads --enable-pic \
   --disable-autodetect --disable-programs --disable-doc --disable-debug \
   "${SYSTEM[@]}" --enable-libmp3lame --enable-libopus --enable-libvpx --enable-libwebp
+if [ "$PLATFORM" = sailfish ]; then
+  # glibc 2.30 still links sysctl(), but Zig's headers (from newer glibc) have no sys/sysctl.h. Linux
+  # counts CPUs with sched_getaffinity anyway.
+  sed -i '' 's/^#define HAVE_SYSCTL 1$/#define HAVE_SYSCTL 0/' config.h
+fi
 run make -j"$JOBS"
 run make install
 
