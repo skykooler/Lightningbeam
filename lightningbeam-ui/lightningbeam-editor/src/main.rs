@@ -3789,7 +3789,7 @@ impl EditorApp {
 
         enum Choice { Scale, Place, Cancel }
         let mut choice = None;
-        let modal = egui::Modal::new(egui::Id::new("oversized_paste_modal")).show(ctx, |ui| {
+        let modal = crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("oversized_paste_modal")), |ui| {
             ui.set_width(crate::mobile::dialog_width(ctx, 460.0));
             ui.heading("Image is larger than the canvas");
             ui.add_space(6.0);
@@ -5440,7 +5440,7 @@ impl EditorApp {
         enum Choice { Recover, Discard, DiscardAll, Later }
         let mut choice: Option<Choice> = None;
 
-        egui::Modal::new(egui::Id::new("crash_recovery_modal")).show(ctx, |ui| {
+        crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("crash_recovery_modal")), |ui| {
             ui.set_width(crate::mobile::dialog_width(ctx, 460.0));
             ui.heading("Recover unsaved work?");
             ui.add_space(6.0);
@@ -5558,7 +5558,7 @@ impl EditorApp {
         }
         let mut answer: Option<Answer> = None;
 
-        egui::Modal::new(egui::Id::new("unsaved_changes_modal")).show(ctx, |ui| {
+        crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("unsaved_changes_modal")), |ui| {
             ui.set_width(crate::mobile::dialog_width(ctx, 440.0));
             ui.heading("Save changes?");
             ui.add_space(6.0);
@@ -7058,6 +7058,31 @@ impl eframe::App for EditorApp {
             // Sailfish's ambience picks the colours and light or dark
             self.theme.override_variables(&ambience.variables);
             self.theme.set_mode(if ambience.dark { ThemeMode::Dark } else { ThemeMode::Light });
+            // ...and its picture shows between the phone layout's panes
+            let picture = ambience.app_picture.as_ref().and_then(|path| match image::open(path) {
+                Ok(picture) => Some(system::sailfish::smooth_app_picture(&picture.to_rgba8())),
+                Err(err) => {
+                    eprintln!("⚠️  Ambience picture {}: {err}", path.display());
+                    None
+                }
+            });
+            mobile::set_wallpaper(ctx, picture.map(|picture| {
+                let size = [picture.width() as usize, picture.height() as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw());
+                let pattern: Vec<egui::Color32> = system::sailfish::BACKGROUND_PATTERN.iter().flatten()
+                    .map(|&alpha| egui::Color32::from_white_alpha(alpha))
+                    .collect();
+                let tile = egui::ColorImage::new([8, 8], pattern);
+                mobile::Wallpaper {
+                    picture: ctx.load_texture("ambience-picture", image, egui::TextureOptions::LINEAR),
+                    pattern: Some(ctx.load_texture("ambience-pattern", tile, egui::TextureOptions {
+                        magnification: egui::TextureFilter::Nearest,
+                        minification: egui::TextureFilter::Nearest,
+                        wrap_mode: egui::TextureWrapMode::Repeat,
+                        mipmap_mode: None,
+                    })),
+                }
+            }));
         }
         self.theme.apply_to_egui(ctx);
         self.update_title_bar(ctx);

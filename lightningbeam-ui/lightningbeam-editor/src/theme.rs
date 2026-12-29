@@ -291,6 +291,9 @@ impl ParsedSelector {
 struct Rule {
     selector: ParsedSelector,
     style: Style,
+    /// The declarations `style` was parsed from, as (property, value), to parse again when
+    /// variables change
+    declarations: Arc<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -374,19 +377,22 @@ impl Theme {
                             source_order += 1;
 
                             // Parse with light variables
-                            let light_style = parse_style_properties(&style_rule.declarations, &light_variables)?;
+                            let declarations = Arc::new(declaration_pairs(&style_rule.declarations)?);
+                            let light_style = parse_style_properties(&declarations, &light_variables);
                             light_rules.push(Rule {
                                 selector: parsed.clone(),
                                 style: light_style,
+                                declarations: declarations.clone(),
                             });
 
                             // Parse with dark variables (merged over light)
                             let mut dark_vars = light_variables.clone();
                             dark_vars.extend(dark_variables.clone());
-                            let dark_style = parse_style_properties(&style_rule.declarations, &dark_vars)?;
+                            let dark_style = parse_style_properties(&declarations, &dark_vars);
                             dark_rules.push(Rule {
                                 selector: parsed,
                                 style: dark_style,
+                                declarations,
                             });
                         }
                     }
@@ -410,10 +416,12 @@ impl Theme {
 
                                         let mut vars = light_variables.clone();
                                         vars.extend(dark_variables.clone());
-                                        let style = parse_style_properties(&style_rule.declarations, &vars)?;
+                                        let declarations = Arc::new(declaration_pairs(&style_rule.declarations)?);
+                                        let style = parse_style_properties(&declarations, &vars);
                                         dark_rules.push(Rule {
                                             selector: parsed,
                                             style,
+                                            declarations,
                                         });
                                     }
                                 }
@@ -475,6 +483,16 @@ impl Theme {
         for (name, value) in variables {
             self.light_variables.insert((*name).to_owned(), value.clone());
             self.dark_variables.insert((*name).to_owned(), value.clone());
+        }
+        // Rules' styles were parsed with the old values. Dark rules see light variables under the
+        // dark ones, as when loaded.
+        let mut dark_variables = self.light_variables.clone();
+        dark_variables.extend(self.dark_variables.clone());
+        for rule in &mut self.light_rules {
+            rule.style = parse_style_properties(&rule.declarations, &self.light_variables);
+        }
+        for rule in &mut self.dark_rules {
+            rule.style = parse_style_properties(&rule.declarations, &dark_variables);
         }
         self.cache.borrow_mut().clear();
         self.colors = Default::default();
@@ -724,19 +742,25 @@ fn extract_css_variables(
 }
 
 /// Parse style properties from CSS declarations into a Style struct, resolving var() references
-fn parse_style_properties(
-    declarations: &lightningcss::declaration::DeclarationBlock,
-    variables: &HashMap<String, String>,
-) -> Result<Style, String> {
-    let mut style = Style::default();
-
+/// A rule's declarations as (property, value) text
+fn declaration_pairs(declarations: &lightningcss::declaration::DeclarationBlock) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
     for property in &declarations.declarations {
         let prop_str = property.to_css_string(false, PrinterOptions::default())
             .map_err(|e| format!("Failed to serialize property: {:?}", e))?;
-
         if let Some((name, value)) = prop_str.split_once(':') {
-            let name = name.trim();
-            let value = value.trim().trim_end_matches(';');
+            pairs.push((name.trim().to_owned(), value.trim().trim_end_matches(';').to_owned()));
+        }
+    }
+    Ok(pairs)
+}
+
+fn parse_style_properties(declarations: &[(String, String)], variables: &HashMap<String, String>) -> Style {
+    let mut style = Style::default();
+
+    for (name, value) in declarations {
+        {
+            let (name, value) = (name.as_str(), value.as_str());
 
             match name {
                 "background-color" => {
@@ -787,7 +811,7 @@ fn parse_style_properties(
         }
     }
 
-    Ok(style)
+    style
 }
 
 /// Parse a CSS background value (gradient, url, or solid color)

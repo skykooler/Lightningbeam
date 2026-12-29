@@ -224,8 +224,11 @@ impl Shown {
 impl NodeGraphPane {
     pub(super) fn render_mobile(&mut self, ui: &mut egui::Ui, rect: Rect, shared: &mut SharedPaneState) {
         let pal = Palette::from_theme(shared.theme, ui.ctx());
-        let bg = shared.theme.bg_color(&["#node-editor", ".pane-content"], ui.ctx(), Color32::from_gray(28));
-        ui.painter().rect_filled(rect, 0.0, bg);
+        // On a wallpaper (Sailfish's ambience) the graph sits on it
+        if !crate::mobile::has_wallpaper(ui.ctx()) {
+            let bg = shared.theme.bg_color(&["#node-editor", ".pane-content"], ui.ctx(), Color32::from_gray(28));
+            ui.painter().rect_filled(rect, 0.0, bg);
+        }
 
         self.user_state.touch = true;
         self.poll_oscilloscopes(ui.ctx(), shared);
@@ -977,7 +980,7 @@ impl NodeGraphPane {
     fn mobile_choices(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
         let Some((title, ways)) = &self.mobile.choices else { return };
         let mut close = false;
-        let response = egui::Modal::new(ui.id().with("chain_choices")).show(ui.ctx(), |ui| {
+        let response = crate::mobile::show_modal(ui.ctx(), egui::Modal::new(ui.id().with("chain_choices")), |ui| {
             ui.set_width((ui.ctx().content_rect().width() - 60.0).min(340.0));
             ui.label(egui::RichText::new(title).strong());
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {

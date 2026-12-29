@@ -246,7 +246,10 @@ fn sheet_frame(
     } else {
         egui::CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }
     };
-    ui.painter().rect_filled(rect, radius, pal.surface_alt);
+    // Over a wallpaper the sheet shows it, as a native page does, over whatever is underneath
+    if !super::paint_wallpaper(ui.painter(), rect) {
+        ui.painter().rect_filled(rect, radius, pal.surface_alt);
+    }
     ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
 
     // Grab handle — top strip (portrait, drags height) or left strip (landscape, drags width).

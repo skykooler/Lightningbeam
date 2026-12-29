@@ -353,11 +353,110 @@ impl MobileState {
     }
 }
 
+
+fn wallpaper_id() -> egui::Id {
+    egui::Id::new("mobile-wallpaper")
+}
+
+/// A picture to show behind the panes instead of the plain background colour, with an optional
+/// pattern drawn over it pixel for pixel: Sailfish's ambience. None for the plain colour.
+#[derive(Clone)]
+pub struct Wallpaper {
+    pub picture: egui::TextureHandle,
+    /// A small tile repeated across the screen at one texel per physical pixel
+    pub pattern: Option<egui::TextureHandle>,
+}
+
+#[cfg_attr(not(sailfish), allow(dead_code))]
+pub fn set_wallpaper(ctx: &egui::Context, wallpaper: Option<Wallpaper>) {
+    ctx.data_mut(|data| match wallpaper {
+        Some(wallpaper) => data.insert_temp(wallpaper_id(), wallpaper),
+        None => data.remove::<Wallpaper>(wallpaper_id()),
+    });
+}
+
+/// The fill of a card or row button: on a wallpaper, a faint tint of the highlight colour as in
+/// Silica, stronger while pressed (not hovered: a touchscreen's hover stays where the finger
+/// lifted); otherwise the panel colour, lighter while hovered
+pub(crate) fn card_fill(ctx: &egui::Context, pal: &Palette, resp: &egui::Response) -> egui::Color32 {
+    let wallpaper = has_wallpaper(ctx);
+    let lit = if wallpaper { resp.is_pointer_button_down_on() } else { resp.hovered() };
+    match (wallpaper, lit) {
+        (true, false) => pal.accent.gamma_multiply(0.1),
+        (true, true) => pal.accent.gamma_multiply(0.3),
+        (false, false) => pal.surface,
+        (false, true) => pal.surface_alt,
+    }
+}
+
+/// Show a modal dialog. Over a wallpaper (Sailfish), as a native dialog: a page on the wallpaper
+/// filling the screen, not a card over a dimmed app.
+pub fn show_modal<T>(ctx: &egui::Context, modal: egui::Modal, add: impl FnOnce(&mut egui::Ui) -> T) -> egui::ModalResponse<T> {
+    if !has_wallpaper(ctx) {
+        return modal.show(ctx, add);
+    }
+    modal
+        .backdrop_color(egui::Color32::TRANSPARENT)
+        .frame(egui::Frame::NONE.inner_margin(16.0))
+        .show(ctx, |ui| {
+            let screen = ctx.viewport_rect();
+            paint_wallpaper(&ui.painter().with_clip_rect(screen), screen);
+            add(ui)
+        })
+}
+
+/// Whether a wallpaper is behind the phone layout
+pub(crate) fn has_wallpaper(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<Wallpaper>(wallpaper_id()).is_some())
+}
+
+/// The fill of the header bands (top bar, pane headers, the stack's footer): none when there's
+/// a wallpaper, which shows through them as a native app's background does
+pub(crate) fn chrome_fill(ctx: &egui::Context, pal: &Palette) -> egui::Color32 {
+    if has_wallpaper(ctx) {
+        egui::Color32::TRANSPARENT
+    } else {
+        pal.header
+    }
+}
+
 /// Fill the whole screen, including behind the status bar, home indicator and keyboard, which
-/// panels leave out
+/// panels leave out. Panes cover most of it; the header bands show the wallpaper, if any.
 fn paint_background(ctx: &egui::Context, pal: &Palette) {
     let screen = ctx.viewport_rect();
-    ctx.layer_painter(egui::LayerId::background()).with_clip_rect(screen).rect_filled(screen, 0.0, pal.bg);
+    let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(screen);
+    if !paint_wallpaper(&painter, screen) {
+        painter.rect_filled(screen, 0.0, pal.bg);
+    }
+}
+
+/// Draw the wallpaper over `rect` as it is behind the whole screen, if there is one
+pub(crate) fn paint_wallpaper(painter: &egui::Painter, rect: egui::Rect) -> bool {
+    let ctx = painter.ctx();
+    let Some(Wallpaper { picture, pattern }) = ctx.data(|data| data.get_temp::<Wallpaper>(wallpaper_id())) else {
+        return false;
+    };
+    let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    let screen = ctx.viewport_rect();
+    // Cover the screen, cropping the picture's longer side evenly
+    let [w, h] = picture.size().map(|v| v.max(1) as f32);
+    let (picture_aspect, screen_aspect) = (w / h, screen.width() / screen.height().max(1.0));
+    let uv = if picture_aspect > screen_aspect {
+        let keep = screen_aspect / picture_aspect;
+        egui::Rect::from_min_max(egui::pos2((1.0 - keep) / 2.0, 0.0), egui::pos2((1.0 + keep) / 2.0, 1.0))
+    } else {
+        let keep = picture_aspect / screen_aspect;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - keep) / 2.0), egui::pos2(1.0, (1.0 + keep) / 2.0))
+    };
+    painter.image(picture.id(), screen, uv, egui::Color32::WHITE);
+    if let Some(pattern) = pattern {
+        // In physical pixels from the screen's corner, so each tile texel lands on one pixel
+        let [w, h] = pattern.size().map(|v| v.max(1) as f32);
+        let pixels = screen.size() * ctx.pixels_per_point();
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(pixels.x / w, pixels.y / h));
+        painter.image(pattern.id(), screen, uv, egui::Color32::WHITE);
+    }
+    true
 }
 
 /// Render the whole mobile shell into `available_rect`.

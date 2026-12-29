@@ -104,12 +104,14 @@ fn colour(key: &str) -> Option<String> {
     (hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}{}", &hex[2..], &hex[..2]))
 }
 
-/// The ambience: its colours and whether its text is light on dark
+/// The ambience: its colours, whether its text is light on dark, and its picture for apps
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ambience {
     pub dark: bool,
     /// Theme variables that take the ambience's colours
     pub variables: Vec<(&'static str, String)>,
+    /// The blurred, darkened copy of the wallpaper that Silica apps show behind their pages
+    pub app_picture: Option<std::path::PathBuf>,
 }
 
 fn read_ambience() -> Option<Ambience> {
@@ -121,7 +123,31 @@ fn read_ambience() -> Option<Ambience> {
     let dark = dconf("/desktop/jolla/theme/color_scheme").is_none_or(|scheme| scheme == "0");
     // Text on the highlight colour: Silica's highlights are light on dark ambiences, dark on light ones
     let on_accent = if dark { "#000000" } else { "#ffffff" };
+    // Separators: the highlight colour, faint, as Silica tints its separators
+    let separator = format!("{}55", &highlight[..7]);
+    // Fainter text, such as placeholders: the secondary colour, fainter still
+    let faint = |alpha: &str| format!("{}{alpha}", &secondary[..7]);
+    let faint_line = |alpha: &str| format!("{}{alpha}", &highlight[..7]);
     let variables = vec![
+        ("border-default", separator),
+        // Empty panes, headers inside panes, the node graph and the asset tabs show the ambience
+        // behind them; what sits on it is tinted with the highlight colour, as Silica's is
+        ("piano-roll-empty-bg", "#00000000".to_owned()),
+        ("bg-header", "#00000000".to_owned()),
+        ("node-graph-bg", "#00000000".to_owned()),
+        ("node-graph-grid", faint_line("22")),
+        ("asset-tabs-bg", "#00000000".to_owned()),
+        ("asset-tab-selected", faint_line("33")),
+        ("control-bg", faint_line("22")),
+        ("control-bg-hover", faint_line("44")),
+        ("border-subtle", faint_line("33")),
+        ("border-light", faint_line("33")),
+        ("border-medium", faint_line("55")),
+        ("border-strong", faint_line("88")),
+        ("border-dark", faint_line("88")),
+        ("text-tertiary", faint("99")),
+        ("text-faint", faint("77")),
+        ("text-disabled", faint("66")),
         ("accent", highlight.clone()),
         ("accent-hover", highlight.clone()),
         ("accent-active", secondary_highlight.clone()),
@@ -132,8 +158,55 @@ fn read_ambience() -> Option<Ambience> {
         ("piano-white-key-pressed", secondary_highlight.clone()),
         ("piano-black-key-pressed", secondary_highlight),
     ];
-    Some(Ambience { dark, variables })
+    let app_picture = dconf("/desktop/jolla/background/portrait/app_picture_filename").map(Into::into);
+    Some(Ambience { dark, variables, app_picture })
 }
+
+/// The ambience's app picture made ready to stretch across the screen, darkened as Silica apps'
+/// backgrounds are. It's a small JPEG whose compression blocks would show, and this GPU stretches
+/// textures without smoothing, so it's shrunk to remove the blocks, then enlarged here with smooth
+/// interpolation. The darkening, 0.38 of the picture in each channel, was measured from Settings
+/// (within one colour step); [`BACKGROUND_PATTERN`] goes over it.
+pub fn smooth_app_picture(picture: &image::RgbaImage) -> image::RgbaImage {
+    const SMALL: u32 = 32;
+    const SIZE: u32 = 1024;
+    let small = image::imageops::resize(picture, SMALL, SMALL, image::imageops::FilterType::Triangle);
+    let at = |x: i32, y: i32| small.get_pixel(x.clamp(0, SMALL as i32 - 1) as u32, y.clamp(0, SMALL as i32 - 1) as u32).0;
+    image::RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let fx = (x as f32 + 0.5) * SMALL as f32 / SIZE as f32 - 0.5;
+        let fy = (y as f32 + 0.5) * SMALL as f32 / SIZE as f32 - 0.5;
+        let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let corners = [at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)];
+        let mut out = [0u8, 0, 0, 255];
+        for c in 0..3 {
+            let top = corners[0][c] as f32 * (1.0 - tx) + corners[1][c] as f32 * tx;
+            let bottom = corners[2][c] as f32 * (1.0 - tx) + corners[3][c] as f32 * tx;
+            out[c] = ((top * (1.0 - ty) + bottom * ty) * 0.38).round().clamp(0.0, 255.0) as u8;
+        }
+        image::Rgba(out)
+    })
+}
+
+/// The fine pattern over Silica apps' backgrounds, which also hides the steps in their gradients:
+/// white at these opacities (in 255ths), one tile pixel per screen pixel, read off a screenshot
+/// of Settings
+pub const BACKGROUND_PATTERN: [[u8; 8]; 8] = {
+    const A: u8 = 24; // 9.5%
+    const B: u8 = 15; // 6%
+    const C: u8 = 8; // 3%
+    const D: u8 = 4; // 1.5%
+    [
+        [0, 0, 0, 0, A, 0, 0, 0],
+        [0, 0, 0, B, B, B, 0, 0],
+        [0, 0, C, C, C, C, C, 0],
+        [0, D, D, D, D, D, D, D],
+        [A, 0, 0, 0, 0, 0, 0, 0],
+        [B, B, 0, 0, 0, 0, 0, B],
+        [C, C, C, 0, 0, 0, C, C],
+        [D, D, D, D, 0, D, D, D],
+    ]
+};
 
 static AMBIENCE: Mutex<Option<Ambience>> = Mutex::new(None);
 static AMBIENCE_CHANGED: AtomicBool = AtomicBool::new(true);
@@ -145,7 +218,7 @@ fn watch_ambience(ctx: &egui::Context) {
     std::thread::spawn(move || {
         use std::io::BufRead;
         let Ok(mut child) = std::process::Command::new("dconf")
-            .args(["watch", "/desktop/jolla/theme/"])
+            .args(["watch", "/desktop/jolla/"])
             .stdout(std::process::Stdio::piped())
             .spawn()
         else {

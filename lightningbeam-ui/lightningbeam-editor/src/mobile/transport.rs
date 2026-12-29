@@ -9,7 +9,9 @@ use crate::panes::SharedPaneState;
 
 pub fn render(ui: &mut egui::Ui, rect: egui::Rect, shared: &mut SharedPaneState, pal: &Palette) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, pal.surface);
+    if !super::has_wallpaper(ui.ctx()) {
+        painter.rect_filled(rect, 0.0, pal.surface);
+    }
     painter.hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, pal.line));
 
     let cy = rect.center().y;

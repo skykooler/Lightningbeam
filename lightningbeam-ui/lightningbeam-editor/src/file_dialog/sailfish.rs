@@ -177,7 +177,7 @@ impl Picker {
     fn show(&mut self, ctx: &egui::Context) -> bool {
         let mut chosen = None;
         let mut closed = false;
-        egui::Modal::new(egui::Id::new("sailfish_file_picker")).show(ctx, |ui| {
+        crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("sailfish_file_picker")), |ui| {
             ui.set_width(crate::mobile::dialog_width(ctx, 520.0));
             ui.heading(&self.title);
             ui.add_space(6.0);

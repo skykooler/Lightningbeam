@@ -56,7 +56,7 @@ impl NamePrompt {
     /// The answer, once there is one
     fn show(&mut self, ctx: &egui::Context) -> Option<Option<PathBuf>> {
         let mut answer = None;
-        egui::Modal::new(egui::Id::new("save_name_modal")).show(ctx, |ui| {
+        crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("save_name_modal")), |ui| {
             ui.set_width(crate::mobile::dialog_width(ctx, 440.0));
             if let Some(path) = self.replacing.clone() {
                 ui.heading(format!("Replace “{}”?", path.file_name().unwrap_or_default().to_string_lossy()));
@@ -126,7 +126,7 @@ impl NamePrompt {
 /// True once it's closed
 fn show_export(ctx: &egui::Context, path: &std::path::Path) -> bool {
     let mut done = false;
-    egui::Modal::new(egui::Id::new("export_done_modal")).show(ctx, |ui| {
+    crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("export_done_modal")), |ui| {
         ui.set_width(crate::mobile::dialog_width(ctx, 440.0));
         ui.heading("Export finished");
         ui.add_space(6.0);

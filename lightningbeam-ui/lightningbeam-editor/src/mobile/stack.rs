@@ -569,7 +569,7 @@ fn draw_header(ui: &egui::Ui, hr: egui::Rect, sp: StackPane, show_instruments: b
     p.rect_filled(
         hr,
         egui::CornerRadius { nw: HEADER_RADIUS, ne: HEADER_RADIUS, sw: 0, se: 0 },
-        pal.header,
+        super::chrome_fill(ui.ctx(), pal),
     );
     p.hline(hr.x_range(), hr.bottom(), egui::Stroke::new(1.0, pal.line));
     let cy = hr.center().y;
@@ -609,7 +609,7 @@ fn draw_header(ui: &egui::Ui, hr: egui::Rect, sp: StackPane, show_instruments: b
 
 fn draw_footer(ui: &egui::Ui, fr: egui::Rect, at_end: bool, pal: &Palette) {
     let p = ui.painter();
-    p.rect_filled(fr, 0.0, pal.header);
+    p.rect_filled(fr, 0.0, super::chrome_fill(ui.ctx(), pal));
     p.hline(fr.x_range(), fr.top(), egui::Stroke::new(1.0, pal.line));
     let col = if at_end { pal.line } else { pal.text_dim };
     let cy = fr.center().y;

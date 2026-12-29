@@ -189,7 +189,7 @@ impl PreferencesDialog {
         };
 
         if mobile {
-            let resp = egui::Modal::new(egui::Id::new("preferences_modal")).show(ctx, |ui| {
+            let resp = crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("preferences_modal")), |ui| {
                 self.render_body(ui, width, scroll_h, &mut should_save, &mut should_cancel);
             });
             if resp.backdrop_response.clicked() {

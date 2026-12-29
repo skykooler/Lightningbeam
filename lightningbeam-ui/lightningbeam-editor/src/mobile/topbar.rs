@@ -57,7 +57,7 @@ pub fn render(
     state: &mut MobileState,
     pal: &Palette,
 ) {
-    ui.painter().rect_filled(bar, 0.0, pal.header);
+    ui.painter().rect_filled(bar, 0.0, super::chrome_fill(ui.ctx(), pal));
     ui.painter().hline(bar.x_range(), bar.bottom(), egui::Stroke::new(1.0, pal.line));
 
     // Filename (or app name when unsaved).
@@ -180,8 +180,50 @@ fn elided_name(ui: &egui::Ui, name: String, max_width: f32, pal: &Palette) -> st
     ui.painter().layout_job(job)
 }
 
-/// Common modal scrim + panel. Returns (backdrop-tapped, panel inner rect).
-fn open_panel(ui: &mut egui::Ui, full: egui::Rect, id: &str, pal: &Palette) -> (bool, egui::Rect) {
+/// Common modal scrim + panel. Returns (backdrop-tapped, panel inner rect). Over a wallpaper
+/// (Sailfish), the panel is a page filling the screen on the wallpaper instead, as a native one
+/// is: `title` at the top right in the highlight colour, and the glowing dot at the top left that
+/// goes back (here, closes it) in place of the backdrop.
+fn open_panel(ui: &mut egui::Ui, full: egui::Rect, id: &str, title: &str, pal: &Palette) -> (bool, egui::Rect) {
+    if super::has_wallpaper(ui.ctx()) {
+        // Taps anywhere else mustn't reach what's underneath. Swiping right goes back, as on a
+        // native page: the page follows the finger, showing the app underneath, and goes once
+        // it's past a quarter of the screen. (The pointer's position is gone by the time a finger
+        // lifts, so the swipe is added up as it goes.)
+        let page = ui.interact(full, ui.id().with(("mobile_topbar_page", id)), egui::Sense::click_and_drag());
+        let swipe_id = ui.id().with(("mobile_topbar_swipe", id));
+        let mut swipe: egui::Vec2 = ui.ctx().data(|d| d.get_temp(swipe_id)).unwrap_or_default();
+        if page.drag_started() {
+            swipe = egui::Vec2::ZERO;
+        }
+        if page.dragged() || page.drag_stopped() {
+            swipe += page.drag_delta();
+        }
+        let horizontal = swipe.x > 2.0 * swipe.y.abs();
+        let swiped = page.drag_stopped() && horizontal && swipe.x > full.width() * 0.25;
+        // On the frame a swipe ends the page is still drawn, where the finger left it
+        let offset = if (page.dragged() && horizontal) || swiped { swipe.x.max(0.0) } else { 0.0 };
+        ui.ctx().data_mut(|d| d.insert_temp(swipe_id, if page.dragged() { swipe } else { egui::Vec2::ZERO }));
+        let full = full.translate(egui::vec2(offset, 0.0));
+        super::paint_wallpaper(ui.painter(), full);
+        const HEADER_H: f32 = 52.0;
+        ui.painter().text(
+            egui::pos2(full.right() - 16.0, full.top() + HEADER_H / 2.0),
+            egui::Align2::RIGHT_CENTER,
+            title,
+            egui::FontId::proportional(20.0),
+            pal.accent,
+        );
+        // The back dot sits half off the left edge, glowing
+        let back = egui::Rect::from_min_size(full.min, egui::vec2(56.0, HEADER_H));
+        let resp = ui.interact(back, ui.id().with(("mobile_topbar_back", id)), egui::Sense::click());
+        let dot = egui::pos2(full.left() + 2.0, back.center().y);
+        for (radius, alpha) in [(9.0, 0.12), (6.5, 0.25), (4.5, 0.5), (3.0, 1.0)] {
+            ui.painter().circle_filled(dot, radius, pal.text.gamma_multiply(alpha));
+        }
+        let panel = egui::Rect::from_min_max(egui::pos2(full.left() + 8.0, back.bottom() + 4.0), egui::pos2(full.right() - 8.0, full.bottom() - 8.0));
+        return (resp.clicked() || swiped, panel);
+    }
     let scrim = ui.interact(full, ui.id().with(("mobile_topbar_scrim", id)), egui::Sense::click_and_drag());
     ui.painter().rect_filled(full, 0.0, pal.scrim);
     let panel = egui::Rect::from_min_max(
@@ -195,6 +237,27 @@ fn open_panel(ui: &mut egui::Ui, full: egui::Rect, id: &str, pal: &Palette) -> (
 
 fn command_button(ui: &mut egui::Ui, r: egui::Rect, label: &str, key: (&str, usize), pal: &Palette) -> bool {
     let resp = ui.interact(r, ui.id().with(("mobile_cmd", key.0, key.1)), egui::Sense::click());
+    if super::has_wallpaper(ui.ctx()) {
+        // On the wallpaper, as a native list: larger text, no dividers, and only the row under a
+        // finger that's down tinted (hover stays put on a touchscreen once the finger lifts), until
+        // the finger has moved enough to be swiping
+        const SWIPE_FROM: f32 = 12.0;
+        let moved = ui.input(|i| match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+            (Some(from), Some(to)) => from.distance(to),
+            _ => 0.0,
+        });
+        if resp.is_pointer_button_down_on() && moved < SWIPE_FROM {
+            ui.painter().rect_filled(r, 8.0, pal.accent.gamma_multiply(0.25));
+        }
+        ui.painter().text(
+            egui::pos2(r.left() + 16.0, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(17.0),
+            pal.text,
+        );
+        return resp.clicked();
+    }
     ui.painter().rect_filled(r, 8.0, if resp.hovered() { pal.surface_alt } else { pal.surface });
     ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, pal.line));
     ui.painter().text(
@@ -208,10 +271,11 @@ fn command_button(ui: &mut egui::Ui, r: egui::Rect, label: &str, key: (&str, usi
 }
 
 fn render_overflow(ui: &mut egui::Ui, full: egui::Rect, rc: &mut RenderContext, state: &mut MobileState, pal: &Palette) {
-    let (backdrop, panel) = open_panel(ui, full, "overflow", pal);
+    let (backdrop, panel) = open_panel(ui, full, "overflow", "Menu", pal);
     let mut close = backdrop;
     let items = overflow_items();
-    let row_h = 44.0;
+    // Native list rows are roomier
+    let row_h = if super::has_wallpaper(ui.ctx()) { 52.0 } else { 44.0 };
     let inner = panel.shrink(8.0);
     for (i, (label, action)) in items.iter().enumerate() {
         let r = egui::Rect::from_min_size(
@@ -232,7 +296,7 @@ fn render_overflow(ui: &mut egui::Ui, full: egui::Rect, rc: &mut RenderContext, 
 }
 
 fn render_palette(ui: &mut egui::Ui, full: egui::Rect, rc: &mut RenderContext, state: &mut MobileState, pal: &Palette) {
-    let (backdrop, panel) = open_panel(ui, full, "palette", pal);
+    let (backdrop, panel) = open_panel(ui, full, "palette", "Commands", pal);
     let mut close = backdrop;
     let inner = panel.shrink(8.0);
 
@@ -253,7 +317,7 @@ fn render_palette(ui: &mut egui::Ui, full: egui::Rect, rc: &mut RenderContext, s
     // Filtered list.
     let q = state.palette_query.to_lowercase();
     let cmds = all_commands();
-    let row_h = 38.0;
+    let row_h = if super::has_wallpaper(ui.ctx()) { 48.0 } else { 38.0 };
     let list_top = inner.top() + 38.0;
     let mut y = list_top;
     for (i, (label, action)) in cmds.iter().enumerate() {

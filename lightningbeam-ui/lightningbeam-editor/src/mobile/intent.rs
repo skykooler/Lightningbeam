@@ -100,7 +100,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
 
                 let resp = ui.interact(card, ui.id().with(("mobile_intent", i)), egui::Sense::click());
                 let p = ui.painter();
-                p.rect_filled(card, 12.0, if resp.hovered() { pal.surface_alt } else { pal.surface });
+                p.rect_filled(card, 12.0, super::card_fill(ui.ctx(), &pal, &resp));
                 p.rect_stroke(card, 12.0, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
                 p.text(
                     egui::pos2(card.center().x, card.top() + card.height() * 0.40),
@@ -156,7 +156,7 @@ pub fn render(app: &mut EditorApp, ctx: &egui::Context) {
                     let resp =
                         ui.interact(row_rect, ui.id().with(("mobile_recent", j)), egui::Sense::click());
                     let p = ui.painter();
-                    p.rect_filled(row_rect, 8.0, if resp.hovered() { pal.surface_alt } else { pal.surface });
+                    p.rect_filled(row_rect, 8.0, super::card_fill(ui.ctx(), &pal, &resp));
                     p.rect_stroke(row_rect, 8.0, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
                     p.text(
                         egui::pos2(row_rect.left() + 12.0, row_rect.center().y),

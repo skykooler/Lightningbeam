@@ -282,8 +282,7 @@ impl ExportDialog {
             ExportType::Svg => "Export SVG",
         };
 
-        let modal_response = egui::Modal::new(egui::Id::new("export_dialog_modal"))
-            .show(ctx, |ui| {
+        let modal_response = crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("export_dialog_modal")), |ui| {
                 ui.set_width(crate::mobile::dialog_width(ctx, 500.0));
 
                 ui.heading(window_title);
@@ -997,8 +996,7 @@ impl ExportProgressDialog {
 
         let mut should_cancel = false;
 
-        egui::Modal::new(egui::Id::new("export_progress_modal"))
-            .show(ctx, |ui| {
+        crate::mobile::show_modal(ctx, egui::Modal::new(egui::Id::new("export_progress_modal")), |ui| {
                 ui.set_width(crate::mobile::dialog_width(ctx, 400.0));
 
                 ui.heading("Exporting...");
