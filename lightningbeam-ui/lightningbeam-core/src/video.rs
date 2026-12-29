@@ -1129,7 +1129,7 @@ pub struct VideoManager {
 /// Byte budget for [`VideoManager::frame_cache`] (decoded full-resolution frames).
 /// At ~2MB/frame (800x600) this holds ~128 frames; at ~33MB/frame (4K) ~8 — in
 /// both cases enough for the current frame plus a scrub window, while bounding RAM.
-const FRAME_CACHE_BYTE_BUDGET: usize = if cfg!(any(target_os = "ios", target_os = "android")) { 96 } else { 256 } * 1024 * 1024;
+const FRAME_CACHE_BYTE_BUDGET: usize = if cfg!(any(target_os = "ios", target_os = "android", sailfish)) { 96 } else { 256 } * 1024 * 1024;
 
 /// Round a preview's scale up to one of a few steps, so that zooming doesn't decode the same frame again for
 /// every pixel of difference

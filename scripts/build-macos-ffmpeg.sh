@@ -2,7 +2,7 @@
 # Build the static FFmpeg used by macOS, iOS and Android builds, with every encoder the editor offers:
 # H.264/H.265 (VideoToolbox, or MediaCodec on Android), VP8/VP9 (libvpx), Opus (libopus), MP3 (LAME) and WebP (libwebp).
 #
-#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]
+#   scripts/build-macos-ffmpeg.sh <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android|sailfish]
 #
 # Then build the editor with FFMPEG_DIR=<install-prefix>. Used by CI (build.yml) and for local
 # development, so both link the same thing. Needs nasm, pkg-config and the Xcode command line tools,
@@ -11,8 +11,8 @@
 # JOBS limits parallelism (default: all cores).
 set -euo pipefail
 
-ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]}
-PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android]}
+ARCH=${1:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android|sailfish]}
+PREFIX=${2:?usage: $0 <arm64|x86_64> <install-prefix> [macos|ios|ios-sim|android|sailfish]}
 PLATFORM=${3:-macos}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 
@@ -29,6 +29,7 @@ WEBP_SHA=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
 case $ARCH in
   arm64)  HOST=aarch64-apple-darwin; VPX_TARGET=arm64-darwin20-gcc ;;
   x86_64) HOST=x86_64-apple-darwin;  VPX_TARGET=x86_64-darwin20-gcc ;;
+  armv7)  HOST=arm-linux-gnueabihf;  VPX_TARGET=armv7-linux-gcc ;;
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
@@ -55,11 +56,36 @@ case $PLATFORM in
     HOST=aarch64-linux-android
     TARGET_FLAGS=
     ;;
+  sailfish)
+    # Sailfish OS's armv7hl userland, built with Zig for its glibc 2.30 (Zig needs to be on PATH)
+    [ "$ARCH" = armv7 ] || { echo "Sailfish builds are armv7 only" >&2; exit 1; }
+    command -v zig >/dev/null || { echo "zig isn't on PATH" >&2; exit 1; }
+    HOST=arm-linux-gnueabihf
+    TARGET_FLAGS=
+    ;;
   *) echo "unsupported platform: $PLATFORM" >&2; exit 1 ;;
 esac
+[ "$PLATFORM" = sailfish ] || [ "$ARCH" != armv7 ] || { echo "armv7 is for Sailfish builds only" >&2; exit 1; }
 FLAGS="$TARGET_FLAGS -O2 -fPIC"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+if [ "$PLATFORM" = sailfish ]; then
+  # Wrapper commands, since some configure scripts can't take a compiler with arguments.
+  # Cortex-A7 is ARMv7-A with NEON and VFPv4, which every Sailfish armv7 phone has.
+  mkdir "$WORK/bin"
+  # -march is dropped: -mcpu sets the architecture, and Zig reads "-march=armv7-a" as a CPU name.
+  for tool in cc c++; do
+    cat >"$WORK/bin/zig-$tool" <<SH
+#!/bin/sh
+for arg; do shift; case \$arg in -march=*) ;; *) set -- "\$@" "\$arg" ;; esac; done
+exec zig $tool -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 "\$@"
+SH
+  done
+  for tool in ar ranlib; do printf '#!/bin/sh\nexec zig %s "$@"\n' $tool >"$WORK/bin/zig-$tool"; done
+  chmod +x "$WORK"/bin/*
+  CC=$WORK/bin/zig-cc CXX=$WORK/bin/zig-c++
+  export AR=$WORK/bin/zig-ar RANLIB=$WORK/bin/zig-ranlib
+fi
 DEPS=$WORK/deps
 cd "$WORK"
 
@@ -108,6 +134,7 @@ case $PLATFORM in
     VPX_TARGET=arm64-android-gcc
     VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$CC")
     ;;
+  sailfish) VPX_ENV=(env CC="$CC" CXX="$CXX" LD="$CXX" AS="$CC" AR="$AR" STRIP=true) ;;
 esac
 run ${VPX_ENV[@]+"${VPX_ENV[@]}"} "../libvpx-$VPX_VERSION/configure" --prefix="$DEPS" --target=$VPX_TARGET --enable-pic \
   --enable-static --disable-shared --disable-examples --disable-tools --disable-docs --disable-unit-tests
@@ -136,11 +163,17 @@ export PKG_CONFIG_LIBDIR=$DEPS/lib/pkgconfig
 if [ "$PLATFORM" = android ]; then
   TARGET_OS=android
   SYSTEM=(--enable-jni --enable-mediacodec --ar="$AR" --ranlib="$RANLIB" --nm="$NM" --strip="$STRIP")
+elif [ "$PLATFORM" = sailfish ]; then
+  # No hardware encoder is reachable through FFmpeg on Sailfish, so video is VP8/VP9 only
+  TARGET_OS=linux
+  SYSTEM=(--ar="$AR" --ranlib="$RANLIB" --nm="zig nm" --strip=true --enable-neon)
 else
   TARGET_OS=darwin
   SYSTEM=(--enable-videotoolbox)
 fi
-run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$ARCH" --target-os=$TARGET_OS \
+FFMPEG_ARCH=$ARCH
+[ "$ARCH" != armv7 ] || FFMPEG_ARCH=arm
+run ./configure --prefix="$PREFIX" ${CROSS[@]+"${CROSS[@]}"} --arch="$FFMPEG_ARCH" --target-os=$TARGET_OS \
   --cc="$CC${TARGET_FLAGS:+ $TARGET_FLAGS}" --pkg-config=pkg-config --pkg-config-flags=--static \
   --extra-cflags="-I$DEPS/include" --extra-ldflags="-L$DEPS/lib" \
   --enable-static --disable-shared --enable-pthreads --enable-pic \
@@ -152,7 +185,7 @@ run make install
 # ffmpeg-sys-next only links FFmpeg's own libraries when given FFMPEG_DIR, so fold the codec
 # libraries into libavcodec.a.
 LIBS=("$PREFIX/lib/libavcodec.a" "$DEPS"/lib/lib{mp3lame,opus,vpx,webp,webpmux,sharpyuv}.a)
-if [ "$PLATFORM" = android ]; then
+if [ "$PLATFORM" = android ] || [ "$PLATFORM" = sailfish ]; then
   { echo "create $WORK/libavcodec.a"; printf 'addlib %s\n' "${LIBS[@]}"; echo save; echo end; } | "$AR" -M
 else
   libtool -static -no_warning_for_no_symbols -o "$WORK/libavcodec.a" "${LIBS[@]}"
@@ -164,14 +197,20 @@ cat > "$WORK/check.c" <<'C'
 #include <libavcodec/avcodec.h>
 #include <stdio.h>
 int main(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__)
 #define SYSTEM "mediacodec"
+#elif defined(__linux__)
+#define SYSTEM ""
 #else
 #define SYSTEM "videotoolbox"
 #endif
-  const char *names[] = {"h264_" SYSTEM, "hevc_" SYSTEM, "libvpx", "libvpx-vp9", "libopus", "libmp3lame", "libwebp"};
+  const char *all[] = {"h264_" SYSTEM, "hevc_" SYSTEM, "libvpx", "libvpx-vp9", "libopus", "libmp3lame", "libwebp"};
+  /* Linux (Sailfish) has no hardware encoders here */
+  const char **names = all;
+  unsigned count = sizeof all / sizeof *all;
+  if (!*SYSTEM) { names += 2; count -= 2; }
   int missing = 0;
-  for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+  for (unsigned i = 0; i < count; i++) {
     int ok = avcodec_find_encoder_by_name(names[i]) != NULL;
     printf("  %-18s %s\n", names[i], ok ? "ok" : "MISSING");
     missing += !ok;
@@ -181,6 +220,7 @@ int main(void) {
 C
 case $PLATFORM in
   android) SYSTEM_LIBS="-static-libstdc++ -lc++abi -lmediandk -landroid -llog -lm" ;;
+  sailfish) SYSTEM_LIBS="-lm -lpthread" ;;
   *) SYSTEM_LIBS="-framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation" ;;
 esac
 [ "$PLATFORM" != macos ] || SYSTEM_LIBS="$SYSTEM_LIBS -framework CoreServices"

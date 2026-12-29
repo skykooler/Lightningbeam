@@ -17,8 +17,12 @@ ffmpeg-sys-next = "8.0"
 libc = "0.2"
 
 # "static" links macOS-only frameworks on iOS; see the editor's Cargo.toml
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android", sailfish)))'.dependencies]
 ffmpeg-sys-next = { version = "8.0", features = ["static"] }
+
+[lints.rust]
+# Set with RUSTFLAGS="--cfg sailfish" by scripts/build-sailfish.sh
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sailfish)"] }
 
 [dev-dependencies]
 pollster = "0.4"

@@ -7,7 +7,10 @@ fn main() {
 
     // `cfg(phone)`: a system where one app has the screen, and can only use its own files
     println!("cargo:rustc-check-cfg=cfg(phone)");
-    if matches!(target_os.as_str(), "ios" | "android") {
+    // `cfg(sailfish)`: Sailfish OS, set with RUSTFLAGS="--cfg sailfish" by scripts/build-sailfish.sh
+    println!("cargo:rustc-check-cfg=cfg(sailfish)");
+    let sailfish = env::var_os("CARGO_CFG_SAILFISH").is_some();
+    if matches!(target_os.as_str(), "ios" | "android") || sailfish {
         println!("cargo:rustc-cfg=phone");
     }
 

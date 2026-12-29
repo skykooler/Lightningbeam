@@ -552,7 +552,7 @@ pub struct ClipboardManager {
     /// Internal clipboard (preserves rich data without serialization loss).
     internal: Option<ClipboardContent>,
     /// System clipboard handle (lazy-initialized).
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", sailfish)))]
     system: Option<arboard::Clipboard>,
 }
 
@@ -561,7 +561,7 @@ impl ClipboardManager {
     pub fn new() -> Self {
         Self {
             internal: None,
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(not(any(target_os = "ios", target_os = "android", sailfish)))]
             system: arboard::Clipboard::new().ok(),
         }
     }
@@ -626,9 +626,9 @@ impl ClipboardManager {
     ///
     /// `pixels` must be sRGB-encoded premultiplied RGBA (`w × h × 4` bytes).
     /// Converts to straight-alpha RGBA8 for arboard.  Silently ignores errors.
-    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android", sailfish), allow(unused_variables))]
     pub fn try_set_raster_image(&mut self, pixels: &[u8], width: u32, height: u32) {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android", sailfish)))]
         {
             let Some(system) = self.system.as_mut() else { return };
             let straight = premul_to_straight(pixels);
@@ -647,7 +647,7 @@ impl ClipboardManager {
     /// no image is available.  Silently ignores errors.
     ///
     /// Not on phones, where reading can take a while: see [`read_raster_image`].
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_os = "ios", target_os = "android", sailfish)))]
     pub fn try_get_raster_image(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         // On Linux arboard's get_image() does not reliably read clipboard images
         // set by other apps on Wayland.  Use clipboard_platform (wl-clipboard-rs /

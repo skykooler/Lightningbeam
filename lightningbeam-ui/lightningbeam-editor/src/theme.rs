@@ -469,6 +469,17 @@ impl Theme {
         Ok(theme)
     }
 
+    /// Replace variables in both light and dark mode, such as colours the system chooses
+    #[cfg_attr(not(sailfish), allow(dead_code))]
+    pub fn override_variables(&mut self, variables: &[(&str, String)]) {
+        for (name, value) in variables {
+            self.light_variables.insert((*name).to_owned(), value.clone());
+            self.dark_variables.insert((*name).to_owned(), value.clone());
+        }
+        self.cache.borrow_mut().clear();
+        self.colors = Default::default();
+    }
+
     /// Set the current theme mode
     pub fn set_mode(&mut self, mode: ThemeMode) {
         if self.current_mode != mode {

@@ -63,7 +63,7 @@ memory-stats = "1.1"
 [dev-dependencies]
 regex = "1"
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android", sailfish)))'.dependencies]
 # On iOS, "static" would link frameworks that only macOS has. FFmpeg is still linked statically on
 # phones, as that's all FFMPEG_DIR contains; build.rs links the system libraries it needs.
 ffmpeg-next = { version = "8.0", features = ["static"] }

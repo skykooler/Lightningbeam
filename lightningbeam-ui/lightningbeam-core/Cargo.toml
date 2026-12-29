@@ -55,8 +55,8 @@ claxon = "0.4" # For FLAC decoding
 # Spatial indexing for DCEL vertex snapping
 rstar = "0.12"
 
-# System clipboard. Not on iOS, which uses UIPasteboard directly (below).
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# System clipboard. Not on phones: iOS uses UIPasteboard directly (below).
+[target.'cfg(not(any(target_os = "ios", target_os = "android", sailfish)))'.dependencies]
 arboard = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -96,6 +96,10 @@ windows-sys = { version = "0.60", features = [
 
 [dependencies.tiny-skia]
 version = "0.11"
+
+[lints.rust]
+# Set with RUSTFLAGS="--cfg sailfish" by scripts/build-sailfish.sh
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sailfish)"] }
 
 [dev-dependencies]
 # For the packed-video streaming integration test (blob -> AVIO -> ffmpeg Input).
