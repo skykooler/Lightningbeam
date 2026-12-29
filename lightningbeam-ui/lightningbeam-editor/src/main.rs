@@ -888,6 +888,9 @@ struct AutosaveState {
     /// Seconds between autosaves while dirty. Defaults to `AUTOSAVE_INTERVAL_SECS`; override with
     /// `LB_AUTOSAVE_SECS` (e.g. `LB_AUTOSAVE_SECS=5`) to make manual testing practical.
     interval_secs: f64,
+    /// Quitting with unsaved work that the recovery file keeps, as Sailfish does when its window is
+    /// closed: quit once it's written, and keep it to be offered next time.
+    quit_to_recovery: bool,
 }
 
 /// On phones, recovery files refer to media files at least this big rather than containing them
@@ -915,6 +918,7 @@ impl AutosaveState {
             progress_rx: None,
             leftover_size: Self::size_of(&leftover_recoveries),
             leftover_recoveries,
+            quit_to_recovery: false,
             interval_secs: std::env::var("LB_AUTOSAVE_SECS")
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
@@ -5485,9 +5489,26 @@ impl EditorApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_close {
             if self.document_modified() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.unsaved_prompt = Some(PendingAction::Quit);
+                // Sailfish has already taken the window away, so there's no one to ask. The work
+                // goes to the recovery file instead, which is offered when the app next starts.
+                if cfg!(sailfish) && self.autosave.recovery_path.is_some() {
+                    self.autosave.quit_to_recovery = true;
+                    self.autosave.last_time = None;
+                } else {
+                    self.unsaved_prompt = Some(PendingAction::Quit);
+                }
             }
             // Unmodified → let the close proceed.
+        }
+        if self.autosave.quit_to_recovery {
+            let dirty = self.action_executor.epoch() != self.autosave.baseline_epoch || self.autosave.pending_event;
+            // The recovery autosave doesn't run without the audio engine
+            if (self.autosave.in_flight || dirty) && self.audio_controller.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            } else {
+                self.confirmed_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
 
         let Some(pending) = self.unsaved_prompt.as_ref() else { return };
@@ -6973,7 +6994,11 @@ impl EditorApp {
 impl eframe::App for EditorApp {
     /// Clean shutdown → not a crash → delete this session's recovery file so it isn't offered for
     /// restore on the next launch. (If we crash instead, `on_exit` never runs and the file remains.)
+    /// Quitting with unsaved work that's only in the recovery file keeps it too.
     fn on_exit(&mut self) {
+        if self.autosave.quit_to_recovery {
+            return;
+        }
         if let Some(path) = self.autosave.recovery_path.take() {
             let _ = std::fs::remove_file(&path);
         }

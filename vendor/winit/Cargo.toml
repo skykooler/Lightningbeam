@@ -29,6 +29,7 @@ include = [
     "!/src/platform_impl/web/script",
     "/src/platform_impl/web/script/**/*.min.js",
     "/tests",
+    "/wayland-protocols",
 ]
 autolib = false
 autobins = false
@@ -101,6 +102,7 @@ wayland = [
     "wayland-backend",
     "wayland-protocols",
     "wayland-protocols-plasma",
+    "wayland-scanner",
     "sctk",
     "ahash",
     "memmap2",
@@ -290,6 +292,10 @@ optional = true
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.wayland-protocols-plasma]
 version = "0.3.8"
 features = ["client"]
+optional = true
+
+[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.wayland-scanner]
+version = "0.31.7"
 optional = true
 
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dependencies.x11-dl]

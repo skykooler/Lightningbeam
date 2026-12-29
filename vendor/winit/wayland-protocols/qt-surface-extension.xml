@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="surface_extension">
+  <copyright>
+    The parts winit uses of Qt 5.6's surface-extension.xml (qtwayland), as Sailfish OS's
+    compositor offers it. Requests and events keep Qt's order, which sets their opcodes.
+  </copyright>
+  <interface name="qt_surface_extension" version="1">
+    <request name="get_extended_surface">
+      <arg name="id" type="new_id" interface="qt_extended_surface"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="qt_extended_surface" version="1">
+    <event name="onscreen_visibility">
+      <arg name="visible" type="int"/>
+    </event>
+    <event name="set_generic_property">
+      <arg name="name" type="string"/>
+      <arg name="value" type="array"/>
+    </event>
+    <event name="close">
+    </event>
+
+    <request name="update_generic_property">
+      <arg name="name" type="string"/>
+      <arg name="value" type="array"/>
+    </request>
+    <request name="set_content_orientation_mask">
+      <arg name="orientation" type="int"/>
+    </request>
+    <request name="set_window_flags">
+      <arg name="flags" type="int"/>
+    </request>
+    <request name="raise">
+    </request>
+    <request name="lower">
+    </request>
+  </interface>
+</protocol>

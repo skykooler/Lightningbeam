@@ -22,6 +22,9 @@ use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
 
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::types::qt_surface_extension::{
+    protocol::qt_extended_surface::QtExtendedSurface, QtSurfaceExtensionState,
+};
 use crate::platform_impl::wayland::{make_wid, WindowId};
 
 /// A window configure, from either shell.
@@ -58,15 +61,17 @@ impl From<WindowConfigure> for ShellConfigure {
     }
 }
 
-/// The bound `wl_shell` global.
+/// The bound `wl_shell` global, with Qt's surface extension when the compositor has it.
 #[derive(Debug)]
 pub struct WlShellState {
     shell: WlShell,
+    qt_extension: Option<QtSurfaceExtensionState>,
 }
 
 impl WlShellState {
     pub fn bind(globals: &GlobalList, queue_handle: &QueueHandle<WinitState>) -> Option<Self> {
-        globals.bind::<WlShell, _, _>(queue_handle, 1..=1, ()).ok().map(|shell| Self { shell })
+        let shell = globals.bind::<WlShell, _, _>(queue_handle, 1..=1, ()).ok()?;
+        Some(Self { shell, qt_extension: QtSurfaceExtensionState::bind(globals, queue_handle) })
     }
 
     pub fn create_window(
@@ -77,9 +82,14 @@ impl WlShellState {
         let shell_surface =
             self.shell.get_shell_surface(&surface, queue_handle, make_wid(&surface));
         shell_surface.set_toplevel();
+        let extended_surface = self
+            .qt_extension
+            .as_ref()
+            .map(|extension| extension.extend(&surface, make_wid(&surface), queue_handle));
         WlShellWindow(Arc::new(WlShellWindowInner {
             surface,
             shell_surface,
+            _extended_surface: extended_surface,
             fullscreen: AtomicBool::new(false),
             maximized: AtomicBool::new(false),
         }))
@@ -90,6 +100,8 @@ impl WlShellState {
 struct WlShellWindowInner {
     surface: WlSurface,
     shell_surface: WlShellSurface,
+    /// How the compositor asks the window to close, if it can
+    _extended_surface: Option<QtExtendedSurface>,
     fullscreen: AtomicBool,
     maximized: AtomicBool,
 }

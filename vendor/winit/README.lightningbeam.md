@@ -15,6 +15,10 @@ winit now binds `wl_shell` and makes the window a `wl_shell_surface`:
   exist only for xdg windows. `wl_shell` doesn't always send a configure, so the first one is
   made up from the output size (fullscreen) or left to the app (0×0).
 - `mod.rs`: `make_wid` is `pub(crate)`.
+- `types/qt_surface_extension.rs` (new, with `wayland-protocols/qt-surface-extension.xml` and a
+  `wayland-scanner` dependency): when the compositor offers Qt's `qt_surface_extension`, each
+  `wl_shell` window gets an extended surface, whose `close` event becomes a close request. It's how
+  Sailfish closes an app's window; without it the app keeps running after its window is gone.
 
 Everything else, and every compositor that offers `xdg_wm_base`, is unchanged.
 
