@@ -18,6 +18,21 @@ fn inspector_path() -> NodePath {
 }
 
 /// Whether anything is selected/focused (i.e. the inspector should be shown).
+/// Mark `rect` as holding controls that never select anything, such as piano keys, so tapping them
+/// neither hides the inspector nor brings it back. Call it each frame the controls are drawn.
+pub fn ignore_taps_in(ctx: &egui::Context, rect: egui::Rect) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<egui::Rect>>(ignored_taps_id()).push(rect));
+}
+
+/// The areas [`ignore_taps_in`] marked last frame, clearing them for this one
+pub(super) fn take_ignored_taps(ctx: &egui::Context) -> Vec<egui::Rect> {
+    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(ignored_taps_id())))
+}
+
+fn ignored_taps_id() -> egui::Id {
+    egui::Id::new("mobile-inspector-ignored-taps")
+}
+
 pub fn is_active(shared: &SharedPaneState) -> bool {
     !shared.focus.is_none() || !shared.selection.is_empty()
 }

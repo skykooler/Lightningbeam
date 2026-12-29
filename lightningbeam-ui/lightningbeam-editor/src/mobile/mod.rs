@@ -21,7 +21,7 @@ use crate::RenderContext;
 pub mod banner;
 pub mod text_menu;
 pub mod icons;
-mod inspector;
+pub(crate) mod inspector;
 pub mod intent;
 mod omni;
 mod palette;
@@ -421,11 +421,13 @@ pub fn render_mobile_shell(
         state.inspector_dismissed = false;
         state.inspector_sel_sig = sel_sig;
     }
-    // Bars and buttons that never select anything, so tapping them neither hides nor reopens it
+    // Bars, buttons and keys that never select anything, so tapping them neither hides nor reopens it
+    let ignored = inspector::take_ignored_taps(ui.ctx());
     let off_canvas = |p: egui::Pos2, inspector: Option<egui::Rect>| {
         transport_rect.contains(p)
             || topbar_rect.contains(p)
             || omni::buttons_rect(omni::area(region, inspector, landscape)).contains(p)
+            || ignored.iter().any(|rect| rect.contains(p))
     };
     // A later tap reopens a dismissed inspector while something is still selected, such as a tap on
     // the selected clip itself, which doesn't change the selection
