@@ -1909,7 +1909,6 @@ impl EditorApp {
             Some(info) => eprintln!("GPU: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info),
             None => eprintln!("GPU: no wgpu render state (software or unknown renderer)"),
         }
-
         // Get surface format (defaults to Rgba8Unorm if render_state not available)
         let target_format = cc.wgpu_render_state.as_ref()
             .map(|rs| rs.target_format)
@@ -5279,6 +5278,41 @@ impl EditorApp {
         eprintln!("💾 [AUTOSAVE] recovery snapshot dispatched");
     }
 
+    /// Bring the recovery file up to date and wait for it, for quitting with unsaved work
+    fn write_recovery_before_exit(&mut self) {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        let Some(path) = self.autosave.recovery_path.clone() else { return };
+        // Let a recovery write under way finish first: the file worker does one thing at a time
+        if let Some(rx) = self.autosave.progress_rx.take() {
+            let started = std::time::Instant::now();
+            while let Ok(progress) = rx.recv_timeout(WAIT.saturating_sub(started.elapsed())) {
+                if matches!(progress, FileProgress::Done | FileProgress::Error(_)) {
+                    break;
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut command = self.build_save_command(path, tx);
+        if let FileCommand::Save { copy_media_from, .. } = &mut command {
+            *copy_media_from = self.current_file_path.clone();
+        }
+        if self.file_command_tx.send(command).is_err() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        while let Ok(progress) = rx.recv_timeout(WAIT.saturating_sub(started.elapsed())) {
+            match progress {
+                FileProgress::Done => break,
+                FileProgress::Error(e) => {
+                    eprintln!("⚠️ [AUTOSAVE] recovery write failed as the app closed: {e}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        eprintln!("💾 [AUTOSAVE] unsaved work kept for next time");
+    }
+
     /// React to a phone suspending the app, or interrupting its audio
     fn handle_system_events(&mut self) {
         if system::take_suspending() {
@@ -5488,27 +5522,17 @@ impl EditorApp {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_close {
             if self.document_modified() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                // Sailfish has already taken the window away, so there's no one to ask. The work
-                // goes to the recovery file instead, which is offered when the app next starts.
+                // Sailfish has already taken the window away, so there's no one to ask, and no more
+                // frames come. The work goes to the recovery file as the app exits instead, and is
+                // offered when it next starts.
                 if cfg!(sailfish) && self.autosave.recovery_path.is_some() {
                     self.autosave.quit_to_recovery = true;
-                    self.autosave.last_time = None;
                 } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.unsaved_prompt = Some(PendingAction::Quit);
                 }
             }
             // Unmodified → let the close proceed.
-        }
-        if self.autosave.quit_to_recovery {
-            let dirty = self.action_executor.epoch() != self.autosave.baseline_epoch || self.autosave.pending_event;
-            // The recovery autosave doesn't run without the audio engine
-            if (self.autosave.in_flight || dirty) && self.audio_controller.is_some() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            } else {
-                self.confirmed_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
 
         let Some(pending) = self.unsaved_prompt.as_ref() else { return };
@@ -6997,6 +7021,7 @@ impl eframe::App for EditorApp {
     /// Quitting with unsaved work that's only in the recovery file keeps it too.
     fn on_exit(&mut self) {
         if self.autosave.quit_to_recovery {
+            self.write_recovery_before_exit();
             return;
         }
         if let Some(path) = self.autosave.recovery_path.take() {
