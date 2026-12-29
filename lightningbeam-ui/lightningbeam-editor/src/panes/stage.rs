@@ -168,6 +168,9 @@ struct SharedVelloResources {
     hdr_blit_pipeline: wgpu::RenderPipeline,
     /// Variant of `hdr_blit_pipeline` with highlight rolloff (document HDR output mode).
     hdr_blit_pipeline_rolloff: wgpu::RenderPipeline,
+    /// Draws the overlay's Vello render (straight-alpha sRGB, as the stage's output is) over
+    /// the output, in the output's own pass
+    overlay_blit_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     /// Shared image cache for avoiding re-decoding images every frame
     image_cache: Mutex<lightningbeam_core::renderer::ImageCache>,
@@ -611,8 +614,38 @@ impl SharedVelloResources {
 
         println!("✅ Vello shared resources initialized (renderer, shaders, HDR compositor, effect processor, color converter, and GPU brush engine)");
 
+        let overlay_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay_blit_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Ok(Self {
             renderer: Arc::new(Mutex::new(renderer)),
+            overlay_blit_pipeline,
             blit_pipeline,
             blit_bind_group_layout,
             hdr_blit_pipeline,
@@ -890,6 +923,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let started = std::time::Instant::now();
+        crate::frame_log::stage_started();
         #[allow(clippy::redundant_closure_call)]
         let out = (|| -> Vec<wgpu::CommandBuffer> {
         // `prepare_renderer` adds it at launch, and stages only draw once that's finished
@@ -1519,15 +1553,11 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 let _t = std::time::Instant::now();
                 shared.srgb_to_linear.convert(device, &mut convert_encoder, bg_srgb_view, bg_hdr_view);
                 cput.convert_ms += _t.elapsed().as_secs_f64() * 1000.0;
-                let _t = std::time::Instant::now();
-                queue.submit(Some(convert_encoder.finish()));
-                cput.submit_ms += _t.elapsed().as_secs_f64() * 1000.0;
 
-                // Composite background onto HDR texture (first layer, clears to dark gray for stage area)
+                // Composite background onto HDR texture (first layer, clears to dark gray for stage
+                // area), in the same submission: each costs a phone's GL driver a few ms
                 let bg_compositor_layer = lightningbeam_core::gpu::CompositorLayer::normal(bg_hdr_handle, 1.0);
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("bg_composite_encoder"),
-                });
+                let mut encoder = convert_encoder;
                 // Clear to dark gray (stage background outside document bounds)
                 // Note: stage_bg values are already in linear space for HDR compositing
                 let stage_bg = [45.0 / 255.0, 45.0 / 255.0, 48.0 / 255.0, 1.0];
@@ -1919,11 +1949,16 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         // texture; if neither full-res source is present, the low-res proxy.
                         let full_kf = gpu_canvas_kf.or(raster_cache_kf);
                         if full_kf.is_some() || raster_proxy_blit.is_some() {
+                            // An ordinary layer blends straight onto the stage, as compositing it
+                            // would, without a full-screen layer buffer and a pass to composite it
+                            let direct = rendered_layer.opacity >= 1.0
+                                && rendered_layer.blend_mode == lightningbeam_core::gpu::BlendMode::Normal;
                             let hdr_layer_handle = buffer_pool.acquire(device, hdr_spec);
                             if let (Some(hdr_layer_view), Some(hdr_view)) = (
                                 buffer_pool.get_view(hdr_layer_handle),
                                 &instance_resources.hdr_texture_view,
                             ) {
+                                let target = if direct { hdr_view } else { hdr_layer_view };
                                 if let Ok(gpu_brush) = shared.gpu_brush.lock() {
                                     // Pick the source texture and the LOGICAL dims the blit
                                     // should map it to. A full texture uses its own dims; a
@@ -1947,17 +1982,15 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                                         );
                                         // Proxies are upscaled, so sample them bilinearly;
                                         // the real canvas stays nearest (crisp pixels).
-                                        if is_proxy {
-                                            shared.canvas_blit.blit_smooth(
-                                                device, queue, canvas.src_view(), hdr_layer_view, &bt, None,
-                                            );
-                                        } else {
-                                            shared.canvas_blit.blit(
-                                                device, queue, canvas.src_view(), hdr_layer_view, &bt, None,
-                                            );
+                                        match (is_proxy, direct) {
+                                            (true, false) => shared.canvas_blit.blit_smooth(device, queue, canvas.src_view(), target, &bt, None),
+                                            (false, false) => shared.canvas_blit.blit(device, queue, canvas.src_view(), target, &bt, None),
+                                            (true, true) => shared.canvas_blit.blit_smooth_over(device, queue, canvas.src_view(), target, &bt),
+                                            (false, true) => shared.canvas_blit.blit_over(device, queue, canvas.src_view(), target, &bt),
                                         }
                                     }
                                 }
+                              if !direct {
                                 let compositor_layer = lightningbeam_core::gpu::CompositorLayer::new(
                                     hdr_layer_handle,
                                     rendered_layer.opacity,
@@ -1970,6 +2003,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                                     device, queue, &mut encoder, &[compositor_layer], &buffer_pool, hdr_view, None,
                                 );
                                 queue.submit(Some(encoder.finish()));
+                              }
                             }
                             buffer_pool.release(hdr_layer_handle);
                         }
@@ -3272,7 +3306,9 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             if USE_HDR_COMPOSITING {
                 // HDR mode: First render overlays to HDR texture, then blit to output
 
-                // Step 1: Render overlay scene (selection handles, drag previews, etc.) to HDR texture
+                // Step 1: Render overlay scene (selection handles, drag previews, etc.); the output
+                // pass draws it over the stage
+                let mut overlay_bind_group: Option<wgpu::BindGroup> = None;
                 // The overlay scene was built above with all the UI elements. Most frames have none,
                 // and a Vello render, conversion and composite cost a phone's GL driver ~10 ms.
                 let _t_overlay = std::time::Instant::now();
@@ -3280,19 +3316,14 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     ("overlay-build", (_t_overlay - _t_overlay_build).as_secs_f64() * 1000.0),
                     ("overlay-empty", if scene.encoding().is_empty() { 1.0 } else { 0.0 }),
                 ]);
-                if let (false, Some(hdr_view)) = (scene.encoding().is_empty(), &instance_resources.hdr_texture_view) {
+                if !scene.encoding().is_empty() && instance_resources.hdr_texture_view.is_some() {
                     let mut buffer_pool = shared.buffer_pool.lock().unwrap();
                     let overlay_srgb_spec = lightningbeam_core::gpu::BufferSpec::new(
                         width,
                         height,
                         lightningbeam_core::gpu::BufferFormat::Rgba8Srgb,
                     );
-                    let overlay_hdr_spec = lightningbeam_core::gpu::BufferSpec::new(
-                        width,
-                        height,
-                        lightningbeam_core::gpu::BufferFormat::Rgba16Float,
-                    );
-                    // An unchanged overlay composites its last render
+                    // An unchanged overlay is drawn from its last render
                     let overlay_fingerprint = scene_fingerprint(&scene, width, height, aa_method);
                     let overlay_cached = match (overlay_fingerprint, instance_resources.overlay_cache) {
                         (Some(f), Some((cached, handle))) if f == cached && buffer_pool.is_in_use(handle) => Some(handle),
@@ -3304,12 +3335,8 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         }
                     }
                     let overlay_srgb_handle = overlay_cached.unwrap_or_else(|| buffer_pool.acquire(device, overlay_srgb_spec));
-                    let overlay_hdr_handle = buffer_pool.acquire(device, overlay_hdr_spec);
 
-                    if let (Some(overlay_srgb_view), Some(overlay_hdr_view)) = (
-                        buffer_pool.get_view(overlay_srgb_handle),
-                        buffer_pool.get_view(overlay_hdr_handle),
-                    ) {
+                    if let Some(overlay_srgb_view) = buffer_pool.get_view(overlay_srgb_handle) {
                       if overlay_cached.is_none() {
                         // Render overlay scene to sRGB buffer
                         let overlay_params = vello::RenderParams {
@@ -3324,31 +3351,19 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         }
                       }
 
-                        // Convert sRGB to linear HDR (same as main document layers)
-                        let mut convert_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("overlay_srgb_to_linear_encoder"),
-                        });
-                        shared.srgb_to_linear.convert(device, &mut convert_encoder, overlay_srgb_view, overlay_hdr_view);
-                        queue.submit(Some(convert_encoder.finish()));
-
-                        // Composite overlay onto HDR texture
-                        let overlay_layer = lightningbeam_core::gpu::CompositorLayer::normal(overlay_hdr_handle, 1.0);
-                        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("overlay_composite_encoder"),
-                        });
-                        shared.compositor.composite(
-                            device,
-                            queue,
-                            &mut encoder,
-                            &[overlay_layer],
-                            &buffer_pool,
-                            hdr_view,
-                            None, // Don't clear - blend onto existing content
-                        );
-                        queue.submit(Some(encoder.finish()));
+                        // Blending it in the output's pass in sRGB, not converting and compositing it
+                        // in linear light, saves two full-screen passes; the overlay is lines and
+                        // handles, where the difference is a shade at antialiased edges
+                        overlay_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("overlay_blit_bind_group"),
+                            layout: &shared.blit_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(overlay_srgb_view) },
+                                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&shared.sampler) },
+                            ],
+                        }));
                     }
 
-                    buffer_pool.release(overlay_hdr_handle);
                     match overlay_fingerprint {
                         Some(f) => instance_resources.overlay_cache = Some((f, overlay_srgb_handle)),
                         None => buffer_pool.release(overlay_srgb_handle),
@@ -3389,6 +3404,11 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         render_pass.set_pipeline(hdr_pipeline);
                         render_pass.set_bind_group(0, hdr_bind_group, &[]);
                         render_pass.draw(0..3, 0..1); // Full-screen triangle (3 vertices)
+                        if let Some(overlay) = &overlay_bind_group {
+                            render_pass.set_pipeline(&shared.overlay_blit_pipeline);
+                            render_pass.set_bind_group(0, overlay, &[]);
+                            render_pass.draw(0..3, 0..1);
+                        }
                     }
 
                     queue.submit(Some(encoder.finish()));
@@ -3507,6 +3527,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             let waited = std::time::Instant::now();
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             crate::frame_log::stage(cpu, waited.elapsed());
+            crate::frame_log::stage_ended();
         }
         out
     }

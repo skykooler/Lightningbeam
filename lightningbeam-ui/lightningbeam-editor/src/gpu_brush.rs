@@ -2427,6 +2427,11 @@ pub struct CanvasBlitPipeline {
     /// Variant for straight-alpha sources (hardware-sRGB video frames): the
     /// fragment shader skips the unpremultiply. See [`CanvasBlitPipeline::blit_straight`].
     pub pipeline_straight: wgpu::RenderPipeline,
+    /// `pipeline` blending over what's in the target (premultiplied), as the compositor's normal
+    /// blend at full opacity does: for drawing an ordinary layer straight onto the stage
+    pub pipeline_over: wgpu::RenderPipeline,
+    /// The white 1×1 mask used when a blit has none, made once
+    default_mask: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
     pub bg_layout: wgpu::BindGroupLayout,
     pub sampler: wgpu::Sampler,
     /// Bilinear sampler for smooth upscaling (used by `blit_smooth`, e.g. low-res
@@ -2577,6 +2582,38 @@ impl CanvasBlitPipeline {
             },
         );
 
+        let pipeline_over = device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label:  Some("canvas_blit_pipeline_over"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module:  &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module:  &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format:     wgpu::TextureFormat::Rgba16Float,
+                        // fs_main gives straight alpha; the target holds premultiplied
+                        blend:      Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample:   wgpu::MultisampleState::default(),
+                multiview:     None,
+                cache:         None,
+            },
+        );
+
         let pipeline = device.create_render_pipeline(
             &wgpu::RenderPipelineDescriptor {
                 label:  Some("canvas_blit_pipeline"),
@@ -2674,7 +2711,7 @@ impl CanvasBlitPipeline {
             ..Default::default()
         });
 
-        Self { pipeline, pipeline_straight, bg_layout, sampler, linear_sampler, mask_sampler }
+        Self { pipeline, pipeline_straight, pipeline_over, default_mask: std::sync::OnceLock::new(), bg_layout, sampler, linear_sampler, mask_sampler }
     }
 
     /// Render the canvas texture into `target_view` (Rgba16Float) with the given camera.
@@ -2692,7 +2729,31 @@ impl CanvasBlitPipeline {
         transform:   &BlitTransform,
         mask_view:   Option<&wgpu::TextureView>,
     ) {
-        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.sampler, &self.pipeline);
+        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.sampler, &self.pipeline, true);
+    }
+
+    /// [`Self::blit`] blending over what's in the target, without a mask
+    pub fn blit_over(
+        &self,
+        device:      &wgpu::Device,
+        queue:       &wgpu::Queue,
+        canvas_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        transform:   &BlitTransform,
+    ) {
+        self.blit_with(device, queue, canvas_view, target_view, transform, None, &self.sampler, &self.pipeline_over, false);
+    }
+
+    /// [`Self::blit_smooth`] blending over what's in the target, without a mask
+    pub fn blit_smooth_over(
+        &self,
+        device:      &wgpu::Device,
+        queue:       &wgpu::Queue,
+        canvas_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        transform:   &BlitTransform,
+    ) {
+        self.blit_with(device, queue, canvas_view, target_view, transform, None, &self.linear_sampler, &self.pipeline_over, false);
     }
 
     /// Blit with a bilinear sampler — smooth upscaling for low-res sources (proxies).
@@ -2705,7 +2766,7 @@ impl CanvasBlitPipeline {
         transform:   &BlitTransform,
         mask_view:   Option<&wgpu::TextureView>,
     ) {
-        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.linear_sampler, &self.pipeline);
+        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.linear_sampler, &self.pipeline, true);
     }
 
     /// Blit a **straight-alpha** source (e.g. a video frame uploaded to an
@@ -2722,7 +2783,7 @@ impl CanvasBlitPipeline {
         transform:   &BlitTransform,
         mask_view:   Option<&wgpu::TextureView>,
     ) {
-        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.linear_sampler, &self.pipeline_straight);
+        self.blit_with(device, queue, canvas_view, target_view, transform, mask_view, &self.linear_sampler, &self.pipeline_straight, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2736,15 +2797,14 @@ impl CanvasBlitPipeline {
         mask_view:   Option<&wgpu::TextureView>,
         canvas_sampler: &wgpu::Sampler,
         pipeline:    &wgpu::RenderPipeline,
+        clear:       bool,
     ) {
-        // When no mask is provided, create a temporary 1×1 all-white texture.
-        // (queue is already available here, unlike in new())
-        let tmp_mask_tex;
-        let tmp_mask_view;
+        // When no mask is provided, use a 1×1 all-white texture, made the first time (queue is
+        // available here, unlike in new())
         let mask_view: &wgpu::TextureView = match mask_view {
             Some(v) => v,
-            None => {
-                tmp_mask_tex = device.create_texture(&wgpu::TextureDescriptor {
+            None => &self.default_mask.get_or_init(|| {
+                let tmp_mask_tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("canvas_default_mask"),
                     size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                     mip_level_count: 1,
@@ -2765,9 +2825,9 @@ impl CanvasBlitPipeline {
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1), rows_per_image: Some(1) },
                     wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 );
-                tmp_mask_view = tmp_mask_tex.create_view(&Default::default());
-                &tmp_mask_view
-            }
+                let tmp_mask_view = tmp_mask_tex.create_view(&Default::default());
+                (tmp_mask_tex, tmp_mask_view)
+            }).1,
         };
         // Upload blit transform
         let cam_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2816,7 +2876,7 @@ impl CanvasBlitPipeline {
                     resolve_target: None,
                     depth_slice:    None,
                     ops:            wgpu::Operations {
-                        load:  wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load:  if clear { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load },
                         store: wgpu::StoreOp::Store,
                     },
                 })],

@@ -903,7 +903,29 @@ impl super::Queue {
 
                 unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.copy_fbo)) };
 
-                let read_pixels = |offset| {
+                let read_pixels = |offset: wgt::BufferAddress| {
+                    // Lightningbeam: Adreno's driver under libhybris ignores PACK_ROW_LENGTH
+                    // when packing into a buffer, so padded rows came back packed tightly (the
+                    // picture stretched down, its bottom rows blank). Read padded rows one by one.
+                    if let (Some(buffer), true) = (dst.raw, super::is_libhybris() && row_texels != copy.size.width) {
+                        unsafe { gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0) };
+                        unsafe { gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer)) };
+                        let row_bytes = row_texels as wgt::BufferAddress * block_size as wgt::BufferAddress;
+                        for row in 0..copy.size.height {
+                            unsafe {
+                                gl.read_pixels(
+                                    copy.texture_base.origin.x as i32,
+                                    (copy.texture_base.origin.y + row) as i32,
+                                    copy.size.width as i32,
+                                    1,
+                                    format_desc.external,
+                                    format_desc.data_type,
+                                    glow::PixelPackData::BufferOffset((offset + row as wgt::BufferAddress * row_bytes) as u32),
+                                )
+                            };
+                        }
+                        return;
+                    }
                     let mut buffer_data;
                     let unpack_data = match dst.raw {
                         Some(buffer) => {

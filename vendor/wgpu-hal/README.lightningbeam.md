@@ -27,6 +27,10 @@ works with libhybris, the layer Sailfish OS uses to run Android's GPU drivers. A
 - **Buffer clears.** On libhybris, a clear copied from the zero buffer wasn't reliably seen by the
   shaders after it, so Vello's allocation counters carried over between renders and every render
   after the first drew nothing. Clears upload zeroes there instead (`queue.rs`).
+- **Padded readbacks.** Reading a texture into a buffer whose rows are padded came back with the
+  rows packed tightly, so the picture was stretched downwards and its bottom rows blank, as if the
+  driver ignored `PACK_ROW_LENGTH` (seen on a floating selection; not yet confirmed directly). On
+  libhybris such copies read one row at a time (`queue.rs`).
 - **Context lock.** Linking one of Vello's shaders can take Adreno longer than a second while
   another thread waits for the GL context, so on libhybris wgpu waits 30 seconds, not one, before
   deciding it's a deadlock (`egl.rs`).

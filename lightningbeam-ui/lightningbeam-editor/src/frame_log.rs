@@ -13,6 +13,9 @@ struct Log {
     file: std::fs::File,
     second_start: Instant,
     last_frame: Option<Instant>,
+    /// When the last `update` and the last stage render ended, to time what egui does between
+    update_end: Option<Instant>,
+    stage_end: Option<Instant>,
     gaps: Vec<Duration>,
     updates: Vec<Duration>,
     stage_cpu: Vec<Duration>,
@@ -42,6 +45,8 @@ pub fn enabled() -> bool {
             file,
             second_start: Instant::now(),
             last_frame: None,
+            update_end: None,
+            stage_end: None,
             gaps: Vec::new(),
             updates: Vec::new(),
             stage_cpu: Vec::new(),
@@ -108,6 +113,10 @@ impl Frame {
         if let Some(last) = log.last_frame {
             log.gaps.push(now - last);
         }
+        // After the stage rendered: egui's own drawing, presenting and waiting for the display
+        if let Some(stage_end) = log.stage_end.take() {
+            push_part(log, "after-stage", (now - stage_end).as_secs_f64() * 1000.0);
+        }
         log.last_frame = Some(now);
         log.touching |= ctx.input(|i| i.pointer.any_down() || i.any_touches());
         log.playing |= playing;
@@ -123,8 +132,35 @@ impl Drop for Frame {
         if let Some(start) = self.0 {
             if let Some(log) = LOG.lock().unwrap().as_mut() {
                 log.updates.push(start.elapsed());
+                log.update_end = Some(Instant::now());
             }
         }
+    }
+}
+
+/// Mark the start and end of the stage's render (egui calls it while drawing the frame)
+pub fn stage_started() {
+    if !enabled() {
+        return;
+    }
+    if let Some(log) = LOG.lock().unwrap().as_mut() {
+        // Between update and the stage: egui laying out and tessellating, and starting to draw
+        if let Some(update_end) = log.update_end.take() {
+            push_part(log, "before-stage", update_end.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+pub fn stage_ended() {
+    if let Some(log) = LOG.lock().unwrap().as_mut() {
+        log.stage_end = Some(Instant::now());
+    }
+}
+
+fn push_part(log: &mut Log, name: &'static str, ms: f64) {
+    match log.parts.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, v)) => v.push(ms),
+        None => log.parts.push((name, vec![ms])),
     }
 }
 
