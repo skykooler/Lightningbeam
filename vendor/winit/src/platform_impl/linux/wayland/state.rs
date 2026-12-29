@@ -32,6 +32,7 @@ use crate::platform_impl::wayland::seat::{
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
+use crate::platform_impl::wayland::types::wl_shell::{ShellConfigure, WlShellState};
 use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
 use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
@@ -61,7 +62,10 @@ pub struct WinitState {
     pub custom_cursor_pool: Arc<Mutex<SlotPool>>,
 
     /// The XDG shell that is used for windows.
-    pub xdg_shell: XdgShell,
+    pub xdg_shell: Option<XdgShell>,
+
+    /// The old `wl_shell`, used when the compositor has no `xdg_shell`.
+    pub wl_shell: Option<WlShellState>,
 
     /// The currently present windows.
     pub windows: RefCell<AHashMap<WindowId, Arc<Mutex<WindowState>>>>,
@@ -158,6 +162,17 @@ impl WinitState {
         let shm = Shm::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
         let custom_cursor_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
 
+        let xdg_shell = XdgShell::bind(globals, queue_handle);
+        let wl_shell = match &xdg_shell {
+            Ok(_) => None,
+            Err(_) => WlShellState::bind(globals, queue_handle),
+        };
+        let xdg_shell = match (xdg_shell, &wl_shell) {
+            (Ok(xdg_shell), _) => Some(xdg_shell),
+            (Err(_), Some(_)) => None,
+            (Err(err), None) => return Err(WaylandError::Bind(err).into()),
+        };
+
         Ok(Self {
             registry_state,
             compositor_state: Arc::new(compositor_state),
@@ -167,7 +182,8 @@ impl WinitState {
             shm,
             custom_cursor_pool,
 
-            xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
+            xdg_shell,
+            wl_shell,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
 
             windows: Default::default(),
@@ -272,6 +288,13 @@ impl WindowHandler for WinitState {
         _serial: u32,
     ) {
         let window_id = super::make_wid(window.wl_surface());
+        self.configure_window(window_id, configure.into());
+    }
+}
+
+impl WinitState {
+    /// Apply a configure from either shell to the window.
+    pub fn configure_window(&mut self, window_id: WindowId, configure: ShellConfigure) {
 
         let pos = if let Some(pos) =
             self.window_compositor_updates.iter().position(|update| update.window_id == window_id)

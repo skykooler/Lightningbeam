@@ -197,7 +197,10 @@ impl super::Adapter {
         backend_options: wgt::GlBackendOptions,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
         let gl = context.lock();
-        let extensions = gl.supported_extensions();
+        let mut extensions = gl.supported_extensions().clone();
+        if super::is_libhybris() {
+            extensions.retain(|e| !super::LIBHYBRIS_UNUSABLE_EXTENSIONS.contains(&e.as_str()));
+        }
 
         let (vendor_const, renderer_const) = if extensions.contains("WEBGL_debug_renderer_info") {
             // emscripten doesn't enable "WEBGL_debug_renderer_info" extension by default. so, we do it manually.
@@ -628,7 +631,10 @@ impl super::Adapter {
             super::PrivateCapabilities::TEXTURE_STORAGE,
             supported((3, 0), (4, 2)),
         );
-        private_caps.set(super::PrivateCapabilities::DEBUG_FNS, gl.supports_debug());
+        private_caps.set(
+            super::PrivateCapabilities::DEBUG_FNS,
+            gl.supports_debug() && !super::is_libhybris(),
+        );
         private_caps.set(
             super::PrivateCapabilities::INVALIDATE_FRAMEBUFFER,
             supported((3, 0), (4, 3)),

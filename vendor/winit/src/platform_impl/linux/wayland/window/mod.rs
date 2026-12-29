@@ -11,8 +11,8 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
-use sctk::shell::WaylandSurface;
+use sctk::reexports::csd_frame::WindowState as XdgWindowState;
+use sctk::shell::xdg::window::WindowDecorations;
 
 use tracing::warn;
 
@@ -31,6 +31,7 @@ use crate::window::{
 use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
+use super::types::wl_shell::ShellWindow;
 use super::types::xdg_activation::XdgActivationTokenData;
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
@@ -41,7 +42,7 @@ pub use state::WindowState;
 /// The Wayland window.
 pub struct Window {
     /// Reference to the underlying SCTK window.
-    window: SctkWindow,
+    window: ShellWindow,
 
     /// Window id.
     window_id: WindowId,
@@ -104,8 +105,17 @@ impl Window {
             WindowDecorations::RequestClient
         };
 
-        let window =
-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
+        let window = match (&state.xdg_shell, &state.wl_shell) {
+            (Some(xdg_shell), _) => ShellWindow::Xdg(xdg_shell.create_window(
+                surface.clone(),
+                default_decorations,
+                &queue_handle,
+            )),
+            (None, Some(wl_shell)) => {
+                ShellWindow::WlShell(wl_shell.create_window(surface.clone(), &queue_handle))
+            },
+            (None, None) => unreachable!("WinitState needs one of the shells"),
+        };
 
         let mut window_state = WindowState::new(
             event_loop_window_target.connection.clone(),
@@ -199,6 +209,30 @@ impl Window {
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })?;
 
+        // wl_shell has no initial configure, so make one: the output's size for a full screen
+        // window, otherwise the size the window asked for.
+        if let ShellWindow::WlShell(shell_window) = &window {
+            if !window_state.lock().unwrap().is_configured() {
+                let (width, height) = if shell_window.state().contains(XdgWindowState::FULLSCREEN)
+                {
+                    state
+                        .output_state
+                        .outputs()
+                        .find_map(|output| state.output_state.info(&output))
+                        .and_then(|info| {
+                            let mode = info.modes.iter().find(|mode| mode.current)?;
+                            let scale = info.scale_factor.max(1);
+                            Some(((mode.dimensions.0 / scale) as u32, (mode.dimensions.1 / scale) as u32))
+                        })
+                        .unwrap_or((0, 0))
+                } else {
+                    (0, 0)
+                };
+                let configure = shell_window.configure(width, height);
+                state.configure_window(window_id, configure);
+            }
+        }
+
         // XXX Wait for the initial configure to arrive.
         while !window_state.lock().unwrap().is_configured() {
             event_queue.blocking_dispatch(&mut state).map_err(|error| {
@@ -227,7 +261,8 @@ impl Window {
     }
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+        let window = self.window.xdg()?.xdg_toplevel().id();
+        NonNull::new(window.as_ptr().cast())
     }
 }
 

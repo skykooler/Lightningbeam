@@ -180,7 +180,7 @@ impl super::Device {
 
         let raw = unsafe { gl.create_shader(target) }.unwrap();
         #[cfg(native)]
-        if gl.supports_debug() {
+        if gl.supports_debug() && !super::is_libhybris() {
             let name = raw.0.get();
             unsafe { gl.object_label(glow::SHADER, name, label) };
         }

@@ -127,6 +127,32 @@ use naga::FastHashMap;
 
 use crate::{CopyExtent, TextureDescriptor};
 
+/// Whether GL runs through libhybris, which runs Android GL drivers under glibc (Sailfish OS and
+/// other Linux phones). Its libGLESv2 wraps the core GL ES functions, but the extension functions
+/// that eglGetProcAddress hands out are Android's own and crash when called, so extensions that
+/// need them aren't used.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn is_libhybris() -> bool {
+    static IS_LIBHYBRIS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_LIBHYBRIS
+        .get_or_init(|| unsafe { libloading::Library::new("libhybris-common.so.1") }.is_ok())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+fn is_libhybris() -> bool {
+    false
+}
+
+/// Extensions that wgpu reaches through extension functions, which libhybris can't call.
+const LIBHYBRIS_UNUSABLE_EXTENSIONS: &[&str] = &[
+    "GL_EXT_buffer_storage",
+    "GL_EXT_draw_buffers_indexed",
+    "GL_OES_draw_buffers_indexed",
+    "GL_OVR_multiview2",
+    "GL_EXT_disjoint_timer_query",
+    "GL_KHR_debug",
+];
+
 #[derive(Clone, Debug)]
 pub struct Api;
 

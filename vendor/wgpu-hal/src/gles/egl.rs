@@ -806,7 +806,9 @@ pub struct Instance {
     wsi: WindowSystemInterface,
     flags: wgt::InstanceFlags,
     options: wgt::GlBackendOptions,
-    inner: Mutex<Inner>,
+    /// `None` until the first window on libhybris: see [`Instance::init`].
+    inner: Mutex<Option<Inner>>,
+    egl: Arc<EglInstance>,
 }
 
 impl Instance {
@@ -814,6 +816,8 @@ impl Instance {
         self.inner
             .try_lock()
             .expect("Could not lock instance. This is most-likely a deadlock.")
+            .as_ref()
+            .expect("EGL isn't set up before the first window on libhybris")
             .egl
             .display
     }
@@ -823,6 +827,8 @@ impl Instance {
         self.inner
             .try_lock()
             .expect("Could not lock instance. This is most-likely a deadlock.")
+            .as_ref()
+            .expect("EGL isn't set up before the first window on libhybris")
             .version
     }
 
@@ -830,6 +836,8 @@ impl Instance {
         self.inner
             .try_lock()
             .expect("Could not lock instance. This is most-likely a deadlock.")
+            .as_ref()
+            .expect("EGL isn't set up before the first window on libhybris")
             .config
     }
 }
@@ -898,6 +906,23 @@ impl crate::Instance for Instance {
 
         #[cfg(Emscripten)]
         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
+
+        // libhybris keeps the first EGL display it is given for the whole process, because Android
+        // has only the one, so on Wayland it has to be the window's display: wait for the window.
+        if super::is_libhybris() && egl1_5.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        {
+            log::info!("libhybris: setting up EGL with the first Wayland window");
+            return Ok(Instance {
+                wsi: WindowSystemInterface {
+                    display_owner: None,
+                    kind: WindowKind::Unknown,
+                },
+                flags: desc.flags,
+                options: desc.backend_options.gl.clone(),
+                inner: Mutex::new(None),
+                egl,
+            });
+        }
 
         let (display, display_owner, wsi_kind) = if let (Some(library), Some(egl)) =
             (wayland_library, egl1_5)
@@ -994,7 +1019,7 @@ impl crate::Instance for Instance {
 
         let inner = Inner::create(
             desc.flags,
-            egl,
+            Arc::clone(&egl),
             display,
             desc.backend_options.gl.gles_minor_version,
         )?;
@@ -1006,7 +1031,8 @@ impl crate::Instance for Instance {
             },
             flags: desc.flags,
             options: desc.backend_options.gl.clone(),
-            inner: Mutex::new(inner),
+            inner: Mutex::new(Some(inner)),
+            egl,
         })
     }
 
@@ -1018,8 +1044,30 @@ impl crate::Instance for Instance {
     ) -> Result<Surface, crate::InstanceError> {
         use raw_window_handle::RawWindowHandle as Rwh;
 
+        let mut guard = self.inner.lock();
+        #[cfg(not(Emscripten))]
+        if guard.is_none() {
+            let raw_window_handle::RawDisplayHandle::Wayland(display_handle) = display_handle
+            else {
+                return Err(crate::InstanceError::new(format!(
+                    "EGL on libhybris needs a Wayland window, not {window_handle:?}"
+                )));
+            };
+            let display = unsafe { self.egl.get_display(display_handle.display.as_ptr()) }
+                .ok_or_else(|| crate::InstanceError::new("failed to get wayland display".into()))?;
+            let mut inner = Inner::create(
+                self.flags,
+                Arc::clone(&self.egl),
+                display,
+                self.options.gles_minor_version,
+            )?;
+            inner.wl_display = Some(display_handle.display.as_ptr());
+            *guard = Some(inner);
+        }
         #[cfg_attr(any(target_os = "android", Emscripten), allow(unused_mut))]
-        let mut inner = self.inner.lock();
+        let mut inner = guard
+            .as_mut()
+            .ok_or_else(|| crate::InstanceError::new("EGL isn't set up".into()))?;
 
         match (window_handle, display_handle) {
             (Rwh::Xlib(_), _) => {}
@@ -1075,23 +1123,23 @@ impl crate::Instance for Instance {
                     use core::ops::DerefMut;
                     let display_attributes = [khronos_egl::ATTRIB_NONE];
 
-                    let display = unsafe {
-                        inner
-                            .egl
-                            .instance
-                            .upcast::<khronos_egl::EGL1_5>()
-                            .ok_or_else(|| {
-                                crate::InstanceError::new(
-                                    "EGL 1.5 is required for Wayland support".into(),
-                                )
-                            })?
-                            .get_platform_display(
+                    let display = match inner.egl.instance.upcast::<khronos_egl::EGL1_5>() {
+                        Some(egl) => unsafe {
+                            egl.get_platform_display(
                                 EGL_PLATFORM_WAYLAND_KHR,
                                 display_handle.display.as_ptr(),
                                 &display_attributes,
                             )
-                    }
-                    .map_err(instance_err("failed to get wayland display"))?;
+                        }
+                        .map_err(instance_err("failed to get wayland display"))?,
+                        // EGL 1.4 takes the Wayland display as the native display
+                        None => unsafe {
+                            inner.egl.instance.get_display(display_handle.display.as_ptr())
+                        }
+                        .ok_or_else(|| {
+                            crate::InstanceError::new("failed to get wayland display".into())
+                        })?,
+                    };
 
                     let new_inner = Inner::create(
                         self.flags,
@@ -1117,9 +1165,28 @@ impl crate::Instance for Instance {
 
         inner.egl.unmake_current();
 
+        // Without EGL_EXT_platform_wayland the instance doesn't know about Wayland, but a Wayland
+        // window still needs libwayland-egl to make its native window.
+        let wsi = match (self.wsi.kind, window_handle) {
+            (WindowKind::Unknown, Rwh::Wayland(_)) => {
+                let library = unsafe { find_library(&["libwayland-egl.so.1", "libwayland-egl.so"]) }
+                    .ok_or_else(|| {
+                        crate::InstanceError::new("unable to open libwayland-egl".into())
+                    })?;
+                WindowSystemInterface {
+                    display_owner: Some(Rc::new(DisplayOwner {
+                        library,
+                        display: DisplayRef::Wayland,
+                    })),
+                    kind: WindowKind::Wayland,
+                }
+            }
+            _ => self.wsi.clone(),
+        };
+
         Ok(Surface {
             egl: inner.egl.clone(),
-            wsi: self.wsi.clone(),
+            wsi,
             config: inner.config,
             presentable: inner.supports_native_window,
             raw_window_handle: window_handle,
@@ -1132,11 +1199,35 @@ impl crate::Instance for Instance {
         &self,
         _surface_hint: Option<&Surface>,
     ) -> Vec<crate::ExposedAdapter<super::Api>> {
-        let inner = self.inner.lock();
+        let guard = self.inner.lock();
+        let Some(inner) = guard.as_ref() else {
+            // libhybris before the first window
+            return Vec::new();
+        };
         inner.egl.make_current();
 
+        // On libhybris, take GL functions only from its libGLESv2: see `super::is_libhybris`.
+        // Kept loaded for good: the function pointers point into it.
+        static GLES_LIBRARY: std::sync::OnceLock<Option<libloading::Library>> =
+            std::sync::OnceLock::new();
+        let gles_library = GLES_LIBRARY
+            .get_or_init(|| {
+                super::is_libhybris()
+                    .then(|| unsafe { find_library(&["libGLESv2.so.2", "libGLESv2.so"]) })
+                    .flatten()
+            })
+            .as_ref();
         let mut gl = unsafe {
             glow::Context::from_loader_function(|name| {
+                if let Some(library) = gles_library {
+                    let symbol = alloc::ffi::CString::new(name).ok().and_then(|name| {
+                        library.get::<*const ffi::c_void>(name.as_bytes_with_nul()).ok()
+                    });
+                    if let Some(symbol) = symbol.map(|symbol| *symbol).filter(|p| !p.is_null()) {
+                        return symbol;
+                    }
+                    return ptr::null();
+                }
                 inner
                     .egl
                     .instance

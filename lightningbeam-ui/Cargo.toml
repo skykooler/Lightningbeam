@@ -118,6 +118,10 @@ egui-winit = { path = "../../egui-fork/crates/egui-winit" }
 epaint = { path = "../../egui-fork/crates/epaint" }
 ecolor = { path = "../../egui-fork/crates/ecolor" }
 emath = { path = "../../egui-fork/crates/emath" }
+# winit with wl_shell windows, and wgpu-hal working with libhybris, for Sailfish OS.
+# See README.lightningbeam.md in each folder.
+winit = { path = "../vendor/winit" }
+wgpu-hal = { path = "../vendor/wgpu-hal" }
 
 # Vello's shaders with an upstream fix backported (GPU page faults and freezes on iPhone and Mali).
 # Remove when upgrading to Vello 0.12.1+; see vendor/vello_shaders/README.lightningbeam.md.

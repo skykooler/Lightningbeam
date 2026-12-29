@@ -22,9 +22,7 @@ use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as 
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
 use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
-use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
-use sctk::shell::xdg::XdgSurface;
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::DecorationMode;
 use sctk::shm::slot::SlotPool;
 use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
@@ -36,6 +34,7 @@ use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::wl_shell::{ShellConfigure, ShellWindow};
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -64,7 +63,7 @@ pub struct WindowState {
     custom_cursor_pool: Arc<Mutex<SlotPool>>,
 
     /// The last received configure.
-    pub last_configure: Option<WindowConfigure>,
+    pub last_configure: Option<ShellConfigure>,
 
     /// The pointers observed on the window.
     pub pointers: Vec<Weak<ThemedPointer<WinitPointerData>>>,
@@ -151,7 +150,7 @@ pub struct WindowState {
     has_pending_move: Option<u32>,
 
     /// The underlying SCTK window.
-    pub window: Window,
+    pub window: ShellWindow,
 
     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
@@ -168,7 +167,7 @@ impl WindowState {
         queue_handle: &QueueHandle<WinitState>,
         winit_state: &WinitState,
         initial_size: Size,
-        window: Window,
+        window: ShellWindow,
         theme: Option<Theme>,
     ) -> Self {
         let compositor = winit_state.compositor_state.clone();
@@ -261,7 +260,7 @@ impl WindowState {
 
     pub fn configure(
         &mut self,
-        configure: WindowConfigure,
+        configure: ShellConfigure,
         shm: &Shm,
         subcompositor: &Option<Arc<SubcompositorState>>,
     ) -> bool {
@@ -273,13 +272,16 @@ impl WindowState {
             self.stateless_size = self.size;
         }
 
-        if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
-            configure.decoration_mode == DecorationMode::Client
-                && self.frame.is_none()
-                && !self.csd_fails
-        }) {
+        if let (Some(subcompositor), Some(xdg_window)) = (
+            subcompositor.as_ref().filter(|_| {
+                configure.decoration_mode == DecorationMode::Client
+                    && self.frame.is_none()
+                    && !self.csd_fails
+            }),
+            self.window.xdg(),
+        ) {
             match WinitFrame::new(
-                &self.window,
+                xdg_window,
                 shm,
                 #[cfg(feature = "sctk-adwaita")]
                 self.compositor.clone(),
@@ -367,7 +369,7 @@ impl WindowState {
     /// Compute the bounds for the inner size of the surface.
     fn inner_size_bounds(
         &self,
-        configure: &WindowConfigure,
+        configure: &ShellConfigure,
     ) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
         let configure_bounds = match configure.suggested_bounds {
             Some((width, height)) => (NonZeroU32::new(width), NonZeroU32::new(height)),
@@ -386,19 +388,17 @@ impl WindowState {
     }
 
     #[inline]
-    fn is_stateless(configure: &WindowConfigure) -> bool {
+    fn is_stateless(configure: &ShellConfigure) -> bool {
         !(configure.is_maximized() || configure.is_fullscreen() || configure.is_tiled())
     }
 
     /// Start interacting drag resize.
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
-
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
             let seat = data.seat();
-            xdg_toplevel.resize(seat, serial, direction.into());
+            self.window.resize(seat, serial, direction.into());
         });
 
         Ok(())
@@ -406,12 +406,11 @@ impl WindowState {
 
     /// Start the window drag.
     pub fn drag_window(&self) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
             let seat = data.seat();
-            xdg_toplevel._move(seat, serial);
+            self.window.move_(seat, serial);
         });
 
         Ok(())
@@ -667,7 +666,7 @@ impl WindowState {
         self.reload_transparency_hint();
 
         // Set the window geometry.
-        self.window.xdg_surface().set_window_geometry(
+        self.window.set_window_geometry(
             x,
             y,
             outer_size.width as i32,
