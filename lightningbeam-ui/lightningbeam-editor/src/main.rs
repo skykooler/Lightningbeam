@@ -36,6 +36,7 @@ use theme::{Theme, ThemeMode};
 mod waveform_gpu;
 mod cqt_gpu;
 mod gpu_brush;
+mod gpu_selftest;
 
 mod raster_tool;
 
@@ -1909,6 +1910,12 @@ impl EditorApp {
             Some(info) => eprintln!("GPU: {} | backend {:?} | driver {} {}", info.name, info.backend, info.driver, info.driver_info),
             None => eprintln!("GPU: no wgpu render state (software or unknown renderer)"),
         }
+        // GPU self-test (see `gpu_selftest`): saves what the brush and Vello draw, to compare GPUs
+        if let (Some(rs), Some(folder)) = (cc.wgpu_render_state.as_ref(), std::env::var_os("LB_GPU_SELFTEST")) {
+            gpu_selftest::run(&rs.device, &rs.queue, std::path::Path::new(&folder));
+            std::process::exit(0);
+        }
+
         // Get surface format (defaults to Rgba8Unorm if render_state not available)
         let target_format = cc.wgpu_render_state.as_ref()
             .map(|rs| rs.target_format)
