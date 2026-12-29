@@ -217,7 +217,12 @@ pub struct Keyboard {
     shared: Arc<Mutex<Shared>>,
     requests: mpsc::Sender<Request>,
     focused: bool,
+    /// When a text field last wanted the keyboard
+    last_wanted: Option<std::time::Instant>,
 }
+
+/// How long the keyboard stays after its text field goes, in case it's back
+const HIDE_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn server_address() -> Option<String> {
     let session = zbus::blocking::Connection::session().ok();
@@ -287,16 +292,28 @@ impl Keyboard {
             shared,
             requests,
             focused: false,
+            last_wanted: None,
         })
     }
 
-    /// Show or hide the keyboard to match whether a text field has focus. Call once a frame.
+    /// Show or hide the keyboard to match whether a text field has focus. Call at the end of a frame.
     pub fn update(&mut self, ctx: &egui::Context) {
-        let wants = ctx.wants_keyboard_input();
-        if wants != self.focused {
+        // As on the other phones, only a focused text field drawn this frame wants it, not any focused
+        // widget
+        let wants = ctx.memory(|m| m.focused().is_some()) && ctx.output(|o| o.ime.is_some());
+        let now = std::time::Instant::now();
+        if wants {
+            self.last_wanted = Some(now);
+        }
+        // A field can be missing for a frame or two while the layout makes room for the keyboard, so
+        // only hide it once nothing has wanted it for a moment
+        let hide = !wants && self.last_wanted.is_none_or(|at| now - at > HIDE_AFTER);
+        if wants && !self.focused || hide && self.focused {
             self.focused = wants;
             self.shared.lock().unwrap().hidden_by_keyboard = false;
             let _ = self.requests.send(Request::Focus(wants));
+        } else if !wants && self.focused {
+            ctx.request_repaint_after(HIDE_AFTER);
         }
     }
 
