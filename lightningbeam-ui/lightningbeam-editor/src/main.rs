@@ -15,6 +15,7 @@ use uuid::Uuid;
 #[macro_use]
 #[path = "../../../daw-backend/src/print.rs"]
 mod print;
+mod frame_log;
 
 mod mobile;
 mod panes;
@@ -7050,6 +7051,7 @@ impl eframe::App for EditorApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _frame_start = std::time::Instant::now();
+        let _frame_log = frame_log::Frame::start(ctx, self.is_playing);
 
         // Apply the theme's palette to egui's global visuals so the standard widgets (dialogs, pane
         // chrome, text) share the same colors as the mobile UI and respond to light/dark/user themes.

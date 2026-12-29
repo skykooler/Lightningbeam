@@ -311,6 +311,35 @@ struct InstanceVelloResources {
     hdr_texture_view: Option<wgpu::TextureView>,
     /// Bind group for HDR to sRGB conversion
     hdr_blit_bind_group: Option<wgpu::BindGroup>,
+    /// The background's and the overlay's last Vello renders, kept in the buffer pool with the
+    /// fingerprint of the scene each came from, so an unchanged scene isn't rendered again (a
+    /// Vello render costs a phone's GL driver ~8 ms however little it draws)
+    background_cache: Option<(u64, lightningbeam_core::gpu::BufferHandle)>,
+    overlay_cache: Option<(u64, lightningbeam_core::gpu::BufferHandle)>,
+}
+
+/// A fingerprint of everything a Vello render of `scene` at this size depends on, or None for a
+/// scene that draws images, gradients or glyphs (their data isn't all in the encoding)
+fn scene_fingerprint(scene: &vello::Scene, width: u32, height: u32, aa: vello::AaConfig) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let e = scene.encoding();
+    let r = &e.resources;
+    if !(r.patches.is_empty() && r.color_stops.is_empty() && r.glyphs.is_empty() && r.glyph_runs.is_empty()) {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (width, height, std::mem::discriminant(&aa), e.n_paths, e.n_path_segments, e.n_clips, e.n_open_clips, e.flags).hash(&mut h);
+    for bytes in [
+        bytemuck::cast_slice::<_, u8>(&e.path_tags),
+        bytemuck::cast_slice(&e.path_data),
+        bytemuck::cast_slice(&e.draw_tags),
+        bytemuck::cast_slice(&e.draw_data),
+        bytemuck::cast_slice(&e.transforms),
+        bytemuck::cast_slice(&e.styles),
+    ] {
+        bytes.hash(&mut h);
+    }
+    Some(h.finish())
 }
 
 /// Container for all Vello instances, stored in egui's CallbackResources
@@ -615,6 +644,8 @@ impl InstanceVelloResources {
             hdr_texture: None,
             hdr_texture_view: None,
             hdr_blit_bind_group: None,
+            background_cache: None,
+            overlay_cache: None,
         }
     }
 
@@ -833,6 +864,9 @@ struct VelloRenderContext {
     /// When `Some`, readback this B-canvas into `RASTER_READBACK_RESULTS` after
     /// dispatching GPU tool work.  Set on mouseup by the unified raster tool commit path.
     pending_tool_readback_b: Option<uuid::Uuid>,
+    /// (keyframe, B canvas): a stroke committed exactly B's pixels to the keyframe, so B becomes
+    /// its display texture
+    pending_layer_texture_adoption: Option<(uuid::Uuid, uuid::Uuid)>,
     /// Miss-sink for on-demand raster keyframe pixel faulting (Phase 3 paging).
     /// When the compositor wants to upload an idle raster keyframe whose `raw_pixels`
     /// aren't resident, it inserts the keyframe id here; the App drains this at the
@@ -855,6 +889,9 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let started = std::time::Instant::now();
+        #[allow(clippy::redundant_closure_call)]
+        let out = (|| -> Vec<wgpu::CommandBuffer> {
         // `prepare_renderer` adds it at launch, and stages only draw once that's finished
         let Some(map) = resources.get_mut::<VelloResourcesMap>() else { return Vec::new() };
         let shared = match map.shared.get() {
@@ -883,6 +920,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         use vello::kurbo::Affine;
         let camera_transform = Affine::translate((self.ctx.pan_offset.x as f64, self.ctx.pan_offset.y as f64))
             * Affine::scale(self.ctx.zoom as f64);
+        crate::frame_log::parts(&[("zoom%", self.ctx.zoom as f64 * 100.0)]);
 
         // Overlay transform: camera + clip instance transform (for rendering overlays in clip-local space)
         let overlay_transform = if let (Some(parent_layer_id), Some(instance_id)) = (self.ctx.editing_parent_layer_id, self.ctx.editing_instance_id) {
@@ -924,6 +962,11 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     gpu_brush.remove_canvas(&kf_id);
                 }
             }
+            // A committed stroke's output canvas becomes its keyframe's display texture (below,
+            // once the keyframe's stale one is removed), so it isn't uploaded again
+            let adopted = self.ctx.pending_layer_texture_adoption.and_then(|(kf, b)| {
+                shared.gpu_brush.lock().ok()?.canvases.get(&b).cloned().map(|canvas| (kf, canvas))
+            });
             // Process the bulk-removal list (A/B/C canvases from finished tool ops).
             // The Vec was moved into this callback by StagePane via std::mem::take,
             // so it is already gone from StagePane; no drain needed.
@@ -944,6 +987,11 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     }
                 }
             }
+            if let Some((kf, canvas)) = adopted {
+                if let Ok(mut gpu_brush) = shared.gpu_brush.lock() {
+                    gpu_brush.adopt_layer_texture(kf, canvas);
+                }
+            }
             let _t_after_removals = std::time::Instant::now();
 
             // First-frame canvas initialization for the unified raster tool workspace.
@@ -951,10 +999,17 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             // B and C start zero-initialized (transparent).
             if let Some(ref init) = self.ctx.pending_workspace_init {
                 if let Ok(mut gpu_brush) = shared.gpu_brush.lock() {
-                    // A canvas: source pixels.
-                    gpu_brush.ensure_canvas(device, init.a_canvas_id, init.width, init.height);
-                    if let Some(canvas) = gpu_brush.canvases.get(&init.a_canvas_id) {
-                        canvas.upload(queue, &init.a_pixels);
+                    // A canvas: source pixels. The layer's display texture already holds them, ready
+                    // to read; converting and uploading them again stalls a phone ~300 ms.
+                    let shown = init.source_keyframe
+                        .and_then(|kf| gpu_brush.layer_texture(&kf, init.width, init.height));
+                    if let Some(shown) = shown {
+                        gpu_brush.canvases.insert(init.a_canvas_id, shown);
+                    } else {
+                        gpu_brush.ensure_canvas(device, init.a_canvas_id, init.width, init.height);
+                        if let Some(canvas) = gpu_brush.canvases.get(&init.a_canvas_id) {
+                            canvas.upload(queue, &init.a_pixels);
+                        }
                     }
                     // B canvas: output (zero-initialized by GPU allocation).
                     gpu_brush.ensure_canvas(device, init.b_canvas_id, init.width, init.height);
@@ -1414,13 +1469,30 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             // First, render background and composite it
             // The background scene contains only a rectangle at document bounds,
             // so we use TRANSPARENT base_color to not fill the whole viewport
-            let bg_srgb_handle = buffer_pool.acquire(device, layer_spec);
+            let _bg_timer = crate::frame_log::Timer::new("background");
+            // An unchanged background composites its last render
+            let bg_fingerprint = if composite_result.background_cpu.is_none() {
+                scene_fingerprint(&composite_result.background, width, height, aa_method)
+            } else {
+                None
+            };
+            let bg_cached = match (bg_fingerprint, instance_resources.background_cache) {
+                (Some(f), Some((cached, handle))) if f == cached && buffer_pool.is_in_use(handle) => Some(handle),
+                _ => None,
+            };
+            if bg_cached.is_none() {
+                if let Some((_, old)) = instance_resources.background_cache.take() {
+                    buffer_pool.release(old);
+                }
+            }
+            let bg_srgb_handle = bg_cached.unwrap_or_else(|| buffer_pool.acquire(device, layer_spec));
             let bg_hdr_handle = buffer_pool.acquire(device, hdr_spec);
             if let (Some(bg_srgb_view), Some(bg_hdr_view), Some(hdr_view)) = (
                 buffer_pool.get_view(bg_srgb_handle),
                 buffer_pool.get_view(bg_hdr_handle),
                 &instance_resources.hdr_texture_view,
             ) {
+              if bg_cached.is_none() {
                 // Render background scene with transparent base (scene has the bg rect)
                 let bg_render_params = vello::RenderParams {
                     base_color: vello::peniko::Color::TRANSPARENT,
@@ -1438,6 +1510,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     renderer.render_to_texture(device, queue, &composite_result.background, bg_srgb_view, &bg_render_params).ok();
                 }
                 cput.vello_ms += _t.elapsed().as_secs_f64() * 1000.0;
+              }
 
                 // Convert sRGB to linear HDR
                 let mut convert_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1473,8 +1546,14 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 queue.submit(Some(encoder.finish()));
                 cput.submit_ms += _t.elapsed().as_secs_f64() * 1000.0;
             }
-            buffer_pool.release(bg_srgb_handle);
             buffer_pool.release(bg_hdr_handle);
+            match bg_fingerprint {
+                Some(f) => instance_resources.background_cache = Some((f, bg_srgb_handle)),
+                None => buffer_pool.release(bg_srgb_handle),
+            }
+            crate::frame_log::parts(&[("bg-cached", if bg_cached.is_some() { 1.0 } else { 0.0 })]);
+            drop(_bg_timer);
+            let _setup_timer = crate::frame_log::Timer::new("layer-setup");
 
             // Selection mask for the float canvas blit, if the selection hides any of the float.
             let float_mask_view = shared.float_mask.lock().unwrap().view_for(
@@ -1486,8 +1565,19 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             // Lock effect processor
             let mut effect_processor = shared.effect_processor.lock().unwrap();
 
+            drop(_setup_timer);
+            crate::frame_log::parts(&[("layers", composite_result.layers.len() as f64)]);
             // Now render and composite each layer incrementally
             for rendered_layer in &composite_result.layers {
+                let _layer_timer = crate::frame_log::Timer::new(match &rendered_layer.layer_type {
+                    RenderedLayerType::Vector => "L-vector",
+                    RenderedLayerType::Raster { .. } => "L-raster",
+                    RenderedLayerType::Video { .. } => "L-video",
+                    RenderedLayerType::Float { .. } => "L-float",
+                    RenderedLayerType::Effect { .. } => "L-effect",
+                    #[allow(unreachable_patterns)]
+                    _ => "L-other",
+                });
                 // Determine which GPU canvas (if any) to blit for this layer.
                 //
                 // Priority order:
@@ -1547,6 +1637,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 // If the full pixels aren't resident, fall back to the low-res proxy:
                 // (kf_id, logical_w, logical_h) so the blit upscales it to full size.
                 let mut raster_proxy_blit: Option<(uuid::Uuid, u32, u32)> = None;
+                let _cache_timer = crate::frame_log::Timer::new("raster-cache");
                 let raster_cache_kf: Option<uuid::Uuid> = if gpu_canvas_kf.is_none() {
                     // Find the active keyframe for this raster layer.
                     let doc = &self.ctx.document;
@@ -1617,6 +1708,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                     None
                 };
 
+                drop(_cache_timer);
                 // Flattening groups multiplies the entry count, so skip entries with nothing to
                 // draw rather than burning a full-viewport HDR buffer + Vello pass + composite on
                 // them. But keep an empty entry when it still has work: a tool is painting into
@@ -2239,6 +2331,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
             scene
         };
 
+        let _t_overlay_build = std::time::Instant::now();
         // Active raster-layer border: a black+yellow dashed outline of the layer's canvas bounds (in
         // document space) so its size is visible — especially when it differs from the document (e.g.
         // after a doc resize). Two strokes sharing one dash pattern, offset by a dash so the yellow
@@ -3180,8 +3273,14 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                 // HDR mode: First render overlays to HDR texture, then blit to output
 
                 // Step 1: Render overlay scene (selection handles, drag previews, etc.) to HDR texture
-                // The overlay scene was built above with all the UI elements
-                if let Some(hdr_view) = &instance_resources.hdr_texture_view {
+                // The overlay scene was built above with all the UI elements. Most frames have none,
+                // and a Vello render, conversion and composite cost a phone's GL driver ~10 ms.
+                let _t_overlay = std::time::Instant::now();
+                crate::frame_log::parts(&[
+                    ("overlay-build", (_t_overlay - _t_overlay_build).as_secs_f64() * 1000.0),
+                    ("overlay-empty", if scene.encoding().is_empty() { 1.0 } else { 0.0 }),
+                ]);
+                if let (false, Some(hdr_view)) = (scene.encoding().is_empty(), &instance_resources.hdr_texture_view) {
                     let mut buffer_pool = shared.buffer_pool.lock().unwrap();
                     let overlay_srgb_spec = lightningbeam_core::gpu::BufferSpec::new(
                         width,
@@ -3193,13 +3292,25 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         height,
                         lightningbeam_core::gpu::BufferFormat::Rgba16Float,
                     );
-                    let overlay_srgb_handle = buffer_pool.acquire(device, overlay_srgb_spec);
+                    // An unchanged overlay composites its last render
+                    let overlay_fingerprint = scene_fingerprint(&scene, width, height, aa_method);
+                    let overlay_cached = match (overlay_fingerprint, instance_resources.overlay_cache) {
+                        (Some(f), Some((cached, handle))) if f == cached && buffer_pool.is_in_use(handle) => Some(handle),
+                        _ => None,
+                    };
+                    if overlay_cached.is_none() {
+                        if let Some((_, old)) = instance_resources.overlay_cache.take() {
+                            buffer_pool.release(old);
+                        }
+                    }
+                    let overlay_srgb_handle = overlay_cached.unwrap_or_else(|| buffer_pool.acquire(device, overlay_srgb_spec));
                     let overlay_hdr_handle = buffer_pool.acquire(device, overlay_hdr_spec);
 
                     if let (Some(overlay_srgb_view), Some(overlay_hdr_view)) = (
                         buffer_pool.get_view(overlay_srgb_handle),
                         buffer_pool.get_view(overlay_hdr_handle),
                     ) {
+                      if overlay_cached.is_none() {
                         // Render overlay scene to sRGB buffer
                         let overlay_params = vello::RenderParams {
                             base_color: vello::peniko::Color::TRANSPARENT,
@@ -3211,6 +3322,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         if let Ok(mut renderer) = shared.renderer.lock() {
                             renderer.render_to_texture(device, queue, &scene, overlay_srgb_view, &overlay_params).ok();
                         }
+                      }
 
                         // Convert sRGB to linear HDR (same as main document layers)
                         let mut convert_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3236,11 +3348,17 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
                         queue.submit(Some(encoder.finish()));
                     }
 
-                    buffer_pool.release(overlay_srgb_handle);
                     buffer_pool.release(overlay_hdr_handle);
+                    match overlay_fingerprint {
+                        Some(f) => instance_resources.overlay_cache = Some((f, overlay_srgb_handle)),
+                        None => buffer_pool.release(overlay_srgb_handle),
+                    }
+                    crate::frame_log::parts(&[("overlay-cached", if overlay_cached.is_some() { 1.0 } else { 0.0 })]);
                     drop(buffer_pool);
                 }
 
+                let _t_output = std::time::Instant::now();
+                crate::frame_log::parts(&[("overlay", (_t_output - _t_overlay).as_secs_f64() * 1000.0)]);
                 // Step 2: Blit HDR texture to output with linear→sRGB conversion
                 if let Some(hdr_bind_group) = &instance_resources.hdr_blit_bind_group {
                     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3275,6 +3393,7 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
 
                     queue.submit(Some(encoder.finish()));
                 }
+                crate::frame_log::parts(&[("output", _t_output.elapsed().as_secs_f64() * 1000.0)]);
             } else {
                 // Legacy mode: Direct single-scene rendering
                 let render_params = vello::RenderParams {
@@ -3380,6 +3499,16 @@ impl egui_wgpu::CallbackTrait for VelloCallback {
         }
 
         Vec::new()
+        })();
+        // The frame log's stage timing: this step's CPU time, then how long the GPU takes to
+        // finish what it submitted (waiting for it, so only while logging)
+        if crate::frame_log::enabled() {
+            let cpu = started.elapsed();
+            let waited = std::time::Instant::now();
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            crate::frame_log::stage(cpu, waited.elapsed());
+        }
+        out
     }
 
     fn paint(
@@ -3541,6 +3670,8 @@ pub struct StagePane {
     /// B-canvas UUID to readback into RASTER_READBACK_RESULTS on the next prepare().
     /// Set on mouseup when `tool.finish()` returns true; forwarded to VelloRenderContext.
     pending_tool_readback_b: Option<uuid::Uuid>,
+    /// See the render context's field of this name
+    pending_layer_texture_adoption: Option<(uuid::Uuid, uuid::Uuid)>,
 
     /// Synthetic drag/click override for test mode replay (debug builds only)
     #[cfg(debug_assertions)]
@@ -4277,6 +4408,7 @@ impl StagePane {
             pending_layer_cache_removals: Vec::new(),
             active_tool_awaiting_readback: false,
             pending_tool_readback_b: None,
+            pending_layer_texture_adoption: None,
             #[cfg(debug_assertions)]
             replay_override: None,
             text_edit_layer: None,
@@ -6909,6 +7041,7 @@ impl StagePane {
                 c_canvas_id: c_id,
                 width: w,
                 height: h,
+                source_keyframe: None,
             };
             Some((ws, init))
         } else {
@@ -6965,6 +7098,7 @@ impl StagePane {
                 c_canvas_id: c_id,
                 width: w,
                 height: h,
+                source_keyframe: Some(_kf_id),
             };
             Some((ws, init))
         }
@@ -13918,6 +14052,7 @@ impl PaneRenderer for StagePane {
                         use lightningbeam_core::actions::RasterStrokeAction;
                         // If a selection was active at stroke-start, restore any pixels
                         // outside the selection outline to their pre-stroke values.
+                        let unmasked = self.stroke_clip_selection.is_none();
                         let canvas_after = match self.stroke_clip_selection.take() {
                             None => readback.pixels,
                             Some(sel) => {
@@ -13943,7 +14078,18 @@ impl PaneRenderer for StagePane {
                         );
                         // execute() sets raw_pixels = buffer_after so future Vello renders
                         // and file saves see the completed stroke.
-                        let _ = shared.action_executor.execute(Box::new(action));
+                        let committed = shared.action_executor.execute(Box::new(action)).is_ok();
+                        // Unmasked, the keyframe now holds exactly the tool's B canvas
+                        if committed && unmasked && self.active_tool_awaiting_readback {
+                            if let Some((_, ws)) = &self.active_raster_tool {
+                                let doc = shared.action_executor.document();
+                                let kf = doc.get_layer(&layer_id).and_then(|l| match l {
+                                    lightningbeam_core::layer::AnyLayer::Raster(rl) => rl.keyframe_at(time).map(|kf| kf.id),
+                                    _ => None,
+                                });
+                                self.pending_layer_texture_adoption = kf.map(|kf| (kf, ws.b_canvas_id));
+                            }
+                        }
                     }
                     // raw_pixels is now up to date; switch compositing back to the Vello
                     // scene.  Schedule the GPU canvas for removal at the start of the next
@@ -14595,6 +14741,7 @@ impl PaneRenderer for StagePane {
                 .and_then(|(tool, _)| tool.take_pending_gpu_work()),
             pending_layer_cache_removals: std::mem::take(&mut self.pending_layer_cache_removals),
             pending_tool_readback_b: self.pending_tool_readback_b.take(),
+            pending_layer_texture_adoption: self.pending_layer_texture_adoption.take(),
             raster_fault_requests: std::sync::Arc::clone(shared.raster_fault_requests),
         }};
 

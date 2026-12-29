@@ -83,6 +83,9 @@ pub struct WorkspaceInitPacket {
     pub c_canvas_id: Uuid,
     pub width:  u32,
     pub height: u32,
+    /// The layer keyframe `a_pixels` are the current pixels of, if any: its display texture can
+    /// stand in for the upload
+    pub source_keyframe: Option<Uuid>,
 }
 
 // ── ActiveToolRender ──────────────────────────────────────────────────────────

@@ -30,6 +30,13 @@ pub fn update_prepare_timing(
     scene_build_ms: f64,
     composite_ms: f64,
 ) {
+    crate::frame_log::parts(&[
+        ("prep", total_ms),
+        ("removals", removals_ms),
+        ("dispatch", gpu_dispatches_ms),
+        ("scene", scene_build_ms),
+        ("composite", composite_ms),
+    ]);
     let cell = LAST_PREPARE_TIMING.get_or_init(|| Mutex::new(PrepareTiming::default()));
     if let Ok(mut t) = cell.lock() {
         t.total_ms         = total_ms;
@@ -96,6 +103,13 @@ static COMPOSITE_CPU: OnceLock<Mutex<CompositeCpuBreakdown>> = OnceLock::new();
 
 /// Called from `VelloCallback::prepare()` with the composite CPU breakdown.
 pub fn update_composite_cpu(b: CompositeCpuBreakdown) {
+    crate::frame_log::parts(&[
+        (" vello", b.vello_ms),
+        (" convert", b.convert_ms),
+        (" blit", b.blit_ms),
+        (" compositor", b.composite_ms),
+        (" submit", b.submit_ms),
+    ]);
     let cell = COMPOSITE_CPU.get_or_init(|| Mutex::new(CompositeCpuBreakdown::default()));
     if let Ok(mut t) = cell.lock() {
         *t = b;

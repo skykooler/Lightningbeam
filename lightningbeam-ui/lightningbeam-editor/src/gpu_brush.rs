@@ -161,6 +161,7 @@ fn srgb_to_linear_f16(pixels: &[u8]) -> Vec<u8> {
 /// A pair of textures used for double-buffered canvas rendering.
 ///
 /// `current` indexes the texture that holds the up-to-date canvas state.
+#[derive(Clone)]
 pub struct CanvasPair {
     pub textures: [wgpu::Texture; 2],
     pub views:    [wgpu::TextureView; 2],
@@ -1879,6 +1880,23 @@ impl GpuBrushEngine {
     }
 
     /// Remove the cached texture for a raster layer keyframe (e.g. when deleted or edited).
+    /// The display texture of `kf_id`, if it's cached at this size, to use as a tool's source
+    /// canvas without uploading the pixels again (the two share the GPU textures; tools only
+    /// read their source)
+    pub fn layer_texture(&self, kf_id: &Uuid, w: u32, h: u32) -> Option<CanvasPair> {
+        self.raster_layer_cache.get(kf_id).filter(|c| c.width == w && c.height == h).cloned()
+    }
+
+    /// Show `canvas` as `kf_id`'s display texture: a finished stroke's output canvas, whose
+    /// pixels the keyframe now holds, so they needn't be uploaded again
+    pub fn adopt_layer_texture(&mut self, kf_id: Uuid, canvas: CanvasPair) {
+        self.raster_layer_cache.insert(kf_id, canvas);
+        if let Some(pos) = self.raster_layer_lru.iter().position(|id| *id == kf_id) {
+            self.raster_layer_lru.remove(pos);
+        }
+        self.raster_layer_lru.push(kf_id);
+    }
+
     pub fn remove_layer_texture(&mut self, kf_id: &Uuid) {
         let mut changed = self.raster_layer_cache.remove(kf_id).is_some();
         if changed {
