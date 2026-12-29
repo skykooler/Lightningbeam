@@ -68,7 +68,7 @@ const SYNC_TILE: u32 = 128;
 
 /// Coalesced copy rectangles (x, y, w, h) covering the tiles touched by `dabs`,
 /// clamped to the canvas. Adjacent tiles in a row are merged into one rectangle
-/// to keep the number of `copy_texture_to_texture` calls small.
+/// to keep the number of copy dispatches small.
 fn dirty_tile_rects(dabs: &[GpuDab], canvas_w: u32, canvas_h: u32) -> Vec<(u32, u32, u32, u32)> {
     if canvas_w == 0 || canvas_h == 0 || dabs.is_empty() {
         return Vec::new();
@@ -117,6 +117,20 @@ fn dirty_tile_rects(dabs: &[GpuDab], canvas_w: u32, canvas_h: u32) -> Vec<(u32, 
 // ---------------------------------------------------------------------------
 // Per-keyframe canvas texture pair (ping-pong)
 // ---------------------------------------------------------------------------
+
+/// Copies a rectangle of one canvas texture into the other, as a compute shader
+const RECT_COPY_WGSL: &str = r#"
+@group(0) @binding(0) var from_tex: texture_2d<f32>;
+@group(0) @binding(1) var to_tex: texture_storage_2d<rgba16float, write>;
+struct Rect { x: u32, y: u32, w: u32, h: u32 }
+@group(0) @binding(2) var<uniform> rect: Rect;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= rect.w || id.y >= rect.h) { return; }
+    let p = vec2<i32>(i32(rect.x + id.x), i32(rect.y + id.y));
+    textureStore(to_tex, p, textureLoad(from_tex, p, 0));
+}
+"#;
 
 /// Decode sRGB-premultiplied RGBA8 → linear premultiplied RGBA f16 for the GPU canvas.
 /// LUT-driven so there is no per-pixel powf / float conversion, and split between threads because
@@ -221,13 +235,9 @@ impl CanvasPair {
         }
     }
 
-    /// Source (current, authoritative) texture.
-    pub fn src(&self) -> &wgpu::Texture { &self.textures[self.current] }
-    /// Source texture view.
+    /// Source (current, authoritative) texture view.
     pub fn src_view(&self) -> &wgpu::TextureView { &self.views[self.current] }
-    /// Destination (write target) texture.
-    pub fn dst(&self) -> &wgpu::Texture { &self.textures[1 - self.current] }
-    /// Destination texture view.
+    /// Destination (write target) texture view.
     pub fn dst_view(&self) -> &wgpu::TextureView { &self.views[1 - self.current] }
     /// Commit the just-completed dispatch: make dst the new source.
     pub fn swap(&mut self) { self.current = 1 - self.current; }
@@ -1216,6 +1226,8 @@ pub struct SkinCelInput<'a> {
 pub struct GpuBrushEngine {
     compute_pipeline:   wgpu::ComputePipeline,
     compute_bg_layout:  wgpu::BindGroupLayout,
+    /// Copies rectangles of a canvas's newly painted texture to the other (see `RECT_COPY_WGSL`)
+    rect_copy_pipeline: wgpu::ComputePipeline,
 
     /// Lazily created on first raster transform use.
     transform_pipeline: Option<RasterTransformPipeline>,
@@ -1390,6 +1402,20 @@ impl GpuBrushEngine {
             gradient_fill_pipeline: None,
             composite_pipeline: None,
             readback_srgb_pipeline: None,
+            rect_copy_pipeline: {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("canvas_rect_copy"),
+                    source: wgpu::ShaderSource::Wgsl(RECT_COPY_WGSL.into()),
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("canvas_rect_copy"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
             readback_scratch:   None,
             canvases:           HashMap::new(),
             displacement_bufs:  HashMap::new(),
@@ -1552,24 +1578,36 @@ impl GpuBrushEngine {
 
         // Step 3: Sync only the tiles these dabs touched from dst back to src, so
         // both ping-pong textures stay identical and authoritative — only the bytes
-        // that actually changed are moved (no full-canvas copy). The copies share
-        // the compute encoder, so wgpu orders them after the dispatch writes.
-        for (rx, ry, rw, rh) in dirty_tile_rects(dabs, canvas_w, canvas_h) {
-            compute_enc.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture:   canvas.dst(),
-                    mip_level: 0,
-                    origin:    wgpu::Origin3d { x: rx, y: ry, z: 0 },
-                    aspect:    wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture:   canvas.src(),
-                    mip_level: 0,
-                    origin:    wgpu::Origin3d { x: rx, y: ry, z: 0 },
-                    aspect:    wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+        // that actually changed are moved (no full-canvas copy). This is a compute
+        // pass rather than copy_texture_to_texture: on GLES that copy goes through a
+        // framebuffer, and Adreno's driver (Sailfish) could read the tiles before the
+        // dab pass had written them once the app had presented a frame, so earlier
+        // dabs went missing in blocks. Sharing the encoder, it runs after the dab pass.
+        {
+            let mut pass = compute_enc.begin_compute_pass(
+                &wgpu::ComputePassDescriptor { label: Some("canvas_rect_copy"), timestamp_writes: None },
             );
+            pass.set_pipeline(&self.rect_copy_pipeline);
+            for (rx, ry, rw, rh) in dirty_tile_rects(dabs, canvas_w, canvas_h) {
+                let rect = device.create_buffer(&wgpu::BufferDescriptor {
+                    label:              Some("canvas_rect_copy_rect"),
+                    size:               16,
+                    usage:              wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&rect, 0, bytemuck::cast_slice(&[rx, ry, rw, rh]));
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label:   Some("canvas_rect_copy"),
+                    layout:  &self.rect_copy_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(canvas.dst_view()) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(canvas.src_view()) },
+                        wgpu::BindGroupEntry { binding: 2, resource: rect.as_entire_binding() },
+                    ],
+                });
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+            }
         }
         queue.submit(Some(compute_enc.finish()));
 
