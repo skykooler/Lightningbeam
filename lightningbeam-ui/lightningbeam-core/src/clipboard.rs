@@ -698,6 +698,12 @@ pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
     clipboard_platform::get_image()
 }
 
+/// Sailfish's clipboard isn't reachable yet, so only what's copied in the app can be pasted
+#[cfg(sailfish)]
+pub fn read_raster_image() -> Option<(Vec<u8>, u32, u32)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

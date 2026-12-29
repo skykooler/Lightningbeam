@@ -370,7 +370,12 @@ impl super::Adapter {
             log::warn!("Max vertex shader SSBO == 0 and SSTO != 0. Interpreting as false zero.");
         }
 
-        let max_storage_buffers_per_shader_stage = if vertex_shader_storage_blocks == 0 {
+        let max_storage_buffers_per_shader_stage = if super::is_libhybris() && supports_storage {
+            // wgpu has one limit for every stage, but Adreno allows compute shaders far more storage
+            // buffers than others (24 rather than 4 on an Adreno 510). Only compute shaders need many,
+            // so use theirs; a vertex or fragment shader using more than its own limit fails to link.
+            (unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_SHADER_STORAGE_BLOCKS) } as u32)
+        } else if vertex_shader_storage_blocks == 0 {
             fragment_shader_storage_blocks
         } else {
             vertex_shader_storage_blocks.min(fragment_shader_storage_blocks)

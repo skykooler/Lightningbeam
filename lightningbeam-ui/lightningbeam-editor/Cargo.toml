@@ -63,10 +63,13 @@ memory-stats = "1.1"
 [dev-dependencies]
 regex = "1"
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android", sailfish)))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 # On iOS, "static" would link frameworks that only macOS has. FFmpeg is still linked statically on
 # phones, as that's all FFMPEG_DIR contains; build.rs links the system libraries it needs.
 ffmpeg-next = { version = "8.0", features = ["static"] }
+
+# Desktops only. Sailfish OS is Linux, but a phone.
+[target.'cfg(not(any(target_os = "ios", target_os = "android", sailfish)))'.dependencies]
 # Native menus
 muda = { workspace = true }
 # Native file dialogs
@@ -95,6 +98,12 @@ objc2-uniform-type-identifiers = "0.3"
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-game-activity"] }
 jni = "0.21"
+
+# Sailfish OS: Maliit (on-screen keyboard) and ngfd (vibration) over D-Bus; libpulse, libaudioresource
+# and GLib are loaded when the app runs
+[target.'cfg(sailfish)'.dependencies]
+zbus = { version = "5.12", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
+libloading = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client   = "0.31"

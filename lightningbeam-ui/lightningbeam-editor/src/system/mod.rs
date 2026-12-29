@@ -11,6 +11,8 @@ mod ios_audio;
 mod ios_web;
 #[cfg(any(target_os = "android", test))]
 mod text_bridge;
+#[cfg(sailfish)]
+pub mod sailfish;
 
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
@@ -30,6 +32,8 @@ pub fn before_launch() {
     ios::register_scene_delegate();
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     ios::enable_indirect_dispatch();
+    #[cfg(sailfish)]
+    sailfish::before_launch();
 }
 
 /// Show the window and start listening to the system. Call once the window exists.
@@ -42,6 +46,8 @@ pub fn init(cc: &eframe::CreationContext) {
     }
     #[cfg(target_os = "android")]
     android::set_up_keyboard();
+    #[cfg(sailfish)]
+    sailfish::init(cc);
 }
 
 /// Kinds of short vibration. Phones only.
@@ -60,6 +66,8 @@ pub fn haptic(kind: Haptic) {
     ios::haptic(kind);
     #[cfg(target_os = "android")]
     android::haptic(kind);
+    #[cfg(sailfish)]
+    sailfish::haptic(kind);
     let _ = kind;
 }
 
@@ -162,7 +170,8 @@ pub fn microphone_access() -> MicrophoneAccess {
     return ios_audio::microphone_access();
     #[cfg(target_os = "android")]
     return android::microphone_access();
-    #[cfg(not(phone))]
+    // Sailfish doesn't ask apps outside its sandbox
+    #[cfg(any(not(phone), sailfish))]
     MicrophoneAccess::Allowed
 }
 
@@ -259,6 +268,9 @@ fn clipboard_text() -> Option<String> {
     return unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().string() }.map(|text| text.to_string());
     #[cfg(target_os = "android")]
     return android::clipboard_text();
+    // Sailfish's clipboard isn't reachable yet
+    #[cfg(sailfish)]
+    return None;
     #[cfg(not(phone))]
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
@@ -279,7 +291,7 @@ pub fn clipboard_has_text() -> bool {
     return unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().hasStrings() };
     #[cfg(target_os = "android")]
     return lightningbeam_core::clipboard_platform::has_text();
-    #[cfg(not(phone))]
+    #[cfg(any(not(phone), sailfish))]
     clipboard_text().is_some_and(|text| !text.is_empty())
 }
 
@@ -306,6 +318,8 @@ pub fn hide_unwanted_keyboard(ctx: &egui::Context) {
         android::update_keyboard(ctx);
         android::run_commands(ctx);
     }
+    #[cfg(sailfish)]
+    sailfish::update_keyboard(ctx);
     #[cfg(not(phone))]
     let _ = ctx;
 }

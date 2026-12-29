@@ -44,6 +44,8 @@ pub enum OutputStream {
     Cpal(cpal::Stream),
     #[cfg(windows)]
     LowLatency(io::wasapi_output::LowLatencyOutput),
+    #[cfg(sailfish)]
+    Pulse(io::pulse_output::PulseOutput),
 }
 
 impl OutputStream {
@@ -82,6 +84,8 @@ impl OutputStream {
             Self::Cpal(stream) => stream.pause().map_err(|e| e.to_string()),
             #[cfg(windows)]
             Self::LowLatency(_) => Ok(()),
+            #[cfg(sailfish)]
+            Self::Pulse(output) => Ok(output.cork(true)),
         }
     }
 
@@ -90,6 +94,8 @@ impl OutputStream {
             Self::Cpal(stream) => stream.play().map_err(|e| e.to_string()),
             #[cfg(windows)]
             Self::LowLatency(_) => Ok(()),
+            #[cfg(sailfish)]
+            Self::Pulse(output) => Ok(output.cork(false)),
         }
     }
 
@@ -104,6 +110,11 @@ impl OutputStream {
             }
             #[cfg(windows)]
             Self::LowLatency(_) => Ok(()),
+            #[cfg(sailfish)]
+            Self::Pulse(output) => {
+                output.cork(true);
+                Ok(output.cork(false))
+            }
         }
     }
 }
@@ -187,20 +198,24 @@ impl AudioSystem {
             }
         });
 
-        let host = cpal::default_host();
-
-        // Get output device
-        let output_device = host
-            .default_output_device()
-            .ok_or("No output device available")?;
-
-        let default_output_config = output_device.default_output_config().map_err(|e| e.to_string())?;
-        let sample_rate = default_output_config.sample_rate();
-        let channels = default_output_config.channels() as u32;
+        // Sailfish's ALSA can't reach PulseAudio, which plays everything there; PulseAudio converts
+        // from 48 kHz stereo as needed
+        #[cfg(sailfish)]
+        let (sample_rate, channels) = (48000u32, 2u32);
+        #[cfg(not(sailfish))]
+        let (output_device, default_output_config, sample_rate, channels) = {
+            let host = cpal::default_host();
+            let output_device = host
+                .default_output_device()
+                .ok_or("No output device available")?;
+            let default_output_config = output_device.default_output_config().map_err(|e| e.to_string())?;
+            let sample_rate = default_output_config.sample_rate();
+            let channels = default_output_config.channels() as u32;
+            eprintln!("[AUDIO] Device: {:?}, format={:?}, rate={}, channels={}",
+                output_device.description().map(|d| d.name().to_string()).unwrap_or_default(), default_output_config.sample_format(), sample_rate, channels);
+            (output_device, default_output_config, sample_rate, channels)
+        };
         let _debug_audio = std::env::var("DAW_AUDIO_DEBUG").map_or(false, |v| v == "1");
-
-        eprintln!("[AUDIO] Device: {:?}, format={:?}, rate={}, channels={}",
-            output_device.description().map(|d| d.name().to_string()).unwrap_or_default(), default_output_config.sample_format(), sample_rate, channels);
 
         // Create queues
         let (command_tx, command_rx) = rtrb::RingBuffer::new(512); // Larger buffer for MIDI + UI commands
@@ -239,17 +254,19 @@ impl AudioSystem {
 
         // Build and start the output stream
         let mut output_buffer = vec![0.0f32; 16384];
-        let output_stream = OutputStream::play(
-            &output_device,
-            default_output_config.into(),
-            buffer_size,
-            move |data: &mut [f32]| {
+        let render = move |data: &mut [f32]| {
+            // PulseAudio can ask for more than one buffer at a time
+            for data in data.chunks_mut(16384) {
                 let buf = &mut output_buffer[..data.len()];
                 buf.fill(0.0);
                 engine.process(buf);
                 data.copy_from_slice(buf);
-            },
-        )?;
+            }
+        };
+        #[cfg(sailfish)]
+        let output_stream = OutputStream::Pulse(io::pulse_output::PulseOutput::open(sample_rate, channels as u8, buffer_size, render)?);
+        #[cfg(not(sailfish))]
+        let output_stream = OutputStream::play(&output_device, default_output_config.into(), buffer_size, render)?;
 
         // Spawn emitter thread if provided, or store event_rx for manual polling
         let event_rx_option = if let Some(emitter) = event_emitter {

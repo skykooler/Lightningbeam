@@ -3,6 +3,8 @@ pub mod midi_file;
 #[cfg_attr(target_os = "android", path = "midi_input_none.rs")]
 pub mod midi_input;
 pub mod wav_writer;
+#[cfg(sailfish)]
+pub mod pulse_output;
 #[cfg(windows)]
 pub mod wasapi_output;
 

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Lightningbeam
+Comment=Animation, audio and video editor
+Icon=lightningbeam
+Exec=/usr/bin/lightningbeam
+MimeType=application/x-lightningbeam;
+
+[X-Sailjail]
+OrganizationName=com.lightningbeam
+ApplicationName=editor
+# Not sandboxed for now: it uses Maliit, ngfd and PulseAudio directly, which Sailjail's
+# permissions haven't been checked against yet
+Sandboxing=Disabled

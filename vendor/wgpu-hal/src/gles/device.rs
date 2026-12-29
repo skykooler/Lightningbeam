@@ -288,6 +288,12 @@ impl super::Device {
 
         log::debug!("Naga generated shader:\n{output}");
 
+        // Naga writes i32::MIN as `-2147483648`, which GLSL reads as minus 2147483648, too big for an
+        // int. Adreno's compiler (through libhybris) rejects it.
+        if super::is_libhybris() && output.contains("-2147483648") {
+            output = output.replace("-2147483648", "(-2147483647 - 1)");
+        }
+
         context.consume_reflection(
             gl,
             &module,

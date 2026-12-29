@@ -1706,6 +1706,7 @@ dependencies = [
  "ffmpeg-blob-io",
  "ffmpeg-next",
  "hound",
+ "libloading",
  "memmap2",
  "midir",
  "midly",
@@ -3697,6 +3698,7 @@ dependencies = [
  "ffmpeg-blob-io",
  "ffmpeg-next",
  "flacenc",
+ "fontique",
  "image",
  "jni 0.21.1",
  "kurbo 0.12.0",
@@ -3749,6 +3751,7 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "kurbo 0.12.0",
+ "libloading",
  "lightningbeam-core",
  "lightningcss",
  "memory-stats",
@@ -3785,6 +3788,7 @@ dependencies = [
  "wgpu",
  "winit",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

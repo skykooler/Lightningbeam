@@ -114,7 +114,11 @@ fn lb_default_wgpu_setup() -> egui_wgpu::WgpuSetup {
                 | wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
 
-            let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            let base_limits = if cfg!(sailfish) {
+                // GLES 3.1 on the phone has the compute shaders and storage buffers the stage
+                // renderer needs, which WebGL2's limits leave out
+                adapter.limits()
+            } else if adapter.get_info().backend == wgpu::Backend::Gl {
                 wgpu::Limits::downlevel_webgl2_defaults()
             } else {
                 wgpu::Limits::default()
@@ -137,6 +141,8 @@ fn lb_default_wgpu_setup() -> egui_wgpu::WgpuSetup {
             flags: wgpu::InstanceFlags::empty(),
             ..Default::default()
         },
+        #[cfg(sailfish)]
+        instance_descriptor: system::sailfish::instance_descriptor(),
         ..Default::default()
     })
 }
@@ -248,6 +254,8 @@ fn main() -> eframe::Result {
         .with_inner_size(initial_size)
         .with_min_inner_size([360.0, 300.0]) // keep layouts (esp. the mobile shell) above degenerate sizes
         .with_title("Lightningbeam Editor")
+        // Lipstick shows a window at the size it asks for, rather than the whole screen
+        .with_fullscreen(cfg!(sailfish))
         .with_app_id("lightningbeam-editor"); // Set app_id for Wayland
 
     if let Some(icon) = icon_image {
@@ -266,7 +274,8 @@ fn main() -> eframe::Result {
     // imported + composited, so hardware decode is injected into the VideoManager only if true.
     #[allow(unused_assignments, unused_mut)]
     let mut shared_device_active = false;
-    #[cfg(target_os = "linux")]
+    // Sailfish has neither Vulkan nor VAAPI
+    #[cfg(all(target_os = "linux", not(sailfish)))]
     if std::env::var("LB_NO_SHARED_DEVICE").is_ok() {
         println!("🖥  Shared device disabled via LB_NO_SHARED_DEVICE; default wgpu device (software video decode)");
     } else {
@@ -6971,6 +6980,8 @@ impl eframe::App for EditorApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(sailfish)]
+        system::sailfish::read_typing(ctx, raw_input);
         self.keyboard_inset.apply(raw_input);
         #[cfg(target_os = "android")]
         system::android::read_typing(ctx, raw_input);
@@ -6985,6 +6996,12 @@ impl eframe::App for EditorApp {
 
         // Apply the theme's palette to egui's global visuals so the standard widgets (dialogs, pane
         // chrome, text) share the same colors as the mobile UI and respond to light/dark/user themes.
+        #[cfg(sailfish)]
+        if let Some(ambience) = system::sailfish::take_ambience() {
+            // Sailfish's ambience picks the colours and light or dark
+            self.theme.override_variables(&ambience.variables);
+            self.theme.set_mode(if ambience.dark { ThemeMode::Dark } else { ThemeMode::Light });
+        }
         self.theme.apply_to_egui(ctx);
         self.update_title_bar(ctx);
         // On mobile, enlarge egui spacing/sizing so widgets in panes/dialogs are touch-friendly.

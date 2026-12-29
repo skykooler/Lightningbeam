@@ -16,7 +16,8 @@ PROFILE=debug RUN=
 CARGO_ARGS=()
 for arg in "$@"; do
   case $arg in
-    --release) PROFILE=release; CARGO_ARGS+=(--release) ;;
+    # Stripped as it's linked; zig objcopy can't strip it afterwards
+    --release) PROFILE=release; CARGO_ARGS+=(--release); export CARGO_PROFILE_RELEASE_STRIP=true ;;
     --run) RUN=1 ;;
     *) echo "usage: $0 [--release] [--run]" >&2; exit 1 ;;
   esac
@@ -47,12 +48,12 @@ OUT=$(cd "${CARGO_TARGET_DIR:-target}/$TARGET/$PROFILE" && pwd)
 STAGING=$OUT/sailfish
 rm -rf "$STAGING"
 mkdir -p "$STAGING"
-zig objcopy --strip-debug "$OUT/lightningbeam-editor" "$STAGING/lightningbeam"
+cp "$OUT/lightningbeam-editor" "$STAGING/lightningbeam"
 cp -R "$OUT/presets" "$STAGING/presets"
 echo "Built $STAGING"
 
 if [ -n "$RUN" ]; then
-  : "${SAILFISH_SSH:?set it to the phone's ssh destination, such as nemo@phone}"
+  : "${SAILFISH_SSH:?set it to the ssh destination of the phone, such as nemo@phone}"
   ssh "$SAILFISH_SSH" 'mkdir -p lightningbeam-test; pkill -x lightningbeam; true'
   # Copy to a new name, as a running program's file can't be replaced
   scp -q "$STAGING/lightningbeam" "$SAILFISH_SSH:lightningbeam-test/lightningbeam.new"

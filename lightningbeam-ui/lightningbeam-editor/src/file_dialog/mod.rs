@@ -15,6 +15,10 @@ use ios as platform;
 #[path = "android.rs"]
 mod platform;
 
+#[cfg(sailfish)]
+#[path = "sailfish.rs"]
+mod platform;
+
 #[cfg(not(phone))]
 #[path = "desktop.rs"]
 mod platform;
@@ -33,8 +37,13 @@ mod prompts;
 pub const SANDBOXED: bool = cfg!(phone);
 
 /// Where the user finds what's saved, if they can't choose that
-pub const FOLDER: &str =
-    if cfg!(target_os = "ios") { "Files › On My iPhone › Lightningbeam" } else { "Files › Lightningbeam" };
+pub const FOLDER: &str = if cfg!(target_os = "ios") {
+    "Files › On My iPhone › Lightningbeam"
+} else if cfg!(sailfish) {
+    "Documents › Lightningbeam"
+} else {
+    "Files › Lightningbeam"
+};
 
 /// What to call one of [`transfers`]
 pub const TRANSFER: &str = if cfg!(target_os = "ios") { "Importing from Photos" } else { "Copying" };

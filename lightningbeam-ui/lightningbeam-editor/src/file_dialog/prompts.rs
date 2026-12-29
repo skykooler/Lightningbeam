@@ -33,6 +33,10 @@ pub fn offer_export(path: PathBuf) {
 }
 
 pub fn show(ctx: &egui::Context) {
+    #[cfg(sailfish)]
+    if super::platform::show(ctx) {
+        return;
+    }
     if let Some(mut prompt) = NAME.take() {
         match prompt.show(ctx) {
             Some(answer) => {
@@ -130,7 +134,11 @@ fn show_export(ctx: &egui::Context, path: &std::path::Path) -> bool {
         ui.label(format!("“{name}” is in {} › Exports.", super::FOLDER));
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if ui.button("Share…").clicked() {
+            #[cfg(sailfish)]
+            let can_share = super::platform::CAN_SHARE;
+            #[cfg(not(sailfish))]
+            let can_share = true;
+            if can_share && ui.button("Share…").clicked() {
                 share(path);
             }
             if ui.button("Save a copy…").clicked() {
