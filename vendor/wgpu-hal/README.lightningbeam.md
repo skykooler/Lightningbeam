@@ -15,6 +15,14 @@ works with libhybris, the layer Sailfish OS uses to run Android's GPU drivers. A
   returns stubs for names that don't exist. GL functions are looked up only in `libGLESv2.so.2`
   (kept loaded), and extensions that need other functions are hidden
   (`LIBHYBRIS_UNUSABLE_EXTENSIONS`). Debug labels and debug output are off for the same reason.
+- **Storage buffers.** The Xperia X's Adreno reports 4 storage buffers for vertex and fragment
+  shaders but 24 for compute, and wgpu takes the smallest for every stage, which is too few for
+  Vello. On libhybris the compute limit is used (`adapter.rs`).
+- **`i32::MIN`.** Naga writes it as `-2147483648`, which Adreno's compiler rejects as out of
+  range, so on libhybris it becomes `(-2147483647 - 1)` before compiling (`device.rs`).
+- **Context lock.** Linking one of Vello's shaders can take Adreno longer than a second while
+  another thread waits for the GL context, so on libhybris wgpu waits 30 seconds, not one, before
+  deciding it's a deadlock (`egl.rs`).
 
 **When upgrading wgpu** (with eframe/egui), port these changes or drop Sailfish GPU support.
 Diff against the previous commit to see them.

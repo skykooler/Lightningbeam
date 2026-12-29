@@ -26,6 +26,12 @@ pub fn stage_antialiasing_override() -> Option<&'static str> {
     SETTING.get_or_init(|| std::env::var("LB_STAGE_AA").ok().map(|s| s.to_lowercase())).as_deref()
 }
 
+/// Which antialiasing Vello renderers get shaders for. Sailfish phones only draw with area
+/// antialiasing, and building the MSAA shaders crashes the Xperia X's driver, short of memory.
+pub fn vello_aa_support() -> vello::AaSupport {
+    if cfg!(sailfish) { vello::AaSupport::area_only() } else { vello::AaSupport::all() }
+}
+
 fn stage_antialiasing(is_cpu_renderer: bool) -> vello::AaConfig {
     match stage_antialiasing_override() {
         Some("msaa16") => return vello::AaConfig::Msaa16,
@@ -34,8 +40,8 @@ fn stage_antialiasing(is_cpu_renderer: bool) -> vello::AaConfig {
         _ => {}
     }
     // On the CPU renderer Msaa16 runs the rasterizer 16× per frame. iPhone GPUs fault and stop
-    // responding when Vello draws vector shapes with MSAA.
-    if is_cpu_renderer || cfg!(target_os = "ios") {
+    // responding when Vello draws vector shapes with MSAA. Sailfish has only area shaders.
+    if is_cpu_renderer || cfg!(any(target_os = "ios", sailfish)) {
         vello::AaConfig::Area
     } else {
         vello::AaConfig::Msaa16
@@ -332,7 +338,7 @@ pub fn prepare_renderer(
         instances: std::collections::HashMap::new(),
     });
     let (device, target_format) = (render_state.device.clone(), render_state.target_format);
-    std::thread::spawn(move || {
+    let prepare = move || {
         let started = std::time::Instant::now();
         // wgpu panics if anything's wrong with a shader. The stage then reports that, as it can't draw.
         let resources = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -342,7 +348,8 @@ pub fn prepare_renderer(
         println!("🎨 Prepared the stage in {:.1}s", started.elapsed().as_secs_f32());
         RENDERER_PREPARED.store(true, Ordering::Release);
         crate::system::request_repaint();
-    });
+    };
+    std::thread::spawn(prepare);
 }
 
 impl SharedVelloResources {
@@ -364,7 +371,7 @@ impl SharedVelloResources {
                     device,
                     vello::RendererOptions {
                         use_cpu: false,
-                        antialiasing_support: vello::AaSupport::all(),
+                        antialiasing_support: vello_aa_support(),
                         num_init_threads: SHADER_THREADS,
                         pipeline_cache: None,
                     },
@@ -385,7 +392,7 @@ impl SharedVelloResources {
                     device,
                     vello::RendererOptions {
                         use_cpu: true,
-                        antialiasing_support: vello::AaSupport::all(),
+                        antialiasing_support: vello_aa_support(),
                         num_init_threads: SHADER_THREADS,
                         pipeline_cache: None,
                     },

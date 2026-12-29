@@ -1195,7 +1195,7 @@ impl ExportOrchestrator {
             encoder.device(),
             vello::RendererOptions {
                 use_cpu: false,
-                antialiasing_support: vello::AaSupport::all(),
+                antialiasing_support: crate::panes::stage::vello_aa_support(),
                 num_init_threads: None,
                 pipeline_cache: None,
             },

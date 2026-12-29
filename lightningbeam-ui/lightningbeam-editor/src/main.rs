@@ -8463,7 +8463,7 @@ impl eframe::App for EditorApp {
                         device,
                         vello::RendererOptions {
                             use_cpu: false,
-                            antialiasing_support: vello::AaSupport::all(),
+                            antialiasing_support: panes::stage::vello_aa_support(),
                             num_init_threads: None,
                             pipeline_cache: None,
                         },

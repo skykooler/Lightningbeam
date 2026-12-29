@@ -9,6 +9,12 @@ use parking_lot::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 1;
 
+/// How long to wait for the GL context. On libhybris (Adreno) linking one large compute shader can
+/// take longer than a second, while another thread waits to draw.
+fn context_lock_timeout() -> Duration {
+    Duration::from_secs(if super::is_libhybris() { 30 } else { CONTEXT_LOCK_TIMEOUT_SECS })
+}
+
 const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC;
 const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
 const EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT: i32 = 0x30BF;
@@ -425,7 +431,7 @@ impl AdapterContext {
     pub unsafe fn get_without_egl_lock(&self) -> MappedMutexGuard<glow::Context> {
         let guard = self
             .glow
-            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+            .try_lock_for(context_lock_timeout())
             .expect("Could not lock adapter context. This is most-likely a deadlock.");
         MutexGuard::map(guard, |glow| &mut **glow)
     }
@@ -438,7 +444,7 @@ impl AdapterContext {
             .glow
             // Don't lock forever. If it takes longer than 1 second to get the lock we've got a
             // deadlock and should panic to show where we got stuck
-            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+            .try_lock_for(context_lock_timeout())
             .expect("Could not lock adapter context. This is most-likely a deadlock.");
 
         let egl = self.egl.as_ref().map(|egl| {
